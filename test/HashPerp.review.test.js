@@ -35,7 +35,7 @@ const balance = (perp, who) => perp.marginBalance(who.address);
 const GAS = { gasLimit: 2_000_000n };
 
 /** Sends several transactions and mines them in one block, in the order given. */
-async function sameBlock(sends) {
+async function sameBlock(sends, { mayRevert = false } = {}) {
   await network.provider.send("evm_setAutomine", [false]);
   const txs = [];
   try {
@@ -47,7 +47,7 @@ async function sameBlock(sends) {
   const receipts = [];
   for (const tx of txs) receipts.push(await ethers.provider.getTransactionReceipt(tx.hash));
   expect(new Set(receipts.map((r) => r.blockNumber)).size).to.equal(1);
-  for (const r of receipts) expect(r.status).to.equal(1);
+  if (!mayRevert) for (const r of receipts) expect(r.status).to.equal(1);
   return receipts;
 }
 
@@ -411,6 +411,170 @@ describe("HashPerp review findings: v0.2.0", function () {
 
 // What the notice does not cover, pinned as it stands so that a change which closes one of these,
 // or makes it worse, shows up as a failing test. See "Known limitations" in docs/security.md.
+// The review of v0.3.0 as first written, in which a liquidation removed a position at once.
+describe("HashPerp review findings: v0.3.0", function () {
+  this.timeout(600_000);
+
+  // Finding 1. A long and a short of equal size, held by one owner, are no position at all, and
+  // the short can be brought next to its maintenance line for nothing by taking margin out while
+  // the index is low. When hashrate then fell, the short crossed the line within a hundred
+  // blocks, its owner liquidated it, and the pair was a long for the rest of the move without
+  // having given notice: 11.5% of a leg's notional on a 20% fall of hashrate, taken from the
+  // longs that were there. A liquidation now gives notice and removes nothing.
+  describe("a liquidation is not a way out on the day", function () {
+    async function run(liquidatedByKeeper) {
+      const { perp, signers, p } = await market();
+      const [honest, hedger, attacker, second, keeper] = signers;
+      const size = 500n * UNIT;
+      const long = await openAt(perp, honest, true, size, 300n, keeper);
+      await openAt(perp, hedger, false, size, 400n, keeper);
+      const entry = await perp.getIndex();
+      const notional = (size * entry) / WAD;
+      // Both legs become active in one block, so the pair is never a position.
+      const margin = (notional * 150n) / 100n + 10n ** 12n;
+      const legLong = await request(perp, attacker, true, size, { margin });
+      const legShort = await request(perp, attacker, false, size, { margin });
+      await mineTo(legShort.activeFromBlock);
+      await perp.connect(keeper).poke(5);
+      const paidIn = legLong.margin + legShort.margin + 2n * p.executionBounty;
+      const equityOf = (id) => perp.previewEquity(id).catch(() => 0n);
+      const worth = async () =>
+        (await balance(perp, attacker)) +
+        (await balance(perp, second)) +
+        (await equityOf(legLong.id)) +
+        (await equityOf(legShort.id));
+
+      // The index spends a while 25% lower. The short leg has gained, and its owner takes its
+      // margin down to 150% of notional there. Back at the old index that is 87.5%.
+      await mine(1000);
+      await perp.setDifficulty((DEFAULT_DIFFICULTY * 4n) / 3n);
+      await perp.connect(keeper).poke(0);
+      const low = await perp.previewPosition(legShort.id);
+      const required = ((low.notional + 1n) * p.initialMarginRatio) / WAD + 2n;
+      await perp.connect(attacker).removeMargin(legShort.id, low.equity - required);
+      await mine(1000);
+      await perp.setDifficulty(DEFAULT_DIFFICULTY);
+      await perp.connect(keeper).poke(0);
+      expect(await perp.getIndex()).to.equal(entry);
+      const armed = await perp.previewPosition(legShort.id);
+      expect((armed.equity * 1000n) / armed.notional).to.equal(875n);
+      expect(armed.liquidatable).to.equal(false);
+      const before = (await worth()) - paidIn;
+      expect(before).to.be.closeTo(0n, notional / 500n);
+      const honestBefore = await perp.previewEquity(long.id);
+
+      // Hashrate falls 20%, and difficulty follows the expected path of ETC's rule.
+      const horizon = Number(p.noticeBlocks) + 600;
+      const path = expectedPath(0.8, horizon);
+      const t0 = await blockNumber();
+      const at = async (target, sends = []) => {
+        await mineTo(t0 + BigInt(target));
+        return sameBlock([() => perp.setDifficulty(scaled(path[target]), GAS), ...sends]);
+      };
+      let knock = null;
+      for (let i = 5; i < 300 && knock === null; i += 5) {
+        await at(i, [() => perp.connect(keeper).poke(0, GAS)]);
+        if ((await perp.previewPosition(legShort.id)).liquidatable) {
+          // The first block it can be: liquidated, and the long leg asked to close with it.
+          await at(i + 1, [
+            () => perp.connect(liquidatedByKeeper ? keeper : second).liquidate(legShort.id, GAS),
+            () => perp.connect(attacker).requestClose(legLong.id, { value: p.executionBounty, ...GAS }),
+          ]);
+          knock = i + 1;
+        }
+      }
+      expect(knock, "the short leg crossed its maintenance line").to.be.lt(200);
+      const atKnock = await perp.getIndex();
+      // The short leg is still there, still exposed, with its close a notice away.
+      const leg = await perp.previewPosition(legShort.id);
+      expect(leg.position.active).to.equal(true);
+      expect(leg.effectiveSize).to.equal(size);
+      expect(leg.position.closeFromBlock).to.equal(t0 + BigInt(knock) + p.noticeBlocks);
+
+      for (let i = knock + 200; i < knock + Number(p.noticeBlocks); i += 200) await at(i);
+      await at(knock + Number(p.noticeBlocks), [() => perp.connect(keeper).poke(5, GAS)]);
+      expect(await perp.positionCount()).to.equal(2);
+      const final = await perp.getIndex();
+      return {
+        notional,
+        gain: (await worth()) - paidIn - before,
+        honestGain: (await perp.previewEquity(long.id)) - honestBefore,
+        move: ((final - entry) * size) / WAD,
+        afterKnock: ((final - atKnock) * size) / WAD,
+      };
+    }
+
+    it("leaves the pair flat when its owner liquidates the short leg as the trend begins", async function () {
+      const { notional, gain, honestGain, move, afterKnock } = await run(false);
+      // Most of a 25% move was still to come when the short leg crossed its line.
+      expect(move).to.be.gt((notional * 24n) / 100n);
+      expect(afterKnock).to.be.gt((notional * 22n) / 100n);
+      // The pair made nothing of it: the penalty came back to its owner, the bounties did not.
+      expect(gain).to.be.lte(0n);
+      expect(gain).to.be.gt(-notional / 1000n);
+      // And the long that was there was paid for the move, less a day's funding from the
+      // heavier side once the pair's long leg had no short leg beside it.
+      expect(honestGain).to.be.gt((move * 97n) / 100n);
+    });
+
+    it("costs the pair the penalty when anyone else liquidates it first", async function () {
+      const { notional, gain } = await run(true);
+      expect(gain).to.be.lt((-notional * 5n) / 100n);
+      expect(gain).to.be.gt((-notional * 6n) / 100n);
+    });
+  });
+
+  // Finding of the review of that fix. Giving notice took the penalty and the price of the
+  // request out of the position without asking where that left it. A position within the penalty
+  // of its close-out margin was below the margin afterwards, so a second call in the same block
+  // removed it: two penalties for any liquidator, and for an owner with a second account a way
+  // out on the day from 30% of notional and not 25%. The bounty for a notice is now what the
+  // position holds above its close-out margin, when that is less than the penalty.
+  describe("a notice does not make a position removable", function () {
+    for (const multiple of [1.5, 1.93, 1.96, 1.999]) {
+      it(`leaves a short given notice at ${multiple} times its entry index at or above its close-out margin`, async function () {
+        const { perp, signers, p } = await market();
+        const [honest, owner, second, keeper] = signers;
+        const size = 500n * UNIT;
+        await openAt(perp, honest, true, size, 300n, keeper);
+        const short = await openAt(perp, owner, false, size, 150n, keeper);
+        await mine(50);
+        await perp.setDifficulty(scaled(1 / multiple));
+        await perp.connect(keeper).poke(0);
+
+        const view = await perp.previewPosition(short.id);
+        const line = (view.notional * p.closeoutMarginRatio) / WAD;
+        const penalty = (view.notional * p.liquidationPenaltyRatio) / WAD;
+        expect(view.liquidatable).to.equal(true);
+        expect(view.closeout).to.equal(false);
+        const spare = view.equity - line - p.executionBounty;
+        const bounty = spare < penalty ? spare : penalty;
+        expect(bounty < penalty).to.equal(multiple > 1.9);
+
+        // Two calls in one block, the second from the owner's other account.
+        const before = await balance(perp, keeper);
+        const [first, again] = await sameBlock(
+          [() => perp.connect(keeper).liquidate(short.id, GAS), () => perp.connect(second).liquidate(short.id, GAS)],
+          { mayRevert: true },
+        );
+        expect(first.status).to.equal(1);
+        expect(again.status).to.equal(0);
+        expect((await balance(perp, keeper)) - before).to.equal(bounty);
+        expect(await balance(perp, second)).to.equal(0n);
+        const after = await perp.previewPosition(short.id);
+        expect(after.equity).to.equal(view.equity - bounty - p.executionBounty);
+        expect(after.equity).to.be.gte(line);
+        expect(after.effectiveSize).to.equal(size);
+        expect(after.liquidatable).to.equal(false);
+        await expect(perp.connect(second).liquidate(short.id)).to.be.revertedWithCustomError(
+          perp,
+          "CloseAlreadyRequested",
+        );
+      });
+    }
+  });
+});
+
 describe("HashPerp v0.3.0: open", function () {
   this.timeout(300_000);
 
@@ -441,6 +605,190 @@ describe("HashPerp v0.3.0: open", function () {
       expect(BigInt(receipt.blockNumber)).to.equal(requested.activeFromBlock);
       expect(opened.args.index).to.equal(due);
       expect((await balance(perp, keeper)) - before).to.equal(p.executionBounty);
+    });
+  });
+
+  // Review of v0.3.0, finding 1. A loss is charged to a side when the position that made it is
+  // removed, by size, to whoever is on the side then. Liquidation at maintenance is what keeps
+  // losses from outliving their margin, and it is paid; these tests pin what happens without it.
+  // What is left of v0.3.0's finding 1. A position is still removed at once below its close-out
+  // margin, and for a short at the initial margin that is where the index has doubled. If
+  // hashrate collapses far enough for the index to pass that point while difficulty is still
+  // catching up, the pair's short leg goes there and the pair is a long for what remains. It needs
+  // the index to double from the lowest level at which the short leg held only its initial
+  // margin: here hashrate halves in one step after the leg was set at an index 25% lower.
+  describe("a collapse of hashrate closes out the short leg of a pair while the index is still moving", function () {
+    it("pays the pair a fifth of a leg's notional and more when hashrate halves, out of the longs' gain", async function () {
+      const { perp, signers, p } = await market();
+      const [honest, hedger, attacker, second, keeper] = signers;
+      const size = 500n * UNIT;
+      const long = await openAt(perp, honest, true, size, 300n, keeper);
+      await openAt(perp, hedger, false, size, 600n, keeper);
+      const entry = await perp.getIndex();
+      const notional = (size * entry) / WAD;
+      const margin = (notional * 150n) / 100n + 10n ** 12n;
+      const legLong = await request(perp, attacker, true, size, { margin });
+      const legShort = await request(perp, attacker, false, size, { margin });
+      await mineTo(legShort.activeFromBlock);
+      await perp.connect(keeper).poke(5);
+      const paidIn = 2n * margin + 2n * p.executionBounty;
+      const equityOf = (id) => perp.previewEquity(id).catch(() => 0n);
+      const worth = async () =>
+        (await balance(perp, attacker)) +
+        (await balance(perp, second)) +
+        (await equityOf(legLong.id)) +
+        (await equityOf(legShort.id));
+
+      await mine(1000);
+      await perp.setDifficulty((DEFAULT_DIFFICULTY * 4n) / 3n);
+      await perp.connect(keeper).poke(0);
+      const low = await perp.previewPosition(legShort.id);
+      const required = ((low.notional + 1n) * p.initialMarginRatio) / WAD + 2n;
+      await perp.connect(attacker).removeMargin(legShort.id, low.equity - required);
+      await mine(1000);
+      await perp.setDifficulty(DEFAULT_DIFFICULTY);
+      await perp.connect(keeper).poke(0);
+      const before = (await worth()) - paidIn;
+      const honestBefore = await perp.previewEquity(long.id);
+
+      // Hashrate halves. The owner's other account gives notice for the short leg in the first
+      // block it can, so the penalty stays with the owner.
+      const horizon = 3000;
+      const path = expectedPath(0.5, horizon);
+      const t0 = await blockNumber();
+      const at = async (target, sends = []) => {
+        await mineTo(t0 + BigInt(target));
+        return sameBlock([() => perp.setDifficulty(scaled(path[target]), GAS), ...sends]);
+      };
+      let noticed = null;
+      let removed = null;
+      let atRemoval = 0n;
+      for (let i = 10; i < horizon; i += 10) {
+        await at(i, [() => perp.connect(keeper).poke(0, GAS)]);
+        if (removed !== null) continue;
+        const leg = await perp.previewPosition(legShort.id);
+        if (leg.closeout) {
+          // The close-out line, about 870 blocks into a notice of 6,600: removed by its owner.
+          await at(i + 1, [() => perp.connect(second).liquidate(legShort.id, GAS)]);
+          removed = i + 1;
+          atRemoval = await perp.getIndex();
+        } else if (leg.liquidatable && noticed === null) {
+          await at(i + 1, [() => perp.connect(second).liquidate(legShort.id, GAS)]);
+          noticed = i + 1;
+        }
+      }
+      const final = await perp.getIndex();
+      expect(noticed, "notice was given first").to.be.lt(100);
+      expect(removed, "the short leg was closed out").to.be.within(500, 1500);
+      expect(removed).to.be.lt(noticed + Number(p.noticeBlocks));
+      // The index was 46% up when the leg went, and 88% up 3,000 blocks in, on its way to 100%.
+      expect(atRemoval).to.be.gt((entry * 145n) / 100n);
+      expect(final).to.be.gt((entry * 185n) / 100n);
+      if (process.env.HASHPERP_REVIEW_VERBOSE) {
+        const pct = (x) => `${(Number((x * 1_000_000n) / notional) / 10_000).toFixed(2)}%`;
+        console.log(
+          `      notice at block ${noticed}, closed out at ${removed}; pair ${pct((await worth()) - paidIn - before)}, ` +
+            `long that was there ${pct((await perp.previewEquity(long.id)) - honestBefore)} of a leg's notional`,
+        );
+      }
+      // The pair, flat until then, shares the rest of the move with the long that was there.
+      const gain = (await worth()) - paidIn - before;
+      const honestGain = (await perp.previewEquity(long.id)) - honestBefore;
+      expect(gain).to.be.gt((notional * 15n) / 100n);
+      expect(gain).to.be.lt((notional * 30n) / 100n);
+      expect(honestGain).to.be.lt((notional * 80n) / 100n);
+    });
+  });
+
+  describe("a position left under water is charged to its side when it goes", function () {
+    // A thin short of 1,000 units and a well margined one of 100, against a long of 1,100. A
+    // third account has asked for a short of 200. The index then triples and nobody liquidates:
+    // the thin short is 500 entry-index units under water, the short pot holds 300.
+    async function underWater() {
+      const { perp, signers, p } = await market({ fundingK: 0n });
+      const [owner, entrant, keeper, other] = signers;
+      const start = await perp.getIndex();
+      const unit = (UNIT * start) / WAD;
+      await openAt(perp, other, true, 1100n * UNIT, 400n, keeper);
+      const thin = await openAt(perp, owner, false, 1000n * UNIT, 150n, keeper);
+      const fat = await openAt(perp, owner, false, 100n * UNIT, 1000n, keeper);
+      const asked = await request(perp, entrant, false, 200n * UNIT, { margin: 400n * unit });
+      await mine(100);
+      await perp.setDifficulty(DEFAULT_DIFFICULTY / 3n);
+      await perp.connect(keeper).poke(0);
+      expect(await perp.previewEquity(thin.id)).to.be.closeTo(-500n * unit, unit);
+      expect((await perp.getMarket()).shortPot).to.be.closeTo(300n * unit, unit);
+      // The entrant keeps its waiting position at twice its notional at the new index.
+      const index = await perp.getIndex();
+      const topUp = (200n * UNIT * index * 2n) / WAD - asked.margin;
+      await perp.connect(entrant).addMargin(asked.id, topUp, { value: topUp });
+      return { perp, p, owner, entrant, keeper, thin, fat, asked, unit, index, margin: asked.margin + topUp };
+    }
+
+    it("charges a position that became active after the loss, unless the loss is realised first", async function () {
+      const { perp, p, owner, keeper, thin, asked, unit, index, margin } = await underWater();
+      const penalty = penaltyOf(1000n * UNIT, index, p);
+      const snapshot = await takeSnapshot();
+      await mineTo(asked.activeFromBlock);
+
+      // The owner liquidates its own thin short in the block the entrant's request falls due.
+      // The call makes the entrant active first. Shortfall and bounty, 650 units, are spread
+      // over the 300 units of size left: the entrant carries two thirds of a loss that was
+      // complete before it had a position, and the owner is credited the bounty.
+      const before = await balance(perp, owner);
+      await perp.connect(owner).liquidate(thin.id);
+      expect((await balance(perp, owner)) - before).to.equal(penalty + p.executionBounty);
+      const charged = margin - (await perp.previewEquity(asked.id));
+      expect(charged).to.be.closeTo((650n * unit * 2n) / 3n, unit);
+      expect(charged).to.be.gt((margin * 35n) / 100n);
+      await snapshot.restore();
+
+      // Anyone who removes the thin short before that block is paid the same bounty, and the
+      // entrant then starts with all of its margin. The entrant can do this itself.
+      const keeperBefore = await balance(perp, keeper);
+      await perp.connect(keeper).liquidate(thin.id);
+      expect((await balance(perp, keeper)) - keeperBefore).to.be.gt(0n);
+      await mineTo(asked.activeFromBlock);
+      await perp.connect(keeper).poke(1);
+      expect((await perp.getPosition(asked.id)).active).to.equal(true);
+      expect(await perp.previewEquity(asked.id)).to.equal(margin);
+    });
+
+    it("pays nobody to remove a position once its side's pot is empty, and still matches it", async function () {
+      const { perp, signers } = await market({ fundingK: 0n });
+      const [alice, bob, keeper] = signers;
+      const long = await openAt(perp, alice, true, 100n * UNIT, 400n, keeper);
+      const short = await openAt(perp, bob, false, 100n * UNIT, 150n, keeper);
+      const notional = (100n * UNIT * long.index) / WAD;
+
+      // The index rises to 2.6 times: the short has lost all it posted and the short pot is empty.
+      await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 260n);
+      await perp.connect(keeper).poke(0);
+      expect((await perp.getMarket()).shortPot).to.equal(0n);
+      expect((await perp.previewPosition(short.id)).liquidatable).to.equal(true);
+      expect(await perp.connect(keeper).liquidate.staticCall(short.id)).to.equal(0n);
+
+      // Left in place, it has nothing more to lose and everything to regain: on a round trip to
+      // 3.2 times and back the long gains nothing on the way up and pays 60% of its entry
+      // notional on the way down.
+      const snapshot = await takeSnapshot();
+      const before = await perp.previewEquity(long.id);
+      await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 320n);
+      await perp.connect(keeper).poke(0);
+      expect(await perp.previewEquity(long.id)).to.equal(before);
+      await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 260n);
+      await perp.connect(keeper).poke(0);
+      expect(before - (await perp.previewEquity(long.id))).to.be.closeTo((notional * 60n) / 100n, notional / 1000n);
+      await snapshot.restore();
+
+      // The long is the one with a reason to remove it, and can: it is then unmatched and the
+      // same round trip costs it nothing.
+      await perp.connect(alice).liquidate(short.id);
+      await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 320n);
+      await perp.connect(keeper).poke(0);
+      await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 260n);
+      await perp.connect(keeper).poke(0);
+      expect(await perp.previewEquity(long.id)).to.equal(before);
     });
   });
 });

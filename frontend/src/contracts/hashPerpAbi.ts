@@ -36,6 +36,11 @@ export const hashPerpAbi = [
           },
           {
             "internalType": "uint256",
+            "name": "closeoutMarginRatio",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
             "name": "liquidationPenaltyRatio",
             "type": "uint256"
           },
@@ -343,6 +348,49 @@ export const hashPerpAbi = [
         "type": "uint256"
       },
       {
+        "indexed": true,
+        "internalType": "address",
+        "name": "owner",
+        "type": "address"
+      },
+      {
+        "indexed": true,
+        "internalType": "address",
+        "name": "liquidator",
+        "type": "address"
+      },
+      {
+        "indexed": false,
+        "internalType": "int256",
+        "name": "equity",
+        "type": "int256"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "bounty",
+        "type": "uint256"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "index",
+        "type": "uint256"
+      }
+    ],
+    "name": "LiquidationNotice",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
+        "internalType": "uint256",
+        "name": "id",
+        "type": "uint256"
+      },
+      {
         "indexed": false,
         "internalType": "uint256",
         "name": "amount",
@@ -605,6 +653,19 @@ export const hashPerpAbi = [
     ],
     "name": "Withdrawn",
     "type": "event"
+  },
+  {
+    "inputs": [],
+    "name": "CLOSEOUT_MARGIN_RATIO",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
   },
   {
     "inputs": [],
@@ -1050,6 +1111,11 @@ export const hashPerpAbi = [
           },
           {
             "internalType": "uint256",
+            "name": "closeoutMarginRatio",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
             "name": "liquidationPenaltyRatio",
             "type": "uint256"
           },
@@ -1260,6 +1326,11 @@ export const hashPerpAbi = [
           {
             "internalType": "bool",
             "name": "liquidatable",
+            "type": "bool"
+          },
+          {
+            "internalType": "bool",
+            "name": "closeout",
             "type": "bool"
           }
         ],
@@ -1581,6 +1652,11 @@ export const hashPerpAbi = [
           {
             "internalType": "bool",
             "name": "liquidatable",
+            "type": "bool"
+          },
+          {
+            "internalType": "bool",
+            "name": "closeout",
             "type": "bool"
           }
         ],

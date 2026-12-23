@@ -19,6 +19,7 @@ const PARAM_KEYS = [
   "fundingIntervalBlocks",
   "initialMarginRatio",
   "maintenanceMarginRatio",
+  "closeoutMarginRatio",
   "liquidationPenaltyRatio",
   "premiumScale",
   "fundingK",
@@ -58,13 +59,18 @@ function checkParams(p) {
   if (p.noticeBlocks < 100n) problems.push("noticeBlocks is below 100");
   // Below this a liquidation bounty does not pay for its gas, and the position is never removed.
   if (p.minNotional < WAD / 100n) problems.push("minNotional is below 0.01 coin");
-  // A position just past maintenance must keep most of what it is worth.
-  if (p.liquidationPenaltyRatio * 4n > p.maintenanceMarginRatio)
-    problems.push("the penalty is above a quarter of maintenance");
   if (p.initialMarginRatio < WAD) problems.push("initial margin is below notional: a short's loss is unbounded");
   // Without a bounty nobody removes a position that has gone under.
   if (p.liquidationPenaltyRatio < WAD / 1000n) problems.push("the liquidation penalty is below 0.1%");
   if (p.maintenanceMarginRatio < WAD / 100n) problems.push("maintenance margin is below 1% of notional");
+  // Below the close-out margin a position is removed without notice. The line has to be far
+  // below maintenance, or letting a position fall to it is a way out on the day; and far enough
+  // above the penalty that a position removed there still pays its liquidator and has a cushion.
+  // Together these keep the penalty to a quarter of maintenance at most.
+  if (p.closeoutMarginRatio * 2n > p.maintenanceMarginRatio)
+    problems.push("the close-out margin is above half of maintenance");
+  if (p.closeoutMarginRatio < p.liquidationPenaltyRatio * 2n)
+    problems.push("the close-out margin is below twice the penalty");
   // Funding is capped per interval: a short interval makes the cap a rate per block.
   if (p.fundingIntervalBlocks < 100n) problems.push("fundingIntervalBlocks is below 100");
   if (p.fundingCap > WAD / 10n) problems.push("fundingCap is above 10% per interval");

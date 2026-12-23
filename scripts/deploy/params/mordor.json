@@ -5,6 +5,7 @@
   "fundingIntervalBlocks": "6600",
   "initialMarginRatio": "1500000000000000000",
   "maintenanceMarginRatio": "850000000000000000",
+  "closeoutMarginRatio": "250000000000000000",
   "liquidationPenaltyRatio": "50000000000000000",
   "premiumScale": "100000000000000000",
   "fundingK": "125000000000000000",

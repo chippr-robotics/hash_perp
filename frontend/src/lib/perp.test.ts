@@ -6,7 +6,8 @@ import {
   fundingPerInterval,
   fundingRate,
   liquidationMove,
-  maintenanceIndex,
+  liquidationOutcome,
+  marginLineIndex,
   mulDivUp,
   notional,
   positionStatus,
@@ -86,10 +87,17 @@ describe("margin for a request", () => {
 
   it("finds the index at which a position would open below maintenance", () => {
     // Margin 15.15 on 5 units, maintenance 85%: the requirement is 4.25 per unit of index.
-    const at = maintenanceIndex(u(5), (1515n * WAD) / 100n, (85n * WAD) / 100n);
+    const at = marginLineIndex(u(5), (1515n * WAD) / 100n, (85n * WAD) / 100n);
     expect(at).toBe(((1515n * WAD) / 100n) * WAD / ((u(5) * 85n) / 100n));
     expect(at! > 3n * WAD && at! < 4n * WAD).toBe(true);
-    expect(maintenanceIndex(0n, WAD, (85n * WAD) / 100n)).toBeUndefined();
+    expect(marginLineIndex(0n, WAD, (85n * WAD) / 100n)).toBeUndefined();
+  });
+
+  it("finds the index at which a position would open below close-out, well above the first", () => {
+    // The same margin against 25%: 1.25 per unit of index, so 15.15 / 1.25 = 12.12.
+    const at = marginLineIndex(u(5), (1515n * WAD) / 100n, WAD / 4n);
+    expect(at).toBe((1212n * WAD) / 100n);
+    expect(at! > marginLineIndex(u(5), (1515n * WAD) / 100n, (85n * WAD) / 100n)!).toBe(true);
   });
 });
 
@@ -130,7 +138,7 @@ describe("request queue", () => {
 describe("liquidation move", () => {
   const index = 10n * WAD;
   // One unit, fully exposed, maintenance 85% of notional at the index now.
-  const base = { size: u(1), effectiveSize: u(1), maintenanceRatio: (85n * WAD) / 100n, index };
+  const base = { size: u(1), effectiveSize: u(1), ratio: (85n * WAD) / 100n, index };
 
   it("finds the short's index rise", () => {
     // Equity 15 falls by 1 per unit of index while the requirement, 8.5, rises by 0.85:
@@ -182,5 +190,103 @@ describe("liquidation move", () => {
   it("reports positions already below maintenance, and a market without an index", () => {
     expect(liquidationMove({ ...base, isLong: true, equity: 8n * WAD })).toEqual({ kind: "now" });
     expect(liquidationMove({ ...base, isLong: false, equity: 15n * WAD, index: 0n })).toEqual({ kind: "none" });
+  });
+
+  it("puts the close-out line further away than the maintenance line", () => {
+    // The same short against 25%: the buffer is 15 - 2.5 = 12.5 and closes at 1.25 per unit of index,
+    // so the index has to double. Maintenance was reached after a rise of 35%.
+    const move = liquidationMove({ ...base, ratio: WAD / 4n, isLong: false, equity: 15n * WAD });
+    expect(move).toEqual({ kind: "move", index: 20n * WAD, changeWad: WAD });
+    // Between the two lines: below maintenance now, and a further rise away from close-out.
+    const between = { ...base, isLong: false, equity: 5n * WAD };
+    expect(liquidationMove(between)).toEqual({ kind: "now" });
+    expect(liquidationMove({ ...between, ratio: WAD / 4n })).toEqual({ kind: "move", index: 12n * WAD, changeWad: WAD / 5n });
+  });
+});
+
+describe("what liquidate would do", () => {
+  // Mordor's ratios: maintenance 85%, close-out 25%, penalty 5%, and a request costs 0.002.
+  const params = {
+    maintenanceMarginRatio: (85n * WAD) / 100n,
+    closeoutMarginRatio: WAD / 4n,
+    liquidationPenaltyRatio: WAD / 20n,
+    executionBounty: WAD / 500n,
+  };
+  const c = (thousandths: number) => (BigInt(thousandths) * WAD) / 1000n;
+  // A short of 2 units at an index of 3.4: notional 6.8, maintenance 5.78, close-out 1.7, penalty 0.34.
+  const open = { active: true, closeFromBlock: 0n, notional: c(6800) };
+  const pot = 100n * WAD;
+
+  it("does nothing to a position waiting to open or at its maintenance margin", () => {
+    expect(liquidationOutcome({ ...open, active: false, equity: c(1000), closeValue: c(1000) }, pot, params)).toEqual({ kind: "none" });
+    expect(liquidationOutcome({ ...open, equity: c(5780), closeValue: c(5780) }, pot, params)).toEqual({ kind: "none" });
+    expect(liquidationOutcome({ ...open, equity: c(5780) - 1n, closeValue: c(5780) - 1n }, pot, params).kind).toBe("notice");
+  });
+
+  it("gives notice between the two lines: the caller takes the penalty and the position pays for its request", () => {
+    // Equity 3.2: the penalty of 0.34 and the bounty of 0.002 leave 2.858.
+    expect(liquidationOutcome({ ...open, equity: c(3200), closeValue: c(3200) }, pot, params)).toEqual({
+      kind: "notice",
+      bounty: c(340),
+      marginAfter: c(2858),
+    });
+  });
+
+  it("takes no more for notice than the position holds above its close-out margin", () => {
+    // Close-out is 1.7. Equity 1.9: after the request, 0.198 is above it, less than the penalty of 0.34.
+    expect(liquidationOutcome({ ...open, equity: c(1900), closeValue: c(1900) }, pot, params)).toEqual({
+      kind: "notice",
+      bounty: c(198),
+      marginAfter: c(1700),
+    });
+    // Just enough for the request: notice, and nothing for the caller.
+    expect(liquidationOutcome({ ...open, equity: c(1702), closeValue: c(1702) }, pot, params)).toEqual({
+      kind: "notice",
+      bounty: 0n,
+      marginAfter: c(1700),
+    });
+    // One wei short of that, there is no notice to give: removal.
+    expect(liquidationOutcome({ ...open, equity: c(1702) - 1n, closeValue: c(1702) - 1n }, pot, params).kind).toBe("remove");
+    // A position that is closing has paid for its request: it stays down to the margin itself.
+    expect(liquidationOutcome({ ...open, closeFromBlock: 120n, equity: c(1700), closeValue: c(1700) }, pot, params).kind).toBe("closing");
+    expect(liquidationOutcome({ ...open, closeFromBlock: 120n, equity: c(1700) - 1n, closeValue: c(1700) - 1n }, pot, params).kind).toBe("remove");
+  });
+
+  it("gives notice once", () => {
+    expect(liquidationOutcome({ ...open, closeFromBlock: 120n, equity: c(3200), closeValue: c(3200) }, pot, params)).toEqual({ kind: "closing" });
+  });
+
+  it("pays less than the penalty for notice when the side's pot cannot pay the position its equity", () => {
+    // The pot holds 0.1, so the position is worth 0.1: the request is paid first, and the caller gets the rest.
+    expect(liquidationOutcome({ ...open, equity: c(3200), closeValue: c(100) }, c(100), params)).toEqual({
+      kind: "notice",
+      bounty: c(98),
+      marginAfter: c(3200) - c(98) - c(2),
+    });
+  });
+
+  it("removes a position below close-out, closing or not, and splits what it is worth", () => {
+    // Equity 1.258 at an index of 4.2: notional 8.4, close-out 2.1, penalty 0.42.
+    const low = { ...open, notional: c(8400), equity: c(1258), closeValue: c(1258) };
+    const removed = { kind: "remove", bounty: c(420), fromPot: 0n, returned: c(838) };
+    expect(liquidationOutcome(low, pot, params)).toEqual(removed);
+    expect(liquidationOutcome({ ...low, closeFromBlock: 120n }, pot, params)).toEqual(removed);
+  });
+
+  it("tops the bounty up from the side's pot when the position cannot pay it", () => {
+    const low = { ...open, notional: c(8400) };
+    // Worth 0.1: the other 0.32 of the penalty comes from the pot.
+    expect(liquidationOutcome({ ...low, equity: c(100), closeValue: c(100) }, pot, params)).toEqual({ kind: "remove", bounty: c(420), fromPot: c(320), returned: 0n });
+    // Under water: all of it comes from the pot, and no more than the pot holds.
+    expect(liquidationOutcome({ ...low, equity: -c(500), closeValue: 0n }, pot, params)).toEqual({ kind: "remove", bounty: c(420), fromPot: c(420), returned: 0n });
+    expect(liquidationOutcome({ ...low, equity: -c(500), closeValue: 0n }, c(50), params)).toEqual({ kind: "remove", bounty: c(50), fromPot: c(50), returned: 0n });
+    expect(liquidationOutcome({ ...low, equity: -c(500), closeValue: 0n }, 0n, params)).toEqual({ kind: "remove", bounty: 0n, fromPot: 0n, returned: 0n });
+  });
+
+  it("removes a position that is above close-out but cannot pay for a request to close it", () => {
+    // Equity 3.2 against a pot of 0.001: worth less than the bounty of 0.002, so there is no notice to give.
+    expect(liquidationOutcome({ ...open, equity: c(3200), closeValue: c(1) }, c(1), params)).toEqual({ kind: "remove", bounty: c(1), fromPot: 0n, returned: 0n });
+    // Once it is closing it needs no request, and stays.
+    expect(liquidationOutcome({ ...open, closeFromBlock: 120n, equity: c(3200), closeValue: c(1) }, c(1), params)).toEqual({ kind: "closing" });
   });
 });

@@ -51,6 +51,8 @@ class Model {
       shortfalls: 0,
       surpluses: 0,
       liquidations: 0,
+      notices: 0,
+      shortNotices: 0,
       topUps: 0,
       activations: 0,
       closes: 0,
@@ -214,8 +216,21 @@ class Model {
     return equity <= 0n ? 0n : min(equity, this.side(pos.isLong).pot);
   }
 
+  /** Whether a position below maintenance is removed at once, and not given notice. */
+  closeout(pos) {
+    if (!pos.active || this.equity(pos) >= this.maintenance(pos)) return false;
+    const line = (this.notional(pos) * this.p.closeoutMarginRatio) / WAD;
+    // A closing position has paid for its request. One that is not has to pay for it out of
+    // what it would be paid, and still be at the line afterwards, or there is no notice to give.
+    if (pos.closeFrom !== 0n) return this.equity(pos) < line;
+    const bounty = this.p.executionBounty;
+    return this.equity(pos) - bounty < line || this.closeValue(pos) < bounty;
+  }
+
+  /** Whether `liquidate` would succeed: notice can be given once, removal whenever it is due. */
   liquidatable(pos) {
-    return pos.active && this.equity(pos) < this.maintenance(pos);
+    if (!pos.active || this.equity(pos) >= this.maintenance(pos)) return false;
+    return this.closeout(pos) || pos.closeFrom === 0n;
   }
 
   credit(account, amount) {
@@ -365,6 +380,26 @@ class Model {
     if (this.equity(pos) >= this.maintenance(pos)) revert("NotLiquidatable");
     const penalty = (this.notional(pos) * this.p.liquidationPenaltyRatio) / WAD;
     const side = this.side(pos.isLong);
+    if (!this.closeout(pos)) {
+      // Notice is given for the position; it pays the liquidator and the price of the request.
+      if (pos.closeFrom !== 0n) revert("CloseAlreadyRequested");
+      const equity = this.equity(pos);
+      // The penalty, or less: not more than the position would be paid after its request, and
+      // not so much that it is left below its close-out margin.
+      const line = (this.notional(pos) * this.p.closeoutMarginRatio) / WAD;
+      const payable = this.closeValue(pos) - this.p.executionBounty;
+      const aboveLine = equity - this.p.executionBounty - line;
+      const bounty = min(penalty, min(payable, aboveLine));
+      if (bounty < penalty) this.stats.shortNotices++;
+      pos.margin = equity - bounty - this.p.executionBounty;
+      pos.entryAcc = side.acc;
+      side.pot -= bounty + this.p.executionBounty;
+      pos.closeFrom = ctx.block + this.p.noticeBlocks;
+      this.requests.push({ id, from: pos.closeFrom, isClose: true });
+      this.stats.notices++;
+      this.credit(who, bounty);
+      return;
+    }
     const { paid } = this.settle(id, pos);
     const fromPosition = min(paid, penalty);
     // What the position cannot pay of the bounty comes from its side's pot.

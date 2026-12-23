@@ -85,7 +85,9 @@ browser). `bash scripts/ci/e2e.sh` from the repository root starts the whole sta
 against a production build and stops everything again; CI runs exactly that. The test injects a stand-in wallet that forwards requests to the Hardhat node, then: connects,
 deposits, requests a long and checks it waits on no side, mines the notice and executes the request
 with Poke, has a second account request a short over JSON-RPC, moves the index and checks profit,
-adds and removes margin, liquidates the short and checks the bounty, requests a close, checks a
+adds and removes margin, moves the index until the short is below maintenance, gives notice for it
+and checks the penalty and that it stays open and closing, moves the index again until it is below
+close-out, removes it and checks the penalty, requests a close, checks a
 375 px viewport for overflow, mines the notice and executes the close, withdraws, checks the gas
 limit of every transaction the page sent, and checks the not-deployed state. It snapshots the chain
 first and reverts at the end, so it can be run repeatedly.

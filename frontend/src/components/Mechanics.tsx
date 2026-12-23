@@ -6,6 +6,10 @@ import type { AppData } from "../hooks/useAppData";
 import { formatBlocksDuration, formatCoin, formatCompact, formatIndex, formatPercent, formatSize } from "../lib/format";
 import { blockReward, era, nextEraBlock } from "../lib/hashprice";
 import { WAD, sideScale } from "../lib/perp";
+import { Row } from "./ui";
+
+/** Where the reviews of the contract, their findings and what was done about each are written up. */
+const SECURITY_DOC = "https://github.com/chippr-robotics/hash_perp/blob/main/docs/security.md";
 
 const WRITE_ORDER = ["deposit", "withdraw", "requestOpen", "requestClose", "addMargin", "removeMargin", "liquidate", "poke"];
 const VIEW_ORDER = [
@@ -66,14 +70,14 @@ export function Mechanics({ data }: { data: AppData }) {
   const pct = (wad: bigint | undefined, digits = 0): string => (wad === undefined ? "a ratio fixed at deployment" : formatPercent(wad, digits));
   const initial = pct(params?.initialMarginRatio);
   const maintenance = pct(params?.maintenanceMarginRatio);
+  const closeout = pct(params?.closeoutMarginRatio);
   const penalty = pct(params?.liquidationPenaltyRatio);
-  // A fully exposed short opened at the minimum: equity falls and the requirement rises with the index.
-  const shortRoom = params
-    ? formatPercent(
-        ((params.initialMarginRatio - params.maintenanceMarginRatio) * WAD) / (WAD + params.maintenanceMarginRatio),
-        0,
-      )
-    : undefined;
+  // A fully exposed short opened at the minimum: equity falls and the requirement rises with the
+  // index, so it reaches a line at `ratio` after a rise of (initial − ratio) / (1 + ratio).
+  const shortRise = (ratio: bigint): string | undefined =>
+    params && params.initialMarginRatio >= ratio ? formatPercent(((params.initialMarginRatio - ratio) * WAD) / (WAD + ratio), 0) : undefined;
+  const shortRoom = params ? shortRise(params.maintenanceMarginRatio) : undefined;
+  const shortCloseout = params ? shortRise(params.closeoutMarginRatio) : undefined;
   const interval = params
     ? `${params.fundingIntervalBlocks.toLocaleString("en-US")} blocks (${formatBlocksDuration(params.fundingIntervalBlocks, blockTimeMs)})`
     : "a fixed number of blocks";
@@ -93,9 +97,19 @@ export function Mechanics({ data }: { data: AppData }) {
           with no owner, no upgrade path and no external price feed. The figures on this page are read from {chain.name}.
         </p>
         <p className="mt-3 max-w-3xl text-muted">
-          This page describes version 0.3 of the contract. It differs from earlier versions in three ways: the index is the block's own
-          difficulty with no averaging, every open and close is requested and executed after a notice, and there are no fees between
-          positions. Version 0.3 has not yet had an adversarial review.
+          This page describes version 0.3 of the contract. It differs from earlier versions in four ways: the index is the block's own
+          difficulty with no averaging, every open and close is requested and executed after a notice, liquidation gives notice as well
+          and removes a position only below a lower close-out margin, and there are no fees between positions.
+        </p>
+        <p className="mt-3 max-w-3xl text-muted" data-testid="review-status">
+          Independent adversarial reviews of version 0.3.0 were run. They found no accounting or solvency defect. One finding of
+          medium severity, that liquidation could be used to leave a position without notice, led to the liquidation rule described
+          below. That rule closes it for falls of hashrate up to about a third; a larger and faster fall still closes positions out
+          while the index is moving. The reviews, their other findings, what was done about each and what remains open are in{" "}
+          <a href={SECURITY_DOC} target="_blank" rel="noreferrer" className="text-fg underline decoration-line underline-offset-2">
+            docs/security.md
+          </a>{" "}
+          in the repository. The contract has had no external audit.
         </p>
       </section>
 
@@ -201,11 +215,12 @@ index      = ${index !== undefined ? formatIndex(index) : "—"} ${symbol} per $
           </li>
           <li>
             <span className="text-fg">A requested position is on no side.</span> Until it opens it has no exposure, pays and receives
-            nothing, and cannot be liquidated. Its margin is held apart from both pots. Margin can be added to it but not removed.
+            nothing, and nobody can give notice for it or remove it. Its margin is held apart from both pots. Margin can be added to it but not removed.
           </li>
           <li>
-            <span className="text-fg">A position that is closing is still open.</span> It keeps its exposure, pays and receives
-            funding, and can be liquidated until the close is executed. It is then paid what it is worth at that block.
+            <span className="text-fg">A position that is closing is still open.</span> It keeps its exposure, and pays and receives
+            funding, until the close is executed. It is then paid what it is worth at that block. It leaves sooner only if its equity
+            falls below the close-out margin, when anyone can remove it.
           </li>
           <li>
             <span className="text-fg">Requests are executed first in, first out.</span> Opens and closes share one queue. Because the
@@ -273,18 +288,29 @@ payment = rate × exposed size × index     paid by the heavier side`}</pre>
 equity   = margin + pnl + funding
 ratio    = equity / notional`}</pre>
           <p className="mt-3 text-sm text-muted">
-            A request takes at least {initial} of notional at the index when it is made. Once a position is open, both ratios are
+            A request takes at least {initial} of notional at the index when it is made. Once a position is open, every ratio is
             measured against notional at the current index, on the full size, so its requirement follows what it is worth now and
             not what it was worth when it was requested. Margin can be removed from an open position while equity stays at or
-            above {initial}. An open position can be liquidated when equity falls below {maintenance}. That includes the block it
-            opens in, if the index rose far enough during the notice.
-            {shortRoom
-              ? ` A fully exposed short with the minimum margin is liquidated after the index rises about ${shortRoom}. A fully exposed long with the minimum margin cannot be liquidated by a falling index: its requirement falls with it. A long that is only partly exposed can be, by a rising index, because its requirement grows faster than its equity.`
+            above {initial}. When equity falls below {maintenance}, anyone can give notice for the position. When it falls below{" "}
+            {closeout}, anyone can remove it at once. Both include the block it opens in, if the index rose far enough during the
+            notice.
+            {shortRoom && shortCloseout
+              ? ` A fully exposed short with the minimum margin reaches maintenance after the index rises about ${shortRoom}, and close-out after about ${shortCloseout}. A fully exposed long with the minimum margin reaches neither by a falling index: its requirement falls with it. A long that is only partly exposed can reach both by a rising index, because its requirement grows faster than its equity.`
               : ""}
             {params
               ? ` The smallest position is ${formatCoin(params.minNotional)} ${symbol} of notional, and each side is limited to ${formatSize(params.maxOpenInterest)} ${unit}, counting positions that are waiting to open.`
               : ""}
           </p>
+          {params ? (
+            <dl className="mt-4 grid gap-2 border-t border-line pt-3 font-mono text-xs" data-testid="margin-parameters">
+              <Row k="Initial margin" v={`${initial} of notional`} />
+              <Row k="Maintenance margin" v={`${maintenance} of notional`} />
+              <Row k="Close-out margin" v={`${closeout} of notional`} />
+              <Row k="Liquidation penalty" v={`${penalty} of notional`} />
+              <Row k="Notice" v={notice} />
+              <Row k="Execution bounty" v={bounty} />
+            </dl>
+          ) : null}
         </Card>
       </section>
 
@@ -299,7 +325,8 @@ ratio    = equity / notional`}</pre>
             <span className="text-fg">Funding,</span> from the heavier side to the lighter side.
           </li>
           <li>
-            <span className="text-fg">The liquidation bounty,</span> {penalty} of a liquidated position's notional, to whoever liquidates it.
+            <span className="text-fg">The liquidation penalty,</span> {penalty} of a position's notional, from a position that is given
+            notice or removed to whoever does it.
           </li>
           <li>
             <span className="text-fg">The execution bounty,</span> {bounty} for each request, from whoever made the request to whoever
@@ -309,26 +336,50 @@ ratio    = equity / notional`}</pre>
         <p className="mt-3 text-sm text-muted">The contract keeps nothing, and nobody is paid for deploying or running it.</p>
       </Card>
 
-      <Card title="Liquidation">
-        <ol className="grid list-decimal gap-2 pl-5 text-sm text-muted">
+      <Card title="Liquidation: notice below maintenance, removal below close-out">
+        <p className="text-sm text-muted">
+          A position is not removed because it is below its maintenance margin. If it were, letting a position fall below maintenance
+          would be a way to leave without notice, open to any owner who chooses not to add margin, and the notice is what stops a trade
+          on a move that is already under way. So liquidation gives notice as well. Only a position that has fallen much further is
+          removed in the block that finds it so.
+        </p>
+        <ol className="mt-3 grid list-decimal gap-2 pl-5 text-sm text-muted">
           <li>
-            Anyone may call liquidate on an open position whose equity is below its maintenance margin. The index and funding are
-            brought up to the current block first. There is no notice: a liquidation happens in the block that asks for it.
-          </li>
-          <li>The position is closed at the current index and is paid its equity, floored at zero.</li>
-          <li>
-            The caller receives a bounty of {penalty} of the position's notional at the current index. It comes out of
-            what the position is paid; if the position has less than that left, the rest comes from its side's pot. A
-            position with nothing left is therefore still worth removing, and the cost of leaving it there falls on its
-            own side. What is left after the bounty goes to the owner.
-          </li>
-          <li>
-            A position that is waiting to open cannot be liquidated. A position that is closing can be. If it is liquidated first,
-            its close request is skipped when it comes due.
+            Anyone may call liquidate on an open position whose equity is below its maintenance margin, {maintenance} of notional at
+            the current index. The index and funding are brought up to the current block first.
           </li>
           <li>
-            Bounties and proceeds are credited to margin balances inside the contract, never pushed to an address, so a
-            liquidation cannot be blocked by its recipient.
+            <span className="text-fg">Between maintenance and close-out, the call gives notice.</span> A penalty of {penalty} of
+            notional is taken from the position and credited to the caller, or what the position holds above its close-out margin
+            if that is less, so that giving notice never makes a position removable. The execution bounty of {bounty} is taken from it too, for
+            the request that will close it. The position stays open, keeps its exposure and its funding, and closes {notice} later at
+            the index of that block, like any other close. Its profit and loss up to the notice become its margin.
+          </li>
+          <li>
+            <span className="text-fg">Notice is given once.</span> A position that is already closing, because its owner asked or
+            because somebody gave notice, cannot be given notice again. An owner who requests the close before anyone gives notice
+            pays the execution bounty and not the penalty.
+          </li>
+          <li>
+            <span className="text-fg">Below close-out, the call removes the position.</span> When equity is below {closeout} of
+            notional, the position is closed in the block that asks, at the current index, whether or not it was already closing. The
+            caller receives the penalty out of what the position is paid; if the position has less than that left, the rest comes from
+            its side's pot. A position with nothing left is therefore still worth removing while that pot holds anything, and the
+            cost of leaving it there falls on its own side. What is left after the penalty goes to the owner. A close that was queued for it is skipped when it
+            comes due.
+          </li>
+          <li>
+            A position that could not pay for the request to close it is removed in the same way, whatever its ratio: there is no
+            notice it could be given.
+          </li>
+          <li>
+            Margin added before notice is given brings a position back above maintenance. After notice the position closes whatever
+            is added; more margin only keeps it above close-out until then.
+          </li>
+          <li>A position that is waiting to open can be neither given notice nor removed.</li>
+          <li>
+            Penalties and proceeds are credited to margin balances inside the contract, never pushed to an address, so neither
+            notice nor removal can be blocked by its recipient.
           </li>
         </ol>
       </Card>
@@ -346,11 +397,12 @@ ratio    = equity / notional`}</pre>
           <li>
             <span className="text-fg">A side absorbs its own members' shortfalls.</span> If a position leaves with negative equity, the
             other side has already been paid from the pot, so the gap is spread pro rata over the positions that remain on the same side.
-            Each side is a mutual. Liquidating promptly is what keeps that gap at zero.
+            Each side is a mutual. Removing a position while it still has equity is what keeps that gap at zero, and the close-out margin is
+            the room there is to do it in.
           </li>
           <li>
             <span className="text-fg">A close pays at most the pot.</span> If a side's pot is short because another member is under water
-            and not yet liquidated, a leaving position is paid what the pot holds and the unpaid part is credited to those who remain. The
+            and not yet removed, a leaving position is paid what the pot holds and the unpaid part is credited to those who remain. The
             desk shows this as a position's value if closed now.
           </li>
         </ol>
@@ -398,7 +450,7 @@ ratio    = equity / notional`}</pre>
                 ["Mark and funding", "Open interest held in the contract", "Contract storage"],
                 ["Collateral", `Native ${symbol} held by the contract`, "No wrapper, no token"],
                 ["Opening and closing", "Anyone executes a due request, for a bounty", "No keeper allowlist"],
-                ["Liquidation", "Anyone, for a bounty", "No keeper allowlist"],
+                ["Liquidation", "Anyone gives notice or removes, for a penalty", "No keeper allowlist"],
                 ["Parameters", "Fixed in the bytecode at deployment", "No owner, no upgrade"],
                 ["Fees, uncles, fiat price", "Not used", "No oracle"],
               ].map(([piece, source, trust]) => (
@@ -427,7 +479,8 @@ ratio    = equity / notional`}</pre>
         <p className="mt-3 text-sm text-muted">
           Sizes have 18 decimals (1e18 is one {unit}). Ratios have 18 decimals (1e18 is 100%). requestOpen takes margin plus the
           bounty from the caller's balance and is rejected if margin is below {initial} of notional at the index of the block that
-          mines it. requestClose takes the bounty. poke takes the largest number of due requests to execute and returns the index
+          mines it. requestClose takes the bounty. liquidate gives notice or removes, as described above, and returns what the caller
+          was credited. poke takes the largest number of due requests to execute and returns the index
           and how many it executed; poke(0) only brings the market forward.
         </p>
       </Card>
@@ -435,8 +488,9 @@ ratio    = equity / notional`}</pre>
       <Card title="Risk boundaries">
         <ul className="grid list-disc gap-2 pl-5 text-sm text-muted">
           <li>
-            <span className="text-fg">Contract risk.</span> The code is immutable and unaudited, and version 0.3 has not yet had an
-            adversarial review. A defect cannot be patched; it can only be abandoned for a new deployment.
+            <span className="text-fg">Contract risk.</span> The code is immutable and has had no external audit. The two reviews of
+            version 0.3.0 found no accounting or solvency defect, which does not show there is none. A defect cannot be patched; it
+            can only be abandoned for a new deployment.
           </li>
           <li>
             <span className="text-fg">You do not choose your index.</span> A position opens and closes at the index a notice after you
@@ -452,8 +506,13 @@ ratio    = equity / notional`}</pre>
             a counterparty closing reduces everyone's exposure on the other side.
           </li>
           <li>
-            <span className="text-fg">Mutualised losses.</span> If liquidators are slow and a position on your side goes
-            under water, the gap and the bounty for removing it are charged to your side, you included.
+            <span className="text-fg">Liquidation.</span> Below maintenance, the first caller takes {penalty} of your position's
+            notional and the position closes a notice later, at an index you do not choose. Below close-out it is closed at once.
+          </li>
+          <li>
+            <span className="text-fg">Mutualised losses.</span> A position between maintenance and close-out stays exposed for a
+            notice. If one on your side goes under water before anyone removes it, the gap and the penalty for removing it are
+            charged to your side, you included.
           </li>
           <li>
             <span className="text-fg">Predictable moves.</span> The notice is what stops a trade on a move that is already under

@@ -36,7 +36,19 @@ async function chainCheck(ethers, params) {
   const era = number === 0n ? 0n : (number - 1n) / params.eraLength;
   const reward = (5n * 10n ** 18n * 4n ** era) / 5n ** era;
   const index = difficulty === 0n ? 0n : (86_400n * params.unitHashrate * reward) / difficulty;
-  return { number, difficulty, era, reward, index, proofOfWork: difficulty > 0n && difficulty < 2n ** 128n };
+  // What one side can hold at its limit, in coin and in block rewards. The second is what to
+  // weigh against a miner's cost of moving the index (docs/security.md, trust assumptions).
+  const capNotional = (params.maxOpenInterest * index) / 10n ** 18n;
+  return {
+    number,
+    difficulty,
+    era,
+    reward,
+    index,
+    capNotional,
+    capInRewards: capNotional / reward,
+    proofOfWork: difficulty > 0n && difficulty < 2n ** 128n,
+  };
 }
 
 async function main() {
@@ -72,6 +84,21 @@ async function main() {
   }
   if (check.index === 0n) {
     throw new Error("The index rounds to zero with these parameters. Raise unitHashrate.");
+  }
+  console.log(
+    `Limit per side   ${ethers.formatEther(check.capNotional)} of notional at that index, ` +
+      `about ${check.capInRewards} block rewards`,
+  );
+  if (check.capNotional < 10n * params.minNotional) {
+    throw new Error(
+      "maxOpenInterest holds fewer than ten positions of the smallest size at this index. Nobody could open one.",
+    );
+  }
+  if (check.capInRewards > 500n) {
+    console.log(
+      "WARNING: a side can hold more than 500 block rewards of notional. Above roughly 1,500 a miner " +
+        "is paid to pause hashrate before its own close (docs/security.md). Lower maxOpenInterest.",
+    );
   }
 
   const existing = await ethers.provider.getCode(p.address);

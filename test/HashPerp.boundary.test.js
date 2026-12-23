@@ -261,7 +261,9 @@ describe("HashPerp boundaries", function () {
         const before = await perp.getIndex();
         // The index triples, so the short owes twice its entry notional: more than the 150% it must post.
         const tripled = DEFAULT_DIFFICULTY / 3n;
-        const after = hashprice(blockReward(1n, p.eraLength), tripled, p.unitHashrate);
+        // The era of the blocks this test mines in, whatever ran before it.
+        const height = BigInt(await ethers.provider.getBlockNumber()) + 10n;
+        const after = hashprice(blockReward(height, p.eraLength), tripled, p.unitHashrate);
         const owed = (size * (after - before)) / WAD;
         expect(owed).to.be.gte(initialMargin(size, before, p));
         await open(perp, alice, true, UNIT, { margin: 400n * WAD });

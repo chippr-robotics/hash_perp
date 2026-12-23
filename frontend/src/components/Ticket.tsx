@@ -3,7 +3,7 @@ import { symbol } from "../config/chains";
 import type { AppData } from "../hooks/useAppData";
 import { useTx } from "../hooks/useTx";
 import { formatBlocksDuration, formatCoin, formatIndex, formatPercent, formatSize, parseAmount } from "../lib/format";
-import { WAD, maintenanceIndex, min, mulDivUp, notional, requiredMargin, type LiquidationMove } from "../lib/perp";
+import { WAD, marginLineIndex, min, mulDivUp, notional, requiredMargin, type LiquidationMove } from "../lib/perp";
 import { Button, Card, Field, Row, cn } from "./ui";
 
 const SIZE_PRESETS = ["0.5", "1", "5", "25", "100"];
@@ -14,12 +14,13 @@ const SIZE_PRESETS = ["0.5", "1", "5", "25", "100"];
  */
 const HEADROOM_BPS = 100n;
 
-export function describeLiquidation(move: LiquidationMove): string {
+/** Where a position crosses a margin line: the index and the move to it, or why there is none. */
+export function describeLiquidation(move: LiquidationMove, below = "Below it now"): string {
   switch (move.kind) {
     case "none":
       return "None above zero";
     case "now":
-      return "Below maintenance now";
+      return below;
     case "move":
       return `${formatIndex(move.index)} (${formatPercent(move.changeWad, 1, true)})`;
   }
@@ -63,9 +64,12 @@ export function Ticket({ data }: { data: AppData }) {
   const noticeTime = formatBlocksDuration(notice, blockTimeMs);
   // The request is mined in the block after the latest at the earliest, and the notice counts from there.
   const opensAt = market.blockNumber + 1n + notice;
-  // A requested position has exactly its margin when it opens, so this is where it would open
-  // below maintenance.
-  const maintenanceAt = size === null ? undefined : maintenanceIndex(size, margin, params.maintenanceMarginRatio);
+  // A requested position has exactly its margin when it opens, so these are where it would open
+  // below maintenance, and below close-out.
+  const maintenanceAt = size === null ? undefined : marginLineIndex(size, margin, params.maintenanceMarginRatio);
+  const closeoutAt = size === null ? undefined : marginLineIndex(size, margin, params.closeoutMarginRatio);
+  const lineText = (at: bigint | undefined): string =>
+    size === null || at === undefined || index === 0n ? "—" : `${formatIndex(at)} (${formatPercent(((at - index) * WAD) / index, 0, true)})`;
 
   const problem =
     data.blocked ??
@@ -169,10 +173,8 @@ export function Ticket({ data }: { data: AppData }) {
           <Row k="From wallet" v={`${formatCoin(fromWallet)} ${symbol}`} />
           <Row k="Notice" v={<span data-testid="ticket-notice">{`${notice.toLocaleString("en-US")} blocks, ${noticeTime}`}</span>} />
           <Row k="Opens from about block" v={<span data-testid="ticket-opens">{opensAt.toLocaleString("en-US")}</span>} />
-          <Row
-            k="Liquidatable if above"
-            v={size === null || maintenanceAt === undefined || index === 0n ? "—" : `${formatIndex(maintenanceAt)} (${formatPercent(((maintenanceAt - index) * WAD) / index, 0, true)})`}
-          />
+          <Row k="Opens below maintenance above" v={<span data-testid="ticket-maintenance">{lineText(maintenanceAt)}</span>} />
+          <Row k="Opens below close-out above" v={<span data-testid="ticket-closeout">{lineText(closeoutAt)}</span>} />
         </dl>
         <p className="mt-3 rounded-xl border border-copper/60 bg-copper-dim/40 px-3 py-2 text-xs text-fg" data-testid="ticket-binding">
           This request is binding. It cannot be withdrawn or changed. The position opens {notice.toLocaleString("en-US")} blocks after the request is mined ({noticeTime}), at the
@@ -180,10 +182,16 @@ export function Ticket({ data }: { data: AppData }) {
         </p>
         <p className="mt-2 text-xs text-muted">
           The execution bounty is paid to whoever sends the transaction that opens the position once the notice has run out. Any transaction that touches the market
-          does that, yours included. Until the position opens, its margin is held apart: it has no exposure, pays and receives nothing, and cannot be liquidated. You
+          does that, yours included. Until the position opens, its margin is held apart: it has no exposure, pays and receives nothing, and nobody can give notice for it or remove it. You
           can add margin while you wait, but not remove it. How much of the position is exposed, and the funding it pays or receives, depend on both sides of the
-          market when it opens and change as others open and close. If the index is above the last figure in the list when the position opens, its margin is below{" "}
-          {formatPercent(params.maintenanceMarginRatio, 0)} of notional and it can be liquidated at once.
+          market when it opens and change as others open and close.
+        </p>
+        <p className="mt-2 text-xs text-muted" data-testid="ticket-liquidation">
+          The last two figures in the list are where this margin stops covering the position. If the index is above the first when the position opens, its margin
+          is below {formatPercent(params.maintenanceMarginRatio, 0)} of notional, the maintenance margin. Anyone can then give notice for it: a penalty of{" "}
+          {formatPercent(params.liquidationPenaltyRatio, 0)} of notional is taken from it, and it closes {notice.toLocaleString("en-US")} blocks later at the index of
+          that block, exposed until then. If the index is above the second, its margin is below {formatPercent(params.closeoutMarginRatio, 0)} of notional, the
+          close-out margin, and anyone can remove it at once for the same penalty.
         </p>
 
         {problem ? (

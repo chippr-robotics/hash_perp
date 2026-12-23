@@ -47,10 +47,11 @@ contract HashPerpFuzz {
                 eraLength: 5_000_000,
                 unitHashrate: 1e9,
                 // Well under the fuzzer's largest gap between blocks, so that requests fall due.
-                noticeBlocks: 40,
+                noticeBlocks: 250,
                 fundingIntervalBlocks: 50,
                 initialMarginRatio: 0.2e18,
                 maintenanceMarginRatio: 0.1e18,
+                closeoutMarginRatio: 0.04e18,
                 liquidationPenaltyRatio: 0.02e18,
                 premiumScale: 0.1e18,
                 fundingK: 0.5e18,
@@ -96,7 +97,12 @@ contract HashPerpFuzz {
     function request(uint8 actorSeed, bool isLong, uint256 notionalSeed, uint256 marginSeed) external {
         uint256 index = PERP.getIndex();
         if (index == 0) return;
-        uint256 size = (_bound(notionalSeed, 0.001 ether, 50 ether) * WAD) / index;
+        // One request in four is small enough for the price of a request to matter beside it.
+        uint256 notional =
+            notionalSeed % 4 == 0
+                ? _bound(notionalSeed, 0.001 ether, 0.1 ether)
+                : _bound(notionalSeed, 0.001 ether, 50 ether);
+        uint256 size = (notional * WAD) / index;
         if (size < PERP.MIN_SIZE()) return;
         // 100% to 500% of the initial requirement, plus a wei for rounding.
         uint256 margin = (((size * index) / WAD + 1) * PERP.INITIAL_MARGIN_RATIO()) / WAD + 1;
@@ -207,7 +213,8 @@ contract HashPerpFuzz {
     function removeMargin(uint256 positionSeed, uint256 amount) external {
         PERP.poke(type(uint256).max);
         (bool found, HashPerp.PositionView memory v) = _pick(positionSeed);
-        if (!found) return;
+        // A position that gave all it had for its notice has no margin left to take.
+        if (!found || v.position.margin == 0) return;
         uint256 value = _bound(amount, 1, uint256(v.position.margin));
         (bool ok, ) = FuzzActor(payable(v.position.owner)).forward(
             abi.encodeCall(HashPerp.removeMargin, (v.id, value)),
@@ -226,22 +233,49 @@ contract HashPerpFuzz {
         PERP.poke(type(uint256).max);
         (bool found, HashPerp.PositionView memory v) = _pick(positionSeed);
         if (!found) return;
-        FuzzActor keeper = _actor(actorSeed);
+        _liquidate(_actor(actorSeed), v);
+    }
+
+    /// @dev As a keeper does: looks for a position it would be paid to give notice for, before
+    ///      one that is to be removed, and liquidates that. A random pick seldom finds a position
+    ///      between its maintenance and close-out margins.
+    function liquidateFound(uint8 actorSeed) external {
+        PERP.poke(type(uint256).max);
+        HashPerp.PositionView[] memory views = PERP.getPositions(0, 32);
+        uint256 chosen = views.length;
+        for (uint256 i = 0; i < views.length; ++i) {
+            if (!views[i].liquidatable) continue;
+            chosen = i;
+            if (!views[i].closeout) break;
+        }
+        if (chosen < views.length) _liquidate(_actor(actorSeed), views[chosen]);
+    }
+
+    function _liquidate(FuzzActor keeper, HashPerp.PositionView memory v) internal {
         uint256 ownerBefore = PERP.marginBalance(v.position.owner);
         uint256 keeperBefore = PERP.marginBalance(address(keeper));
         (bool ok, bytes memory result) = keeper.forward(abi.encodeCall(HashPerp.liquidate, (v.id)), 0);
         // Liquidation succeeds exactly when the view says the position is liquidatable, which it
-        // never says of a position that is waiting.
+        // never says of a position that is waiting, nor of one that has had its notice and is
+        // above its close-out margin.
         assert(ok == v.liquidatable);
         if (!ok) return;
         assert(v.position.active);
+        assert(v.equity < int256(v.maintenanceMargin));
         uint256 bounty = abi.decode(result, (uint256));
-        // The bounty is the penalty where the position or its side's pot can pay it, and never
-        // more. The position pays first and its owner keeps the rest.
         uint256 penalty = (v.notional * PERP.LIQUIDATION_PENALTY_RATIO()) / WAD;
+        assert(bounty <= penalty);
+        if (!v.closeout) {
+            _checkNotice(v, bounty, penalty);
+            // Only the liquidator is paid. The owner is paid when the close is executed.
+            assert(PERP.marginBalance(address(keeper)) == keeperBefore + bounty);
+            if (v.position.owner != address(keeper)) assert(PERP.marginBalance(v.position.owner) == ownerBefore);
+            return;
+        }
+        // Removed at once. The bounty is the penalty where the position or its side's pot can
+        // pay it. The position pays first and its owner keeps the rest.
         uint256 fromPosition = v.closeValue < penalty ? v.closeValue : penalty;
         uint256 returned = v.closeValue - fromPosition;
-        assert(bounty <= penalty);
         assert(bounty >= fromPosition);
         if (v.position.owner == address(keeper)) {
             assert(PERP.marginBalance(address(keeper)) == keeperBefore + bounty + returned);
@@ -249,6 +283,28 @@ contract HashPerpFuzz {
             assert(PERP.marginBalance(address(keeper)) == keeperBefore + bounty);
             assert(PERP.marginBalance(v.position.owner) == ownerBefore + returned);
         }
+    }
+
+    /// @dev What a liquidation that gave notice must leave: the position in place and exposed,
+    ///      worth what it was less the bounty and the price of its request, and due to close a
+    ///      notice from now.
+    function _checkNotice(HashPerp.PositionView memory v, uint256 bounty, uint256 penalty) internal view {
+        assert(v.position.closeFromBlock == 0);
+        // The penalty, unless the position would be paid less than that after its request, or
+        // would be left below its close-out margin.
+        int256 line = int256((v.notional * PERP.CLOSEOUT_MARGIN_RATIO()) / WAD);
+        assert(v.closeValue >= BOUNTY && v.equity - int256(BOUNTY) >= line);
+        uint256 most = v.closeValue - BOUNTY;
+        if (uint256(v.equity - line) - BOUNTY < most) most = uint256(v.equity - line) - BOUNTY;
+        assert(bounty == (penalty < most ? penalty : most));
+        HashPerp.PositionView memory left = PERP.previewPosition(v.id);
+        assert(left.position.active && left.position.size == v.position.size);
+        assert(left.position.closeFromBlock == block.number + PERP.NOTICE_BLOCKS());
+        assert(left.equity == v.equity - int256(bounty + BOUNTY));
+        assert(left.effectiveSize == v.effectiveSize);
+        // Notice is given once, and does not leave the position where it can be removed.
+        assert(left.equity >= line);
+        assert(!left.liquidatable && !left.closeout);
     }
 
     /// @dev Liquidates without emptying the queue first, as a keeper on a chain would.
@@ -261,6 +317,16 @@ contract HashPerpFuzz {
     }
 
     /// @dev Moves difficulty by a factor between 0.5x and 2x, with an occasional 10x shock.
+    /// @dev Moves difficulty by up to 3% either way, as a day on a chain does, so that positions
+    ///      cross their lines and do not only jump over them.
+    function nudgeDifficulty(uint256 seed) external {
+        uint256 next = (_difficulty * _bound(seed, 970, 1030)) / 1000;
+        if (next < MIN_DIFFICULTY) next = MIN_DIFFICULTY;
+        if (next > MAX_DIFFICULTY) next = MAX_DIFFICULTY;
+        _difficulty = next;
+        PERP.setDifficulty(next);
+    }
+
     function moveDifficulty(uint256 seed) external {
         uint256 factor = seed % 20 == 0 ? (seed % 2 == 0 ? 1000 : 10) : _bound(seed, 50, 200);
         uint256 next = (_difficulty * factor) / 100;

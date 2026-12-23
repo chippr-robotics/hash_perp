@@ -68,6 +68,7 @@ function paramsFor(seed, rand, block) {
     fundingIntervalBlocks: pick([1n, 20n, 270n]),
     initialMarginRatio: leveraged ? WAD / 5n : (WAD * 150n) / 100n,
     maintenanceMarginRatio: leveraged ? WAD / 10n : (WAD * 85n) / 100n,
+    closeoutMarginRatio: leveraged ? pick([WAD / 25n, WAD / 50n, WAD / 10n - 1n]) : pick([WAD / 4n, WAD / 20n]),
     liquidationPenaltyRatio: leveraged ? WAD / 50n : WAD / 20n,
     premiumScale: pick([0n, WAD / 10n, WAD / 2n]),
     fundingK: pick([0n, WAD / 8n, 2n * WAD]),
@@ -278,7 +279,19 @@ describe("HashPerp invariants (randomised)", function () {
           expect(v.closeValue, `${where}: closeValue above equity`).to.be.lte(v.equity > 0n ? v.equity : 0n);
           expect(v.effectiveSize, `${where}: effective size above size`).to.be.lte(v.position.size);
           // 6. Margin is measured at the index now, and the view agrees with itself.
-          expect(v.liquidatable, `${where}: liquidatable`).to.equal(v.equity < v.maintenanceMargin);
+          // Below maintenance a position is removed at once if it is below the close-out margin.
+          // One that is not closing yet is also removed if it cannot pay for the request that
+          // would close it, out of what it would be paid, and still be at that margin. Any
+          // other is given notice, once.
+          const below = v.equity < v.maintenanceMargin;
+          const line = (v.notional * p.closeoutMarginRatio) / WAD;
+          const closing = v.position.closeFromBlock !== 0n;
+          const cannotPay = v.closeValue < p.executionBounty || v.equity - p.executionBounty < line;
+          const closeout = below && (v.equity < line || (!closing && cannotPay));
+          expect(v.closeout, `${where}: closeout`).to.equal(closeout);
+          expect(v.liquidatable, `${where}: liquidatable`).to.equal(
+            below && (closeout || v.position.closeFromBlock === 0n),
+          );
         });
         expect(sum.long.size, `${where}: long open interest`).to.equal(market.longOpenInterest);
         expect(sum.short.size, `${where}: short open interest`).to.equal(market.shortOpenInterest);

@@ -140,9 +140,9 @@ describe("HashPerp gas", function () {
       const second = await open(perp, carol, false, UNIT / 10n, { executor: keeper });
       await perp.connect(carol).requestClose(thin.id);
       await perp.connect(carol).requestClose(second.id);
-      // Shorts are the heavier side here and carry three quarters of the move each, so it takes
-      // a larger one to put both under maintenance.
-      await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 150n);
+      // A closing position is removed only below its close-out margin. Shorts are the heavier
+      // side here and carry three quarters of the move each, so it takes a large one.
+      await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 250n);
       await perp.connect(keeper).liquidate(thin.id);
       await perp.connect(keeper).liquidate(second.id);
       // Keep the fixture's own positions out of the way of the measured call.

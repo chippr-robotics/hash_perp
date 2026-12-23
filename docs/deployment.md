@@ -41,11 +41,17 @@ blocks is a setting for a functional test: it is far too short to do what the no
 deployment meant to hold value must not copy it.
 
 The script refuses a parameter file that the constructor would accept but that makes a market
-nobody should use: a notice under 100 blocks, a dust floor under 0.01 coin, a penalty above a
-quarter of maintenance or below 0.1%, initial margin below notional, maintenance below 1%, a
+nobody should use: a notice under 100 blocks, a dust floor under 0.01 coin, a penalty below
+0.1%, a close-out margin above half of maintenance or below twice the penalty, initial margin
+below notional, maintenance below 1%, a
 funding interval under 100 blocks, a funding cap above 10% per interval, no execution bounty, or
 an execution bounty above a tenth of the dust floor. See `checkParams` in
 `scripts/deploy/create2.js`.
+
+On a live network the script also reads the latest block and prints the index the market would
+start at and what one side can hold at its limit, in coin and in block rewards. It stops if the
+limit holds fewer than ten positions of the smallest size, and warns above 500 block rewards: the
+limit is what bounds a miner's gain from moving the index (mechanism.md, section 8).
 
 ## 2. Check against the chain
 
@@ -114,9 +120,14 @@ transaction (see [Integrating](../README.md#integrating)). Every other call that
 executes up to two due requests on its way and collects their bounties, so in a busy market the
 queue moves without a keeper and `poke` often finds nothing to do.
 
-**Liquidations.** Watch `previewPosition(id).liquidatable`, or page through `getPositions`. A
-position that is waiting out its notice cannot be liquidated; one whose close has been requested
-can be, until the close is executed. `liquidate` executes up to two due requests before it looks at
+**Liquidations.** Watch `previewPosition(id).liquidatable`, or page through `getPositions`. Below
+maintenance, `liquidate` gives notice for the position: the caller is credited the penalty out of
+it, and the position is closed from the queue a notice later. Below the close-out margin
+(`closeout` in the view) the call removes it at once. A position that is waiting out its notice
+cannot be liquidated; one that is already closing can only be removed, below close-out. Removing
+positions promptly matters to everyone on their side: a position left under water is charged to
+its side when it goes, including to positions that became active after the loss. `liquidate`
+executes up to two due requests before it looks at
 its target. If the target's own close is one of them the call reverts with `UnknownPosition`: the
 position is leaving by its close, and `poke` executes that for the execution bounty instead.
 

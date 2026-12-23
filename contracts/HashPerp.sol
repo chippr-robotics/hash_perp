@@ -38,6 +38,12 @@ import {Hashprice} from "./libraries/Hashprice.sol";
 ///  paid. The requester does not choose the block; whoever executes first does, and the bounty
 ///  is there so that somebody executes as soon as a request is due.
 ///
+///  Liquidation. A position whose equity is below its maintenance margin is not removed: anyone
+///  may give notice for it, for a penalty taken from the position, and it then leaves like any
+///  other, `noticeBlocks` later. Removing it at once would be a way out without notice, open to
+///  an owner who chooses not to add margin. Only a position below the much lower close-out
+///  margin is removed in the block that finds it so.
+///
 ///  Funding. The synthetic mark is `index * (1 + premiumScale * skew)`, `skew = (L - S) / (L + S)`.
 ///  The heavier side pays `rate * effectiveSize * index` per funding interval and the lighter side
 ///  receives it: like profit and loss, funding accrues on the matched size only, so nobody pays
@@ -60,6 +66,9 @@ contract HashPerp is ReentrancyGuard {
     // ---------------------------------------------------------------------------------------------
 
     /// @notice Deployment parameters. All ratios are 18-decimal fixed point (1e18 = 100%).
+    /// @dev The constructor refuses values the arithmetic cannot take. It does not judge whether a
+    ///      set makes a market worth using: a limit below the smallest position, no bounties or a
+    ///      notice of one block all pass. `scripts/deploy/create2.js` refuses those.
     struct Params {
         /// ECIP-1017 era length in blocks: 5,000,000 on ETC, 2,000,000 on Mordor.
         uint256 eraLength;
@@ -71,9 +80,12 @@ contract HashPerp is ReentrancyGuard {
         uint256 fundingIntervalBlocks;
         /// Equity required to open, and to remain after removing margin, as a fraction of notional.
         uint256 initialMarginRatio;
-        /// Equity below this fraction of notional makes a position liquidatable. At most 100%: a
-        /// long holding its whole notional cannot lose more.
+        /// Equity below this fraction of notional lets anyone give notice for a position. At most
+        /// 100%: a long holding its whole notional cannot lose more.
         uint256 maintenanceMarginRatio;
+        /// Equity below this fraction of notional lets anyone remove a position at once. Below
+        /// maintenance, and at least the penalty.
+        uint256 closeoutMarginRatio;
         /// Liquidator bounty as a fraction of notional.
         uint256 liquidationPenaltyRatio;
         /// Mark premium over the index when one side holds all open interest.
@@ -143,11 +155,14 @@ contract HashPerp is ReentrancyGuard {
         uint256 closeValue;
         /// `size * index` as of this block, in wei.
         uint256 notional;
-        /// Equity below this is liquidatable.
+        /// Equity below this lets anyone give notice for the position.
         uint256 maintenanceMargin;
         /// Size that currently carries index exposure.
         uint256 effectiveSize;
+        /// Whether `liquidate` would succeed in this block.
         bool liquidatable;
+        /// Whether it would remove the position at once, and not give notice for it.
+        bool closeout;
     }
 
     /// @notice Market state as of this block, including accrual not yet written to storage.
@@ -215,6 +230,7 @@ contract HashPerp is ReentrancyGuard {
     uint256 public immutable FUNDING_INTERVAL_BLOCKS;
     uint256 public immutable INITIAL_MARGIN_RATIO;
     uint256 public immutable MAINTENANCE_MARGIN_RATIO;
+    uint256 public immutable CLOSEOUT_MARGIN_RATIO;
     uint256 public immutable LIQUIDATION_PENALTY_RATIO;
     uint256 public immutable PREMIUM_SCALE;
     uint256 public immutable FUNDING_K;
@@ -284,6 +300,17 @@ contract HashPerp is ReentrancyGuard {
     event CloseRequested(uint256 indexed id, address indexed owner, uint256 closeFromBlock);
     /// @param paid Wei credited to the owner.
     event PositionClosed(uint256 indexed id, address indexed owner, int256 equity, uint256 paid, uint256 index);
+    /// @notice `liquidator` gave notice for a position below its maintenance margin and was
+    ///         credited `bounty` from it. A `CloseRequested` for the position precedes this.
+    event LiquidationNotice(
+        uint256 indexed id,
+        address indexed owner,
+        address indexed liquidator,
+        int256 equity,
+        uint256 bounty,
+        uint256 index
+    );
+    /// @notice A position below its close-out margin was removed.
     event PositionLiquidated(
         uint256 indexed id,
         address indexed owner,
@@ -345,7 +372,8 @@ contract HashPerp is ReentrancyGuard {
             p.maintenanceMarginRatio > WAD ||
             p.initialMarginRatio <= p.maintenanceMarginRatio ||
             p.initialMarginRatio > 100 * WAD ||
-            p.liquidationPenaltyRatio > p.maintenanceMarginRatio ||
+            p.closeoutMarginRatio >= p.maintenanceMarginRatio ||
+            p.liquidationPenaltyRatio > p.closeoutMarginRatio ||
             p.premiumScale >= WAD ||
             p.fundingK > 1000 * WAD ||
             p.fundingCap > WAD ||
@@ -360,6 +388,7 @@ contract HashPerp is ReentrancyGuard {
         FUNDING_INTERVAL_BLOCKS = p.fundingIntervalBlocks;
         INITIAL_MARGIN_RATIO = p.initialMarginRatio;
         MAINTENANCE_MARGIN_RATIO = p.maintenanceMarginRatio;
+        CLOSEOUT_MARGIN_RATIO = p.closeoutMarginRatio;
         LIQUIDATION_PENALTY_RATIO = p.liquidationPenaltyRatio;
         PREMIUM_SCALE = p.premiumScale;
         FUNDING_K = p.fundingK;
@@ -484,13 +513,7 @@ contract HashPerp is ReentrancyGuard {
         if (p.closeFromBlock != 0) revert CloseAlreadyRequested(positionId);
 
         _debit(msg.sender, EXECUTION_BOUNTY);
-        uint256 closeFromBlock = block.number + NOTICE_BLOCKS;
-        p.closeFromBlock = uint64(closeFromBlock);
-        _requests.push(
-            Request({positionId: uint64(positionId), executableFromBlock: uint64(closeFromBlock), isClose: true})
-        );
-
-        emit CloseRequested(positionId, msg.sender, closeFromBlock);
+        _queueClose(positionId, p);
     }
 
     /// @notice Moves `amount` from the caller's balance into a position's margin, active or not.
@@ -539,37 +562,50 @@ contract HashPerp is ReentrancyGuard {
         emit MarginRemoved(positionId, amount);
     }
 
-    /// @notice Closes an active position whose equity is below its maintenance margin, at once.
-    ///         Anyone may call it. The caller is credited the bounty; the rest of what the
-    ///         position is worth goes to its owner. What the position cannot pay of the bounty
-    ///         comes from its side's pot, so that a position with nothing left is still worth
-    ///         removing.
+    /// @notice Liquidates an active position whose equity is below its maintenance margin. Anyone
+    ///         may call it and is credited the bounty.
+    ///
+    ///         Above the close-out margin the position is not removed. Notice is given for it:
+    ///         the bounty and the price of the request come out of the position, and it is
+    ///         closed `noticeBlocks` later like any other, exposed until then. The bounty is the
+    ///         penalty or what the position holds above its close-out margin, whichever is less,
+    ///         so that giving notice never makes a position removable. A position that is
+    ///         already closing has had its notice and cannot be charged for another.
+    ///
+    ///         Below the close-out margin the position is removed at once. The bounty comes out
+    ///         of what it is worth and the rest goes to its owner. What the position cannot pay
+    ///         of the bounty comes from its side's pot while the pot holds anything, so that a
+    ///         position with nothing left is still worth removing.
     /// @return bounty Wei credited to the caller.
     function liquidate(uint256 positionId) external nonReentrant returns (uint256 bounty) {
         uint256 index = _accrue();
         _advance(index, REQUESTS_PER_CALL);
         Position storage p = _position(positionId);
         if (!p.active) revert NotActive(positionId);
-        address owner = p.owner;
-        bool isLong = p.isLong;
+        Side storage side = p.isLong ? _long : _short;
 
-        uint256 penalty;
-        {
-            uint256 notional = Math.mulDiv(p.size, index, WAD);
-            uint256 maintenance = Math.mulDiv(notional, MAINTENANCE_MARGIN_RATIO, WAD);
-            int256 current = _equity(p, (isLong ? _long : _short).acc);
-            if (current >= int256(maintenance)) revert NotLiquidatable(current, maintenance);
-            penalty = Math.mulDiv(notional, LIQUIDATION_PENALTY_RATIO, WAD);
-        }
+        uint256 notional = Math.mulDiv(p.size, index, WAD);
+        int256 current = _equity(p, side.acc);
+        (uint256 maintenance, bool closeout, uint256 spare) = _liquidation(
+            current,
+            notional,
+            side.pot,
+            p.closeFromBlock != 0
+        );
+        if (current >= int256(maintenance)) revert NotLiquidatable(current, maintenance);
+        uint256 penalty = Math.mulDiv(notional, LIQUIDATION_PENALTY_RATIO, WAD);
 
-        (int256 equity, uint256 paid) = _settle(positionId, p);
-        bounty = Math.min(paid, penalty);
-        uint256 returned = paid - bounty;
-        if (bounty < penalty) bounty += _takeFromSide(positionId, isLong, penalty - bounty);
+        if (closeout) return _remove(positionId, p, penalty, index);
 
+        if (p.closeFromBlock != 0) revert CloseAlreadyRequested(positionId);
+        bounty = Math.min(penalty, spare);
+        // The position's gains and losses so far become its margin, less what it pays.
+        p.margin = (uint256(current) - bounty - EXECUTION_BOUNTY).toUint128();
+        p.entryAcc = side.acc;
+        side.pot -= bounty + EXECUTION_BOUNTY;
+        _queueClose(positionId, p);
         _credit(msg.sender, bounty);
-        _credit(owner, returned);
-        emit PositionLiquidated(positionId, owner, msg.sender, equity, bounty, returned, index);
+        emit LiquidationNotice(positionId, p.owner, msg.sender, current, bounty, index);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -587,6 +623,8 @@ contract HashPerp is ReentrancyGuard {
     }
 
     /// @notice Funding rate per interval, 18 decimals. Positive: longs pay shorts.
+    /// @dev At the open interest in storage: requests that are due and not yet executed are not
+    ///      counted. See `getMarket`.
     function getFundingRate() external view returns (int256) {
         return _fundingRate(_long.openInterest, _short.openInterest);
     }
@@ -608,6 +646,9 @@ contract HashPerp is ReentrancyGuard {
     }
 
     /// @notice A position with its equity, close value and liquidation status as of this block.
+    /// @dev Accrual is brought forward to this block; the queue is not. While `dueRequests()` is
+    ///      not zero the next call that touches the market executes some of them first, and the
+    ///      position's exposed size, and with it what it gains and pays from then on, can change.
     function previewPosition(uint256 positionId) external view returns (PositionView memory) {
         _position(positionId);
         return _view(positionId, _computeAccrual());
@@ -667,6 +708,8 @@ contract HashPerp is ReentrancyGuard {
     }
 
     /// @notice Market state as of this block.
+    /// @dev Accrual is brought forward to this block; the queue is not. Open interest, skew, mark
+    ///      and funding rate are those before the `dueRequests` reported here are executed.
     function getMarket() external view returns (MarketView memory m) {
         Accrual memory a = _computeAccrual();
         uint256 longOi = _long.openInterest;
@@ -703,6 +746,7 @@ contract HashPerp is ReentrancyGuard {
                 fundingIntervalBlocks: FUNDING_INTERVAL_BLOCKS,
                 initialMarginRatio: INITIAL_MARGIN_RATIO,
                 maintenanceMarginRatio: MAINTENANCE_MARGIN_RATIO,
+                closeoutMarginRatio: CLOSEOUT_MARGIN_RATIO,
                 liquidationPenaltyRatio: LIQUIDATION_PENALTY_RATIO,
                 premiumScale: PREMIUM_SCALE,
                 fundingK: FUNDING_K,
@@ -838,6 +882,37 @@ contract HashPerp is ReentrancyGuard {
         _credit(msg.sender, executed * EXECUTION_BOUNTY);
     }
 
+    /// @dev Queues the close of an active position, a notice from now. The bounty for executing
+    ///      it has been taken by the caller.
+    function _queueClose(uint256 positionId, Position storage p) internal {
+        uint256 closeFromBlock = block.number + NOTICE_BLOCKS;
+        p.closeFromBlock = uint64(closeFromBlock);
+        _requests.push(
+            Request({positionId: uint64(positionId), executableFromBlock: uint64(closeFromBlock), isClose: true})
+        );
+        emit CloseRequested(positionId, p.owner, closeFromBlock);
+    }
+
+    /// @dev Removes a position below its close-out margin. The liquidator is paid out of what it
+    ///      is worth, then out of its side's pot; its owner keeps the rest.
+    function _remove(
+        uint256 positionId,
+        Position storage p,
+        uint256 penalty,
+        uint256 index
+    ) internal returns (uint256 bounty) {
+        address owner = p.owner;
+        bool isLong = p.isLong;
+        (int256 equity, uint256 paid) = _settle(positionId, p);
+        bounty = Math.min(paid, penalty);
+        uint256 returned = paid - bounty;
+        if (bounty < penalty) bounty += _takeFromSide(positionId, isLong, penalty - bounty);
+
+        _credit(msg.sender, bounty);
+        _credit(owner, returned);
+        emit PositionLiquidated(positionId, owner, msg.sender, equity, bounty, returned, index);
+    }
+
     /// @dev Puts a requested position on its side. From here it has exposure.
     function _activate(uint256 positionId, uint256 index) internal {
         Position storage p = _positions[positionId];
@@ -917,6 +992,28 @@ contract HashPerp is ReentrancyGuard {
         return int256(uint256(p.margin)) + pnl;
     }
 
+    /// @dev The maintenance margin of a position, whether a position below it is removed at once,
+    ///      and if it is not, what a notice may take from it besides the price of its request.
+    ///
+    ///      A position that is closing is removed when its equity is below the close-out margin.
+    ///      One that is not would first be given notice, and has to pay for the request: it is
+    ///      removed when it cannot do that out of what it would be paid and still be at its
+    ///      close-out margin afterwards. So no position is below that margin because of a notice.
+    function _liquidation(
+        int256 equity,
+        uint256 notional,
+        uint256 pot,
+        bool closing
+    ) internal view returns (uint256 maintenance, bool closeout, uint256 spare) {
+        maintenance = Math.mulDiv(notional, MAINTENANCE_MARGIN_RATIO, WAD);
+        int256 above = equity - int256(Math.mulDiv(notional, CLOSEOUT_MARGIN_RATIO, WAD));
+        if (above < 0) return (maintenance, true, 0);
+        if (closing) return (maintenance, false, 0);
+        uint256 most = Math.min(uint256(above), pot);
+        if (most < EXECUTION_BOUNTY) return (maintenance, true, 0);
+        spare = most - EXECUTION_BOUNTY;
+    }
+
     /// @dev What a position with `equity` is paid when it leaves a side holding `pot`.
     function _closeValue(int256 equity, uint256 pot) internal pure returns (uint256) {
         return equity <= 0 ? 0 : Math.min(uint256(equity), pot);
@@ -992,7 +1089,16 @@ contract HashPerp is ReentrancyGuard {
         v.closeValue = _closeValue(v.equity, isLong ? a.longPot : a.shortPot);
         // The position is active, so its side's open interest is at least its size.
         v.effectiveSize = Math.mulDiv(p.size, Math.min(longOi, shortOi), isLong ? longOi : shortOi);
-        v.liquidatable = v.equity < int256(v.maintenanceMargin);
+        if (v.equity < int256(v.maintenanceMargin)) {
+            (, v.closeout, ) = _liquidation(
+                v.equity,
+                v.notional,
+                isLong ? a.longPot : a.shortPot,
+                p.closeFromBlock != 0
+            );
+            // Notice can be given once. A position that is closing can only be removed.
+            v.liquidatable = v.closeout || p.closeFromBlock == 0;
+        }
     }
 
     function _credit(address account, uint256 amount) internal {

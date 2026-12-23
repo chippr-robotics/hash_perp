@@ -34,7 +34,8 @@ rate    = clamp(K × premium, ±cap)        heavier side pays rate × exposed si
 notice  = noticeBlocks                    a position is requested, and opens a notice later at the
                                           index of that time; a close is requested the same way
 equity  = margin + exposed size × Δindex ± funding
-                                          liquidatable below 85% of notional at the current index
+                                          below 85% of notional at the current index anyone can
+                                          give notice for a position; below 25% it is removed
 ```
 
 `difficulty` is the difficulty of the block that reads it. Under ETC's rule the producer of a
@@ -66,7 +67,7 @@ executes a request.
 | `requestOpen(isLong, size, margin)` payable                 | Takes the margin and one execution bounty; the position becomes active `noticeBlocks` later      |
 | `requestClose(id)` payable                                  | Takes one execution bounty; the position is closed `noticeBlocks` later and keeps exposure until |
 | `addMargin(id, amount)` payable, `removeMargin(id, amount)` | Moves margin; removal needs an active position and must leave the initial margin                 |
-| `liquidate(id)`                                             | Anyone; closes an active position below maintenance at once and pays the caller a bounty         |
+| `liquidate(id)`                                             | Anyone; below maintenance gives notice for a position, below close-out removes it; pays a bounty |
 | `poke(maxRequests)`                                         | Anyone; accrues, executes up to `maxRequests` due requests and pays the caller their bounties    |
 
 Any `msg.value` sent with a payable call is credited to the sender's margin balance first, and the
@@ -92,8 +93,8 @@ Events: `PositionRequested`, `PositionOpened`, `CloseRequested`, `PositionClosed
   the market can execute the request, oldest requests first, and `PositionOpened` reports the index
   the position opened at. Until then the position is on no side and has no exposure.
 - **Closing is the same.** `requestClose(id)` costs one more bounty and gives `closeFromBlock` in
-  `CloseRequested`. The position keeps its exposure, and can be liquidated, until the close is
-  executed. `PositionClosed` reports what was paid to the margin balance; `withdraw` takes it out.
+  `CloseRequested`. The position keeps its exposure until the close is executed, and is removed
+  before that only if it falls below its close-out margin. `PositionClosed` reports what was paid to the margin balance; `withdraw` takes it out.
 - **Requests are binding.** There is no cancel, no index limit and no minimum payout. Margin is not
   checked again when the position becomes active, so a position the index outran during the notice
   starts below its initial margin and, after a rise of about 76%, below maintenance. Add margin
@@ -117,10 +118,18 @@ Events: `PositionRequested`, `PositionOpened`, `CloseRequested`, `PositionClosed
   (`frontend/src/lib/gas.ts`).
 - **Margin follows the index.** Maintenance is 85% of `size × index` now, not at entry. A position
   that is not fully matched can fall below it as the index rises; watch `previewPosition`.
+- **Liquidation gives notice.** `liquidate` on a position below maintenance (85%) credits the
+  caller up to 5% of its notional out of the position and queues its close; the position stays
+  exposed until then. `LiquidationNotice` and `CloseRequested` report it. Only below the close-out margin
+  (25%) is the position removed in the same block (`PositionLiquidated`). `previewPosition` gives
+  `liquidatable` (the call would succeed) and `closeout` (it would remove). A position that is
+  already closing cannot be given notice again: the call reverts with `CloseAlreadyRequested`.
 - **Liquidating behind a close.** `liquidate` reverts with `UnknownPosition` when the target's own
   close is one of the two due requests the call executes first. Send `poke` instead.
-- **Views describe the latest block.** A transaction mined later accrues at least one more block
-  and may find more requests due.
+- **Views describe the latest block, before any request is executed.** A transaction mined later
+  accrues at least one more block and may find more requests due. While `dueRequests()` is not
+  zero, the open interest, skew, funding rate and each position's exposed size are those of the
+  market before those requests are executed; the first call that touches it changes them.
 
 ## Repository
 

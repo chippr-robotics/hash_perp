@@ -27,7 +27,8 @@ const abi = parseAbi([
 ]);
 
 // deploy-local.js leaves the index at 2 coins per unit per day with this difficulty, and deploys
-// with a notice of this many blocks and Mordor's execution bounty.
+// with a notice of this many blocks and Mordor's other parameters: an execution bounty of 0.002,
+// maintenance at 85% of notional, close-out at 25% and a liquidation penalty of 5%.
 const BASE_DIFFICULTY = 216_000_000n;
 const NOTICE_BLOCKS = 5;
 const BOUNTY = parseEther("0.002");
@@ -158,6 +159,15 @@ async function waitForText(locator, pattern, what) {
   }
 }
 
+/** Wait until a button can be pressed. */
+async function waitForEnabled(button, what) {
+  const deadline = Date.now() + 30_000;
+  while (await button.isDisabled()) {
+    if (Date.now() > deadline) throw new Error(what);
+    await button.page().waitForTimeout(300);
+  }
+}
+
 /** Wait until the element shows text other than `before`. */
 async function waitForChange(locator, before, what) {
   const deadline = Date.now() + 30_000;
@@ -220,8 +230,16 @@ async function main() {
     await waitForText(page.getByTestId("ticket-margin"), /^15\.1500/, "margin on the ticket");
     await waitForText(page.getByTestId("ticket-bounty"), /^0\.002000/, "bounty on the ticket");
     await waitForText(page.getByTestId("ticket-notice"), /^5 blocks, /, "notice on the ticket");
+    // 15.15 covers 85% of 5 units up to an index of 15.15 / 4.25, and 25% up to 15.15 / 1.25.
+    await waitForText(page.getByTestId("ticket-maintenance"), /^3\.5647 \(\+78%\)$/, "index at which the position would open below maintenance");
+    await waitForText(page.getByTestId("ticket-closeout"), /^12\.1200 \(\+506%\)$/, "index at which the position would open below close-out");
+    await waitForText(
+      page.getByTestId("ticket-liquidation"),
+      /below 85% of notional, the maintenance margin\. Anyone can then give notice for it: a penalty of\s+5% of notional .* closes 5 blocks later .* below 25% of notional, the\s+close-out margin, and anyone can remove it at once/,
+      "the liquidation terms on the ticket",
+    );
     await waitForText(page.getByTestId("ticket-binding"), /This request is binding\. It cannot be withdrawn/, "the binding warning");
-    ok("states the margin, the bounty, the notice and that a request is binding");
+    ok("states the margin, the bounty, the notice, both margin lines and that a request is binding");
 
     await page.getByRole("button", { name: "Request long" }).click();
     await confirmed(page, "Request long 5");
@@ -235,7 +253,7 @@ async function main() {
     await waitForText(page.getByTestId("queue"), /Queue: 1 waiting, 0 due/, "queue with one request waiting");
     const longRow = page.getByTestId("row-1");
     await waitForText(longRow.getByTestId("status"), /Opening in [1-5] blocks?/, "status of the requested position in the table");
-    if (await longRow.getByRole("button", { name: "Liquidate" }).count()) throw new Error("a position waiting to open offers Liquidate");
+    if (await longRow.getByRole("button").count()) throw new Error("a position waiting to open offers an action in the table");
     if (await mine.getByRole("button", { name: "Remove", exact: true }).count()) throw new Error("a position waiting to open offers Remove");
     if (await mine.getByRole("button", { name: "Request close" }).count()) throw new Error("a position waiting to open offers Request close");
     ok("requests a long: margin and bounty leave the balance, and the position waits on no side");
@@ -268,6 +286,7 @@ async function main() {
       "skew summary",
     );
     await waitForText(mine, /Exposed\s*2 kH\/s/, "exposed size of the long");
+    await waitForText(mine.getByTestId("lines"), /^85% \/ 25%$/, "maintenance and close-out on the position");
     ok("shows the heavier side scaled to the matched amount once the counterparty's short opens");
 
     // Index 2 → 2.5: the long gains 0.5 on each of its 2 exposed units, less the funding it pays
@@ -291,28 +310,67 @@ async function main() {
     ok("adds and removes margin against the requirement at the current index");
 
     const shortRow = page.getByTestId("row-2");
-    if (!(await shortRow.getByRole("button", { name: "Liquidate" }).isDisabled())) throw new Error("Liquidate should be disabled above maintenance");
-    ok("keeps Liquidate disabled above maintenance");
+    const shortNote = page.getByTestId("note-2");
+    if (!(await shortRow.getByRole("button", { name: "Give notice" }).isDisabled())) throw new Error("Give notice should be disabled above maintenance");
+    if (await shortNote.count()) throw new Error("a position above maintenance carries a liquidation note");
+    ok("keeps Give notice disabled above maintenance");
 
-    // Index → 3.4: the short has lost 2.8 on 2 units, leaving 3.2 against 85% of a notional of 6.8.
+    // Index → 3.4: the short has lost 2.8 on 2 units, leaving 3.2 against a notional of 6.8. That is
+    // below maintenance, 5.78, and above close-out, 1.7: notice can be given, for a penalty of 0.34.
     await moveIndexTo(3.4, operator);
-    const liquidate = shortRow.getByRole("button", { name: "Liquidate" });
-    const deadline = Date.now() + 30_000;
-    while (await liquidate.isDisabled()) {
-      if (Date.now() > deadline) throw new Error("the short never became liquidatable in the page");
-      await page.waitForTimeout(300);
-    }
-    await shot(page, "desk-liquidatable-desktop");
-    const before = await page.getByTestId("margin-balance").innerText();
-    await liquidate.click();
-    await confirmed(page, "Liquidate #2");
+    const giveNotice = shortRow.getByRole("button", { name: "Give notice" });
+    await waitForEnabled(giveNotice, "the short never came below maintenance in the page");
+    if (await shortRow.getByRole("button", { name: "Remove position" }).count()) throw new Error("a position above close-out offers removal");
+    await waitForText(
+      shortNote,
+      /Below maintenance \(85% of notional\)\. Giving notice credits you 0\.3400 \S+, taken from the position\. It is not removed: it stays open and exposed, and closes from about block [\d,]+, 5 blocks after/,
+      "what giving notice does",
+    );
+    await waitForText(page.getByTestId("liquidation-note"), /Of 2 open positions, 1 can be given notice and 0 removed now\./, "count of positions below maintenance");
+    await shot(page, "desk-notice-desktop");
+    const beforeNotice = await page.getByTestId("margin-balance").innerText();
+    await giveNotice.click();
+    await confirmed(page, "Give notice for #2");
+    const afterNotice = await waitForChange(page.getByTestId("margin-balance"), beforeNotice, "margin balance after the penalty");
+    if (Math.abs(parseFloat(afterNotice) - parseFloat(beforeNotice) - 0.34) > 0.00011)
+      throw new Error(`giving notice credited ${parseFloat(afterNotice) - parseFloat(beforeNotice)}, not the penalty of 0.34`);
+    // The position is still there, closing and exposed, and nothing more can be done to it.
+    await waitForText(shortRow.getByTestId("status"), /Closing in [1-5] blocks?/, "status of the short after notice");
+    await shortRow.getByTestId("no-action").waitFor();
+    if (await shortRow.getByRole("button").count()) throw new Error("a position that has been given notice still offers an action");
+    await waitForText(shortNote, /already closing, from block [\d,]+\. Notice is given once, .* falls below 25% of notional/, "why nothing can be done after notice");
+    await waitForText(shortRow, /2\.85\d\d/, "equity of the short after the penalty and the bounty for its request");
+    await waitForText(page.getByTestId("queue"), /Queue: 1 waiting, 0 due/, "queue with the short's close waiting");
+    await waitForText(page.getByTestId("oi-summary"), /Longs are the heavier side and are scaled to 40\.0%/, "the short still counted on its side");
+    ok(`gives notice for the short below maintenance and is credited the penalty; the short stays open and closing (${beforeNotice} → ${afterNotice})`);
+    await shot(page, "desk-notice-given-desktop");
+
+    // Index → 4.2, before the short's notice runs out: it loses another 1.6, leaving about 1.26
+    // against a notional of 8.4. That is below close-out, 2.1, so it can be removed at once, for a
+    // penalty of 0.42 out of what it is worth.
+    await moveIndexTo(4.2, operator);
+    const remove = shortRow.getByRole("button", { name: "Remove position" });
+    await remove.waitFor({ timeout: 30_000 });
+    await waitForEnabled(remove, "the short never came below close-out in the page");
+    await waitForText(
+      shortNote,
+      /Below close-out \(25% of notional\)\. Removing it closes it in the block that mines the transaction, at that block's index\. It credits you 0\.4200 \S+ and its owner 0\.83\d\d/,
+      "what removing does",
+    );
+    await shot(page, "desk-closeout-desktop");
+    const beforeRemoval = await page.getByTestId("margin-balance").innerText();
+    await remove.click();
+    await confirmed(page, "Remove position #2");
     await shortRow.waitFor({ state: "detached", timeout: 30_000 });
-    const after = await waitForChange(page.getByTestId("margin-balance"), before, "margin balance after the bounty");
-    if (parseFloat(after) <= parseFloat(before)) throw new Error(`no bounty credited: ${before} → ${after}`);
-    ok(`liquidates the short and is credited the bounty (${before} → ${after})`);
+    const afterRemoval = await waitForChange(page.getByTestId("margin-balance"), beforeRemoval, "margin balance after the removal");
+    if (Math.abs(parseFloat(afterRemoval) - parseFloat(beforeRemoval) - 0.42) > 0.00011)
+      throw new Error(`removing credited ${parseFloat(afterRemoval) - parseFloat(beforeRemoval)}, not the penalty of 0.42`);
+    await waitForText(page.getByTestId("oi-summary"), /No shorts are open/, "summary after the short is removed");
+    ok(`removes the short once it is below close-out and is credited the penalty (${beforeRemoval} → ${afterRemoval})`);
 
     // Request the close. It costs the bounty, the position stays open and exposed, and a second
-    // request is not offered.
+    // request is not offered. The close that was queued for the short is still in the queue: its
+    // position is gone, and it is skipped when it comes due.
     await waitForText(mine.getByTestId("close-terms"), /costs the execution bounty of 0\.002000 .* closes\s+5 blocks later/, "terms of a close");
     const beforeCloseText = await page.getByTestId("margin-balance").innerText();
     const beforeClose = parseFloat(beforeCloseText);
@@ -321,7 +379,7 @@ async function main() {
     await waitForText(mine.getByTestId("state"), /Closing/, "state after the close is requested");
     await waitForText(mine.getByTestId("waiting"), /Closes in about [1-5] blocks?.*It would be paid \d+\.\d{4} \S+ if it closed now/, "countdown of the close");
     await waitForText(longRow.getByTestId("status"), /Closing in [1-5] blocks?/, "status of the closing position in the table");
-    await waitForText(page.getByTestId("queue"), /Queue: 1 waiting, 0 due/, "queue with the close waiting");
+    await waitForText(page.getByTestId("queue"), /Queue: 2 waiting, 0 due/, "queue with the close waiting behind the removed short's");
     if (await mine.getByRole("button", { name: "Request close" }).count()) throw new Error("a closing position offers a second request");
     const afterRequest = parseFloat(await waitForChange(page.getByTestId("margin-balance"), beforeCloseText, "margin balance after the close request"));
     if (Math.abs(beforeClose - afterRequest - 0.002) > 0.00011) throw new Error(`the close request cost ${beforeClose - afterRequest}, not the bounty`);
@@ -353,9 +411,12 @@ async function main() {
     await page.getByText("requestClose(uint256 positionId) payable").waitFor();
     await page.getByText("poke(uint256 maxRequests) → uint256, uint256").waitFor();
     await page.getByText("Notice: nothing opens or closes at the index it was asked at").waitFor();
+    await page.getByText("Liquidation: notice below maintenance, removal below close-out").waitFor();
+    await waitForText(page.getByTestId("margin-parameters"), /Maintenance margin\s*85% of notional\s*Close-out margin\s*25% of notional\s*Liquidation penalty\s*5% of notional/, "margin parameters");
+    await waitForText(page.getByTestId("review-status"), /Independent adversarial reviews of version 0\.3\.0 were run\./, "review status");
     await shot(page, "how-it-works-desktop");
     await page.getByRole("button", { name: "Desk" }).click();
-    ok("renders the mechanism page with signatures read from the ABI");
+    ok("renders the mechanism page with signatures read from the ABI and the margin lines read from the contract");
 
     // The notice runs out, the page executes the close, and everything is withdrawn.
     await mineNotice();
@@ -368,9 +429,10 @@ async function main() {
     await confirmed(page, "Poke: execute due requests");
     await page.getByText("Nothing open.").waitFor();
     const afterExecution = parseFloat(await waitForChange(page.getByTestId("margin-balance"), beforeExecutionText, "margin balance after the close"));
-    // The close pays what the position is worth at that block, and the bounty comes back to the caller.
-    if (Math.abs(afterExecution - beforeExecution - closeValue - 0.002) > 0.001)
-      throw new Error(`the close credited ${afterExecution - beforeExecution}; the page showed ${closeValue} plus the bounty`);
+    // The close pays what the position is worth at that block. The caller is credited two bounties:
+    // one for this close, and one for the close queued for the short, which finds its position gone.
+    if (Math.abs(afterExecution - beforeExecution - closeValue - 0.004) > 0.001)
+      throw new Error(`the close credited ${afterExecution - beforeExecution}; the page showed ${closeValue} plus two bounties`);
     await waitForText(page.getByTestId("queue"), /Queue: 0 waiting, 0 due/, "queue after the close");
     await page.getByRole("button", { name: "Use full margin balance" }).click();
     await page.getByRole("button", { name: "Withdraw", exact: true }).click();
@@ -381,7 +443,7 @@ async function main() {
     // Every transaction the page sent carried its own gas limit, with room for an accrual the
     // node's estimate can miss when someone else used the contract in the latest block, and for
     // the queued requests that can come due before the transaction is mined.
-    if (sent.length < 9) throw new Error(`expected the page to send at least 9 transactions, saw ${sent.length}`);
+    if (sent.length < 10) throw new Error(`expected the page to send at least 10 transactions, saw ${sent.length}`);
     for (const tx of sent) {
       if (!tx.gas) throw new Error(`transaction ${tx.hash} was sent without a gas limit`);
       const receipt = await rpc("eth_getTransactionReceipt", [tx.hash]);

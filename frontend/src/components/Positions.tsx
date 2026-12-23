@@ -1,11 +1,25 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { explorerUrl, symbol } from "../config/chains";
 import type { AppData } from "../hooks/useAppData";
 import { REQUESTS_READ, type PositionView } from "../hooks/useHashPerp";
 import { useTx } from "../hooks/useTx";
 import { formatBlocksDuration, formatCoin, formatPercent, formatSignedCoin, formatSize, parseAmount, shorten } from "../lib/format";
 import { REQUESTS_PER_CALL } from "../lib/gas";
-import { POKE_REQUESTS, WAD, fundingPerInterval, liquidationMove, max, min, mulDivUp, notional, positionStatus, type PositionStatus } from "../lib/perp";
+import {
+  POKE_REQUESTS,
+  WAD,
+  fundingPerInterval,
+  liquidationMove,
+  liquidationOutcome,
+  max,
+  min,
+  mulDivUp,
+  notional,
+  positionStatus,
+  type LiquidationOutcome,
+  type Params,
+  type PositionStatus,
+} from "../lib/perp";
 import { describeLiquidation } from "./Ticket";
 import { Button, Card, Empty, Field, Mini, cn } from "./ui";
 
@@ -13,6 +27,36 @@ import { Button, Card, Empty, Field, Mini, cn } from "./ui";
 const ratioOf = (v: PositionView): bigint => (v.notional === 0n ? 0n : (v.equity * WAD) / v.notional);
 
 const blocks = (n: bigint): string => `${n.toLocaleString("en-US")} ${n === 1n ? "block" : "blocks"}`;
+
+/**
+ * Where an open position stands against its two margin lines, as the contract reports it.
+ * `notice`: below maintenance, and `liquidate` would give notice for it. `closing`: below
+ * maintenance and already closing, so `liquidate` would do nothing. `remove`: below close-out, and
+ * `liquidate` would remove it.
+ */
+type Standing = "pending" | "above" | "notice" | "closing" | "remove";
+
+function standingOf(view: PositionView): Standing {
+  if (!view.position.active) return "pending";
+  if (view.closeout) return "remove";
+  if (view.liquidatable) return "notice";
+  return view.equity < view.maintenanceMargin ? "closing" : "above";
+}
+
+/** What `liquidate` would pay, for the amounts in the page's text. The contract decides what it does. */
+function outcomeOf(view: PositionView, data: AppData): LiquidationOutcome | undefined {
+  const { market, params } = data;
+  if (!market || !params) return undefined;
+  const p = view.position;
+  return liquidationOutcome(
+    { active: p.active, closeFromBlock: p.closeFromBlock, equity: view.equity, closeValue: view.closeValue, notional: view.notional },
+    p.isLong ? market.longPot : market.shortPot,
+    params,
+  );
+}
+
+const linesText = (params: Params | undefined): string =>
+  params ? `${formatPercent(params.maintenanceMarginRatio, 0)} / ${formatPercent(params.closeoutMarginRatio, 0)}` : "—";
 
 /** `Poke` as the page sends it: bring the market forward and execute up to eight due requests. */
 const POKE_CALL = { functionName: "poke", args: [POKE_REQUESTS] } as const;
@@ -31,7 +75,7 @@ export function YourPositions({ data }: { data: AppData }) {
         <Empty>
           Nothing open. A miner typically shorts their hashrate; capital that wants mining revenue without machines goes long.
           {params
-            ? ` A position is requested with margin of ${formatPercent(params.initialMarginRatio, 0)} of its notional (size × index) and opens ${blocks(params.noticeBlocks)} later. Once open, it can be liquidated when its equity is below ${formatPercent(params.maintenanceMarginRatio, 0)} of its notional at the current index.`
+            ? ` A position is requested with margin of ${formatPercent(params.initialMarginRatio, 0)} of its notional (size × index) and opens ${blocks(params.noticeBlocks)} later. Once open, anyone can give notice for it when its equity is below ${formatPercent(params.maintenanceMarginRatio, 0)} of its notional at the current index, and remove it at once below ${formatPercent(params.closeoutMarginRatio, 0)}.`
             : ""}
         </Empty>
       ) : (
@@ -58,30 +102,29 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
   const pending = status.state === "pending";
 
   const maintenance = params?.maintenanceMarginRatio ?? 0n;
+  const closeout = params?.closeoutMarginRatio ?? 0n;
   const initial = params?.initialMarginRatio ?? 0n;
   const bounty = params?.executionBounty ?? 0n;
-  // The bar runs from zero to twice the initial ratio, with a tick at maintenance.
+  // The bar runs from zero to twice the initial ratio, with a tick at maintenance and one at close-out.
   const scaleTop = initial > 0n ? initial * 2n : WAD;
   const fill = Number((max(0n, min(ratio, scaleTop)) * 1000n) / scaleTop) / 10;
-  const tick = Number((maintenance * 1000n) / scaleTop) / 10;
+  const ticks = [maintenance, closeout].map((line) => Number((line * 1000n) / scaleTop) / 10);
+  const standing = standingOf(view);
+  const outcome = outcomeOf(view, data);
 
   const sidePot = market ? (p.isLong ? market.longPot : market.shortPot) : 0n;
   const requiredInitial = market ? mulDivUp(notional(p.size, market.index), initial, WAD) : 0n;
   const removable = pending ? 0n : max(0n, min(min(p.margin, view.equity - requiredInitial), sidePot));
   const balance = data.marginBalance ?? 0n;
 
-  const liquidation = market
-    ? describeLiquidation(
-        liquidationMove({
-          isLong: p.isLong,
-          size: p.size,
-          effectiveSize: view.effectiveSize,
-          equity: view.equity,
-          maintenanceRatio: maintenance,
-          index: market.index,
-        }),
-      )
-    : "—";
+  // Where the index would take it to each line, with its exposure as it is now and no funding.
+  const lineAt = (lineRatio: bigint, below: string): string =>
+    market
+      ? describeLiquidation(
+          liquidationMove({ isLong: p.isLong, size: p.size, effectiveSize: view.effectiveSize, equity: view.equity, ratio: lineRatio, index: market.index }),
+          below,
+        )
+      : "—";
   const funding = market && params && !pending ? fundingPerInterval(p.isLong, p.size, market.longOpenInterest, market.shortOpenInterest, market.index, params) : 0n;
 
   const addProblem =
@@ -113,9 +156,15 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
       </div>
 
       {pending ? null : (
-        <div className="relative mt-3 h-1.5 rounded-full bg-surface-2" role="img" aria-label={`Margin ratio ${formatPercent(ratio, 0)}, maintenance ${formatPercent(maintenance, 0)}`}>
-          <div className={cn("h-full rounded-full", view.liquidatable ? "bg-copper" : "bg-jade")} style={{ width: `${fill}%` }} />
-          <div className="absolute -top-1 h-3.5 w-px bg-fg/70" style={{ left: `${tick}%` }} />
+        <div
+          className="relative mt-3 h-1.5 rounded-full bg-surface-2"
+          role="img"
+          aria-label={`Margin ratio ${formatPercent(ratio, 0)}, maintenance ${formatPercent(maintenance, 0)}, close-out ${formatPercent(closeout, 0)}`}
+        >
+          <div className={cn("h-full rounded-full", standing === "above" ? "bg-jade" : "bg-copper")} style={{ width: `${fill}%` }} />
+          {ticks.map((left, i) => (
+            <div key={i} className="absolute -top-1 h-3.5 w-px bg-fg/70" style={{ left: `${left}%` }} />
+          ))}
         </div>
       )}
 
@@ -125,7 +174,8 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
         <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 font-mono text-xs sm:grid-cols-4">
           <Mini k="Margin" v={`${formatCoin(p.margin)} ${symbol}`} />
           <Mini k="Notional now" v={`${formatCoin(view.notional)} ${symbol}`} />
-          <Mini k="Ratio" v={`${formatPercent(ratio, 0)} / ${formatPercent(maintenance, 0)} maint.`} tone={ratio < maintenance ? "copper" : "neutral"} />
+          <Mini k="Ratio" v={formatPercent(ratio, 0)} tone={ratio < maintenance ? "copper" : "neutral"} />
+          <Mini k="Maint. / close-out" v={linesText(params)} />
           <Mini k="Opens from block" v={p.activeFromBlock.toLocaleString("en-US")} />
         </dl>
       ) : (
@@ -138,8 +188,10 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
           <Mini k="Notional now" v={`${formatCoin(view.notional)} ${symbol}`} />
           <Mini k="Margin" v={`${formatCoin(p.margin)} ${symbol}`} />
           <Mini k="Equity" v={`${formatCoin(view.equity)} ${symbol}`} />
-          <Mini k="Ratio" v={`${formatPercent(ratio, 0)} / ${formatPercent(maintenance, 0)} maint.`} tone={view.liquidatable ? "copper" : "neutral"} />
-          <Mini k="Liquidation index" v={liquidation} />
+          <Mini k="Ratio" v={<span data-testid="ratio">{formatPercent(ratio, 0)}</span>} tone={standing === "above" ? "neutral" : "copper"} />
+          <Mini k="Maint. / close-out" v={<span data-testid="lines">{linesText(params)}</span>} />
+          <Mini k="Maintenance at index" v={lineAt(maintenance, "Below it now")} />
+          <Mini k="Close-out at index" v={lineAt(closeout, "Below it now")} />
           <Mini
             k="Funding / interval"
             v={`${formatSignedCoin(funding, 6)} ${symbol}`}
@@ -149,14 +201,35 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
         </dl>
       )}
 
-      {view.liquidatable ? (
-        <p className="mt-2 text-xs text-copper">
-          Below maintenance. Anyone can liquidate this position now; add margin to bring it back above.
+      {standing === "notice" && params ? (
+        <p className="mt-2 text-xs text-copper" data-testid="margin-warning">
+          Below maintenance. Anyone can give notice for this position now.
+          {outcome?.kind === "notice"
+            ? ` That takes ${formatCoin(outcome.bounty)} ${symbol} from it for whoever does it, and ${formatCoin(bounty, 6)} ${symbol} for the request to close it.`
+            : ""}{" "}
+          It then closes {blocks(params.noticeBlocks)} later at the index of that block, and keeps its exposure until then. Adding margin first brings it back
+          above maintenance.
+        </p>
+      ) : null}
+      {standing === "closing" ? (
+        <p className="mt-2 text-xs text-copper" data-testid="margin-warning">
+          Below maintenance, and already closing. Notice is given once, so nothing more can be done to it unless its equity falls below{" "}
+          {formatPercent(closeout, 0)} of its notional, the close-out margin. It is then removed at once.
+        </p>
+      ) : null}
+      {standing === "remove" ? (
+        <p className="mt-2 text-xs text-copper" data-testid="margin-warning">
+          Below the close-out margin of {formatPercent(closeout, 0)} of notional. Anyone can remove this position now, at the index of the block that does it.
+          {outcome?.kind === "remove" ? ` They would be paid ${formatCoin(outcome.bounty)} ${symbol} and you would be credited ${formatCoin(outcome.returned)} ${symbol}.` : ""}{" "}
+          Adding margin first brings it back above.
         </p>
       ) : null}
       {pending && ratio < maintenance ? (
-        <p className="mt-2 text-xs text-copper">
-          At the index now, this position would open below maintenance and could be liquidated at once. Add margin before it opens.
+        <p className="mt-2 text-xs text-copper" data-testid="margin-warning">
+          {ratio < closeout
+            ? "At the index now, this position would open below the close-out margin and could be removed at once."
+            : "At the index now, this position would open below maintenance, and anyone could give notice for it at once."}{" "}
+          Add margin before it opens.
         </p>
       ) : null}
 
@@ -254,8 +327,8 @@ function Waiting({ status, view, data }: { status: PositionStatus; view: Positio
         <p className="text-fg">
           {opening ? "Opens" : "Closes"} in about {blocks(status.blocksLeft)} ({time}), at the index of that block.
           {opening
-            ? " Until then its margin is held apart: it has no exposure and cannot be liquidated."
-            : ` It would be paid ${formatCoin(view.closeValue)} ${symbol} if it closed now. It keeps its exposure until then, and can be liquidated if it falls below maintenance.`}
+            ? " Until then its margin is held apart: it has no exposure, and nobody can give notice for it or remove it."
+            : ` It would be paid ${formatCoin(view.closeValue)} ${symbol} if it closed now. It keeps its exposure until then${data.params ? `, and anyone can remove it before then if its equity falls below ${formatPercent(data.params.closeoutMarginRatio, 0)} of its notional` : ""}.`}
         </p>
       )}
     </div>
@@ -268,7 +341,35 @@ function statusText(status: PositionStatus): string {
   return status.due ? `${what}, due` : `${what} in ${blocks(status.blocksLeft)}`;
 }
 
-/** Every position. Liquidation and the execution of requests are open to anyone, so this table is the keeper's view. */
+/** What the action offered for a position below maintenance does, in one sentence with its amounts. */
+function actionNote(args: {
+  standing: Standing;
+  outcome: LiquidationOutcome | undefined;
+  view: PositionView;
+  params: Params;
+  now: bigint;
+  dueFirst: boolean;
+}): string {
+  const { standing, outcome, view, params, now, dueFirst } = args;
+  const p = view.position;
+  const maintenance = formatPercent(params.maintenanceMarginRatio, 0);
+  const closeout = formatPercent(params.closeoutMarginRatio, 0);
+  if (dueFirst) return "Its close is due, and the next transaction that touches the market executes it before anything else. Use Poke.";
+  if (standing === "notice") {
+    const credited = outcome?.kind === "notice" ? `${formatCoin(outcome.bounty)} ${symbol}` : `${formatPercent(params.liquidationPenaltyRatio, 0)} of its notional`;
+    return `Below maintenance (${maintenance} of notional). Giving notice credits you ${credited}, taken from the position. It is not removed: it stays open and exposed, and closes from about block ${(now + 1n + params.noticeBlocks).toLocaleString("en-US")}, ${blocks(params.noticeBlocks)} after the notice is mined.`;
+  }
+  if (standing === "closing") {
+    return `Below maintenance (${maintenance} of notional) and already closing, from block ${p.closeFromBlock.toLocaleString("en-US")}. Notice is given once, so there is nothing to do unless its equity falls below ${closeout} of notional. It can then be removed at once.`;
+  }
+  const paid =
+    outcome?.kind === "remove"
+      ? ` It credits you ${formatCoin(outcome.bounty)} ${symbol}${outcome.fromPot > 0n ? `, ${formatCoin(outcome.fromPot)} of it from the ${p.isLong ? "long" : "short"} pot because the position cannot pay it,` : ""} and its owner ${formatCoin(outcome.returned)} ${symbol}.`
+      : "";
+  return `Below close-out (${closeout} of notional). Removing it closes it in the block that mines the transaction, at that block's index.${paid}`;
+}
+
+/** Every position. Notice, removal and the execution of requests are open to anyone, so this table is the keeper's view. */
 export function AllPositions({ data }: { data: AppData }) {
   const { send, busy } = useTx();
   const { unit, params, market } = data;
@@ -276,13 +377,14 @@ export function AllPositions({ data }: { data: AppData }) {
 
   const now = market?.blockNumber ?? 0n;
   const withStatus = data.positions.map((view) => ({ view, status: positionStatus(view.position, now) }));
-  // Positions that can be liquidated come first, weakest first; those waiting to open cannot be, and come last.
+  // Open positions come first, weakest first; those waiting to open cannot be touched, and come last.
   const rows = [
     ...withStatus.filter((r) => r.status.state !== "pending").sort((a, b) => (ratioOf(a.view) < ratioOf(b.view) ? -1 : 1)),
     ...withStatus.filter((r) => r.status.state === "pending").sort((a, b) => (a.view.id < b.view.id ? -1 : 1)),
   ];
   const open = rows.filter((r) => r.status.state !== "pending").length;
-  const liquidatable = rows.filter((r) => r.view.liquidatable).length;
+  const forNotice = rows.filter((r) => standingOf(r.view) === "notice").length;
+  const forRemoval = rows.filter((r) => standingOf(r.view) === "remove").length;
 
   // `liquidate` executes up to two due requests before it acts. If one of them closes the position,
   // the position is gone and the call reverts.
@@ -323,13 +425,14 @@ export function AllPositions({ data }: { data: AppData }) {
         {params ? (due > 0 ? `, so it would earn ${formatCoin(min(BigInt(due), POKE_REQUESTS) * bounty, 6)} ${symbol} now.` : ".") : ""}
         {next !== undefined ? ` The oldest request is due in ${blocks(next)}.` : ""}
       </p>
-      <p className="mb-3 text-sm text-muted">
-        Anyone may liquidate an open position whose equity is below its maintenance margin
-        {params
-          ? ` and earns ${formatPercent(params.liquidationPenaltyRatio, 0)} of its notional at the current index`
-          : ""}
-        . Open positions are sorted by margin ratio, weakest first; positions waiting to open cannot be liquidated.
-        {rows.length > 0 ? ` ${liquidatable} of ${open} open ${open === 1 ? "position" : "positions"} can be liquidated now.` : ""}
+      <p className="mb-3 text-sm text-muted" data-testid="liquidation-note">
+        Anyone may give notice for an open position whose equity is below its maintenance margin
+        {params ? `, ${formatPercent(params.maintenanceMarginRatio, 0)} of its notional at the current index` : ""}. Whoever does is credited a penalty
+        {params ? ` of ${formatPercent(params.liquidationPenaltyRatio, 0)} of that notional,` : ""} taken from the position, and the position closes
+        {params ? ` ${blocks(params.noticeBlocks)}` : " a notice"} later, exposed until then. A position below the close-out margin
+        {params ? ` of ${formatPercent(params.closeoutMarginRatio, 0)}` : ""} is removed at once instead, for the same penalty. Open positions are sorted by
+        margin ratio, weakest first; positions waiting to open cannot be touched.
+        {rows.length > 0 ? ` Of ${open} open ${open === 1 ? "position" : "positions"}, ${forNotice} can be given notice and ${forRemoval} removed now.` : ""}
       </p>
       {rows.length === 0 ? (
         <Empty>{data.positionsLoaded ? "There are no positions." : "Reading positions…"}</Empty>
@@ -350,44 +453,64 @@ export function AllPositions({ data }: { data: AppData }) {
                 const p = view.position;
                 const link = explorerUrl("address", p.owner);
                 const own = data.account?.toLowerCase() === p.owner.toLowerCase();
-                const pending = status.state === "pending";
-                const closing = closesFirst.has(view.id);
-                const why = closing ? "Its close is due and would be executed first. Use Poke." : view.liquidatable ? undefined : "Above maintenance margin";
+                const standing = standingOf(view);
+                const pending = standing === "pending";
+                const below = standing === "notice" || standing === "closing" || standing === "remove";
+                const dueFirst = closesFirst.has(view.id);
+                const actionable = (standing === "notice" || standing === "remove") && !dueFirst;
+                const removal = standing === "remove";
+                const why = dueFirst ? "Its close is due and would be executed first. Use Poke." : standing === "above" ? "At or above its maintenance margin" : undefined;
+                const key = view.id.toString();
                 return (
-                  <tr key={view.id.toString()} className="border-t border-line" data-testid={`row-${view.id.toString()}`}>
-                    <td className="py-2 pr-3">{view.id.toString()}</td>
-                    <td className="py-2 pr-3">
-                      {link ? (
-                        <a href={link} target="_blank" rel="noreferrer" className="underline decoration-line underline-offset-2">
-                          {shorten(p.owner)}
-                        </a>
-                      ) : (
-                        shorten(p.owner)
-                      )}
-                      {own ? <span className="ml-1 text-muted">(you)</span> : null}
-                    </td>
-                    <td className={cn("py-2 pr-3", p.isLong ? "text-jade" : "text-copper")}>{p.isLong ? "Long" : "Short"}</td>
-                    <td className={cn("py-2 pr-3", status.state !== "active" && "text-muted")} data-testid="status">
-                      {statusText(status)}
-                    </td>
-                    <td className="py-2 pr-3">{formatSize(p.size)}</td>
-                    <td className="py-2 pr-3">{pending ? "—" : formatSize(view.effectiveSize)}</td>
-                    <td className="py-2 pr-3">{formatCoin(view.equity)}</td>
-                    <td className={cn("py-2 pr-3", view.liquidatable && "text-copper")}>{formatPercent(ratioOf(view), 0)}</td>
-                    <td className="py-1 text-right">
-                      {pending ? null : (
-                        <Button
-                          variant={view.liquidatable && !closing ? "copper" : "outline"}
-                          className="min-h-9"
-                          disabled={busy || !view.liquidatable || closing || Boolean(data.blocked)}
-                          title={data.blocked ?? why}
-                          onClick={() => void send(`Liquidate #${view.id.toString()}`, { functionName: "liquidate", args: [view.id] })}
-                        >
-                          Liquidate
-                        </Button>
-                      )}
-                    </td>
-                  </tr>
+                  <Fragment key={key}>
+                    <tr className="border-t border-line" data-testid={`row-${key}`} data-standing={standing}>
+                      <td className="py-2 pr-3">{key}</td>
+                      <td className="py-2 pr-3">
+                        {link ? (
+                          <a href={link} target="_blank" rel="noreferrer" className="underline decoration-line underline-offset-2">
+                            {shorten(p.owner)}
+                          </a>
+                        ) : (
+                          shorten(p.owner)
+                        )}
+                        {own ? <span className="ml-1 text-muted">(you)</span> : null}
+                      </td>
+                      <td className={cn("py-2 pr-3", p.isLong ? "text-jade" : "text-copper")}>{p.isLong ? "Long" : "Short"}</td>
+                      <td className={cn("py-2 pr-3", status.state !== "active" && "text-muted")} data-testid="status">
+                        {statusText(status)}
+                      </td>
+                      <td className="py-2 pr-3">{formatSize(p.size)}</td>
+                      <td className="py-2 pr-3">{pending ? "—" : formatSize(view.effectiveSize)}</td>
+                      <td className="py-2 pr-3">{formatCoin(view.equity)}</td>
+                      <td className={cn("py-2 pr-3", below && "text-copper")}>{formatPercent(ratioOf(view), 0)}</td>
+                      <td className="py-1 text-right">
+                        {pending ? null : standing === "closing" ? (
+                          <span className="text-muted" data-testid="no-action">
+                            No action
+                          </span>
+                        ) : (
+                          <Button
+                            variant={actionable ? "copper" : "outline"}
+                            className="min-h-9 whitespace-nowrap"
+                            disabled={busy || !actionable || Boolean(data.blocked)}
+                            title={data.blocked ?? why}
+                            onClick={() =>
+                              void send(removal ? `Remove position #${key}` : `Give notice for #${key}`, { functionName: "liquidate", args: [view.id] })
+                            }
+                          >
+                            {removal ? "Remove position" : "Give notice"}
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                    {below && params ? (
+                      <tr data-testid={`note-${key}`}>
+                        <td colSpan={9} className="max-w-0 pb-3 font-sans text-xs text-muted">
+                          {actionNote({ standing, outcome: outcomeOf(view, data), view, params, now, dueFirst })}
+                        </td>
+                      </tr>
+                    ) : null}
+                  </Fragment>
                 );
               })}
             </tbody>

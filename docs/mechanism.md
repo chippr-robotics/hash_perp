@@ -205,14 +205,15 @@ no exposure, pays and receives no funding, is in neither side's open interest an
 liquidated. It is worth its margin. Its owner can add margin to it. Margin cannot be removed from
 it and its close cannot be requested until it is active (`NotActive`).
 
-**A closing position.** A position whose close has been requested keeps its full exposure, pays
-and receives funding and can be liquidated, until the close is executed. A hedge that is to end on
-a given day has to be given notice the day before. If the position is liquidated during the
-notice, its close request stays in the queue; executing it does nothing and still pays the bounty.
+**A closing position.** A position whose close has been requested keeps its full exposure and pays
+and receives funding until the close is executed. A hedge that is to end on a given day has to be
+given notice the day before. If the position falls below its close-out margin during the notice
+it is removed (section 5); its close request stays in the queue, and executing it does nothing and
+still pays the bounty.
 
 **A close that is due comes first.** `liquidate` executes up to two due requests before it looks
 at its target. If the target's own close is one of them, the position is closed and there is
-nothing left to liquidate: the call reverts with `UnknownPosition`, and the close it executed is
+nothing left to remove: the call reverts with `UnknownPosition`, and the close it executed is
 undone with it. The position then leaves when any other call executes the request, by its close
 and without a penalty. The owner asked a notice ago and that request stands.
 
@@ -276,11 +277,12 @@ funding its side paid. In the second the account beside the two leavers is paid 
 Ratios are immutable constructor parameters measured against **notional at the current index**
 (`size × index`) on the full nominal size:
 
-|                    | Default                                                        |
-| ------------------ | -------------------------------------------------------------- |
-| Initial margin     | 150%                                                           |
-| Maintenance margin | 85%                                                            |
-| Liquidation bounty | 5% of notional, from the position and then from its side's pot |
+|                    | Default                                                                 |
+| ------------------ | ----------------------------------------------------------------------- |
+| Initial margin     | 150%                                                                    |
+| Maintenance margin | 85%: below it anyone can give notice for the position                   |
+| Close-out margin   | 25%: below it anyone can remove the position at once                    |
+| Liquidation bounty | 5% of notional, from the position; at removal, then from its side's pot |
 
 **At the request.** `requestOpen` requires `margin ≥ initialMarginRatio × size × index` at the
 index of the block that mines the request, and a notional of at least `minNotional`. The index can
@@ -290,37 +292,97 @@ dapp sizes margin for an index 1% above the one it shows.
 **At activation.** Nothing is checked (section 4). The position becomes active at an index nobody
 knew when the margin was set. If the index rose during the notice the position starts with less
 than the initial ratio, and if it rose by more than `1.5 / 0.85 − 1`, about 76%, it starts below
-maintenance and can be liquidated in its first block. Its owner can add margin while it waits.
+maintenance and can be given notice in its first block (sixfold, and it starts below the close-out
+margin). Its owner can add margin while it waits.
 
 **While active.** Maintenance is measured at the current index, not at entry, so a position's
 requirement follows what it is worth now:
 
 - A **short** loses one for one as the index rises while its requirement rises too. Active at the
-  minimum and fully exposed, it is liquidated after a rise of `(1.5 − 0.85) / 1.85`, about 35%.
+  minimum and fully exposed, it is below maintenance after a rise of `(1.5 − 0.85) / 1.85`, about
+  35%, and below the close-out margin after a rise of `(1.5 − 0.25) / 1.25`, 100%.
 - A fully exposed **long** at the minimum cannot be liquidated by a falling index: its requirement
   falls with its equity, and it still has margin when the index reaches zero. Its loss is capped
   at its notional.
 - A **long that is not fully exposed** gains on its exposed size while its requirement grows on its
   whole size. A rising index can take it below maintenance: unexposed, after a rise of about 76%.
-  This is the rule that removes a stale position, and it means a position left idle on the heavier
-  side through a large rise has to be topped up or closed.
+  This is the rule that gives a stale position its notice, and it means a position left idle on
+  the heavier side through a large rise has to be topped up or closed.
 
 The maintenance ratio is at most 100%. Initial margin above 100% of notional is deliberate: the
 index has difficulty in the denominator, so a short's loss is unbounded. Margin can be removed from
 an active position while its equity stays at or above the initial requirement at the current index.
 
-**Liquidation.** Anyone may call `liquidate` on an active position whose equity is below
-maintenance. There is no notice: the position is settled in that block. The caller's margin balance
-is credited the bounty. It comes out of what the position is paid, and if that is less than the
-bounty the rest is taken from the position's side and charged to the positions that remain there
-(`Mutualised`). The bounty therefore does not vanish as a position decays; a position with nothing
-left is still worth removing, and the cost of having left it there falls on its own side, also
-when the caller is the position's owner under another account. The owner is credited what is left.
-There is no partial liquidation and no other charge.
+**Liquidation gives notice.** Anyone may call `liquidate` on an active position whose equity is
+below maintenance. Above the close-out margin the position is not removed. The call gives notice
+for it:
 
-Liquidation is the only way out without notice, and it is open only below maintenance. A position
-above it cannot be liquidated by its owner or anyone else, and cannot be brought below it by
-removing margin, because a removal has to leave the initial ratio.
+- The position pays the `executionBounty` of the request that is queued for it, and the caller's
+  margin balance is credited the bounty out of the position: 5% of its notional, or what it holds
+  above its close-out margin after paying for the request, or what its side's pot can pay,
+  whichever is least. Giving notice therefore never leaves a position below its close-out margin,
+  and the same call cannot be followed by a removal in the same block.
+- What the position had gained and lost becomes its margin, less those two payments, and it
+  carries on from there: fully exposed, paying and receiving funding, for `noticeBlocks`. Its
+  close is then executed from the queue like any other.
+- Notice is given once. A position that is already closing, by its owner's request or by an
+  earlier liquidation, cannot be charged again while it is above the close-out margin. An owner
+  near the line who asks to close first leaves without the penalty, a notice later.
+
+**Why not at once.** v0.3.0 was first written with liquidation as an immediate close, and its
+review showed what that is: a way out on the day, for an owner who decides not to add margin. One
+owner holds a long and a short of equal size, which together are no position. The short can be
+brought next to its maintenance line for nothing, by taking margin out of it while the index is
+low. When hashrate falls and the index starts to rise, the short crosses the line within a hundred
+blocks, its owner liquidates it from another account and collects its own penalty, and the pair is
+a long for the rest of a move everyone can see coming: 11.5% of a leg's notional on a 20% fall of
+hashrate, taken from the longs who were there all along (review of v0.3.0, finding 1). An exit by
+liquidation has to take the same notice as any other exit, or the notice protects nothing.
+`test/HashPerp.review.test.js` replays the attack: the pair now ends 0.002% of notional behind,
+and 5.1% behind when someone else liquidates the short first.
+
+**Close-out.** Below the close-out margin a position is removed in the block that finds it so,
+closing or not. The caller is credited the bounty. It comes out of what the position is paid, and
+if that is less than the bounty the rest is taken from the position's side and charged to the
+positions that remain there (`Mutualised`). The bounty therefore does not vanish as a position
+decays, while its side's pot holds anything; the cost of having left a position there falls on its
+own side, also when the caller is the position's owner under another account. The owner is
+credited what is left. A position that is not yet closing and cannot pay for its request and
+still be at its close-out margin has no notice it could be given, and is removed in the same way.
+There is no partial liquidation.
+
+Close-out is the one way out without notice, and it is far from where a position starts: a short
+at the minimum reaches it when the index has doubled. What the 25% buys the rest of the side is a
+cushion: a position removed at the line still covers a further rise of a fifth before it costs its
+neighbours anything. A position above maintenance cannot be liquidated by its owner or anyone
+else, and cannot be brought below it by removing margin, because a removal has to leave the
+initial ratio.
+
+**What close-out leaves open.** The pair above still has a line at which its short leg goes at
+once: the index at twice the lowest level at which that leg held only its initial margin. A fall
+of hashrate that carries the index through that level while difficulty is still catching up
+closes the leg out in the middle of the move, and the pair shares the rest of it with the longs
+that were there. Measured with the short leg set at an index 25% below the starting one, on the
+rule's expected path:
+
+| Hashrate falls to | Index, whole move | Leg closed out at | Pair's gain, of a leg's notional | If a keeper gives the notice and removes the leg |
+| ----------------- | ----------------- | ----------------- | -------------------------------- | ------------------------------------------------ |
+| 80%               | +25%              | never             | −0.002%                          | −5.1% (notice only)                              |
+| 60%               | +66%              | +46%, block 1,651 | +9.9%                            | −2.5%                                            |
+| 50%               | +100%             | +46%, block 871   | +26.3%                           | +13.9%                                           |
+| 40%               | +150%             | +46%, block 511   | +51.2%                           | +38.8%                                           |
+
+The first figure is the pair at its best: its owner's other account gives the notice in the first
+block it can and removes the leg at the line, so both penalties stay with the owner. Each penalty
+a keeper takes instead costs the pair 5% of the leg's notional at that index.
+
+The gain is not taken from anyone's margin. It is a share of what the other longs would have
+gained on the rest of the move: at a halving the long that was there keeps 72.5% of a leg's
+notional where it would have made 99.7%, which is what it would have made all along had the pair
+been a plain long. No line removes this while positions are matched by size and a position that
+is nearly spent has to be taken out at once. A lower close-out margin moves the line further off
+and thins the cushion. It is an accepted limit of this version: it needs hashrate to fall by more
+than about a third in hours. `test/HashPerp.review.test.js` pins the halving.
 
 ## 6. Solvency
 
@@ -351,7 +413,8 @@ executed (section 4).
 
 Each side's open interest is limited to `maxOpenInterest`, counting positions that are waiting.
 The limit bounds what a new deployment can hold while it is being proven; it is not a solvency
-rule. One account can fill a side's limit with its own positions, at the cost of locking their
+rule. It is also the only thing that bounds what a miner can gain by moving the index its own
+close settles at, and has to be sized for that (section 8, `maxOpenInterest`). One account can fill a side's limit with its own positions, at the cost of locking their
 margin, and nobody else can then request a position on that side.
 
 ## 7. Liveness
@@ -386,6 +449,7 @@ executed.
 | `fundingIntervalBlocks`   | 6,600      | 6,600       | About a day                                     |
 | `initialMarginRatio`      | 1.5        | 1.5         | Of notional at the index of the request         |
 | `maintenanceMarginRatio`  | 0.85       | 0.85        | Of notional at the current index; at most 1     |
+| `closeoutMarginRatio`     | 0.25       | 0.25        | Of notional at the current index                |
 | `liquidationPenaltyRatio` | 0.05       | 0.05        | Of notional at the current index                |
 | `premiumScale`            | 0.1        | 0.1         | Mark premium at full skew                       |
 | `fundingK`                | 0.125      | 0.125       | Rate per interval per unit of premium           |
@@ -407,6 +471,21 @@ of 90 requests is still worth executing at 20 gwei. A position pays the bounty t
 to close, so the deployment script refuses a bounty above a tenth of `minNotional`; Mordor's
 `minNotional` is 0.02 coin for that reason. The constructor refuses a bounty above one coin.
 
+**`closeoutMarginRatio`.** The line below which a position leaves without notice has to be out of
+reach of a trend that is already public. From its maintenance line to 25% of notional a short
+needs the index to rise by 44%, inside the one notice a liquidator has started. On the rule's
+expected path that takes hashrate falling by about half. The deployment script refuses a close-out margin above half of
+maintenance or below twice the penalty.
+
+**`maxOpenInterest`.** A request settles at the index of one block, and a miner with a position can
+move it by pausing hashrate before its close: 30% of the network paused for 300 blocks lifts the
+index about 8% and costs the miner about 123 block rewards of revenue. The gain is that 8% of the
+notional it holds, so the pause pays only above a notional of about 1,500 block rewards, and less
+than that if the paused machines earn elsewhere meanwhile. A side's limit in block rewards is
+`86400 × unitHashrate × maxOpenInterest / difficulty`, which the deployment script prints from the
+chain before it sends anything. Keep it to a few hundred. Raising the limit later means a new
+deployment, and should come with settlement over more than one block.
+
 **The rest.** Funding in v0.1.0 ran on a 270-block interval, which at full skew moved about 1.25%
 of matched notional an hour; the interval has been a day since v0.2.0. The ETC column is a draft:
 the open interest limit in particular is a placeholder to be set against the size the first
@@ -414,8 +493,8 @@ deployment should be allowed to reach.
 
 The constructor refuses parameters that break the contract's arithmetic. `scripts/deploy/create2.js`
 additionally refuses parameter files that would deploy a market nobody should use: a notice under
-100 blocks, a dust floor under 0.01 coin, a penalty above a quarter of maintenance or below 0.1%,
-initial margin below notional, maintenance below 1%, a funding interval under 100 blocks, a funding
+100 blocks, a dust floor under 0.01 coin, a penalty below 0.1%, a close-out margin above half of
+maintenance or below twice the penalty, initial margin below notional, maintenance below 1%, a funding interval under 100 blocks, a funding
 cap above 10% per interval, no execution bounty, or one above a tenth of the dust floor.
 
 Mordor's hashrate is tiny and erratic (a few hundred kH/s in total, with the index swinging
@@ -436,7 +515,8 @@ prints the starting index before it sends anything.
 | `openPosition(isLong, size, maxIndex)`  | `requestOpen(isLong, size, margin)`                                                                                      | Explicit margin; a bound would be an option on the notice period        |
 | `closePosition(id)`                     | `requestClose(id)`                                                                                                       | The same notice on the way out                                          |
 | `addMargin(id)` payable only            | `addMargin(id, amount)` payable                                                                                          | Can draw on the margin balance                                          |
-| Liquidation penalty on remaining margin | Bounty as a share of current notional, topped up from the side's pot                                                     | Does not shrink as the position decays                                  |
+| Liquidation closes the position         | Gives notice for it; removal only below the close-out margin                                                             | An exit on the day is a trade on a public trend                         |
+| Liquidation penalty on remaining margin | Bounty as a share of current notional; at removal, topped up from the side's pot                                         | Does not shrink as the position decays                                  |
 | —                                       | `poke(n)`, `dueRequests`, `getRequests`, `getMark`, `getMarket`, `getPositions`, `previewPosition`, `getParams` and more | Executors and the dapp need them                                        |
 
 **From v0.2.0.** v0.3.0 is a change of mechanism, not a repair. It reverses two decisions.
@@ -459,8 +539,10 @@ What else changed:
   is now `poke(maxRequests)`.
 - **Funding is charged at the index the period began with**, not the one it ended with
   (section 3).
+- **Liquidation gives notice.** Below maintenance a position is charged the penalty and leaves a
+  notice later; only below the new `closeoutMarginRatio` is it removed at once (section 5).
 - **Unchanged:** the pari-mutuel pots, the era rebase, margin measured at the current index,
-  liquidation with a bounty topped up from the side's pot, and the solvency rules.
+  the bounty for removing a position topped up from its side's pot, and the solvency rules.
 
 What v0.3.0 gives up is immediacy. A hedger cannot enter or leave on the day, and a position that
 wants out of a move in progress rides it for a notice. That is the price of settling at an index

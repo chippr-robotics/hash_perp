@@ -48,6 +48,10 @@ function paramsFor(seed, block) {
       fundingIntervalBlocks: 10n,
       initialMarginRatio: WAD / 5n,
       maintenanceMarginRatio: WAD / 10n,
+      // Just under maintenance (with the long notice, so that positions are removed while their
+      // close waits), at the penalty, and between: a liquidation gives notice in some runs and
+      // removes in others.
+      closeoutMarginRatio: seed % 4 === 3 ? WAD / 10n - 1n : seed % 8 === 1 ? WAD / 25n : WAD / 50n,
       liquidationPenaltyRatio: WAD / 50n,
       premiumScale: WAD / 2n,
       fundingK: 2n * WAD,
@@ -66,6 +70,8 @@ describe("HashPerp against the model (differential)", function () {
     shortfalls: 0,
     surpluses: 0,
     liquidations: 0,
+    notices: 0,
+    shortNotices: 0,
     topUps: 0,
     activations: 0,
     closes: 0,
@@ -79,16 +85,21 @@ describe("HashPerp against the model (differential)", function () {
     if (process.env.HASHPERP_DIFFERENTIAL_VERBOSE) console.log("      unusual paths:", JSON.stringify(totals));
     // With the default seeds the runs must reach liquidation, bad debt and an exhausted pot.
     if (RUNS >= 6 && FIRST_SEED === 1 && STEPS >= 150) {
-      expect(totals.liquidations, "liquidations").to.be.gt(5);
+      expect(totals.liquidations, "positions removed below their close-out margin").to.be.gt(5);
+      expect(totals.notices, "positions given notice below maintenance").to.be.gt(5);
       expect(totals.shortfalls, "mutualised shortfalls").to.be.gt(0);
       expect(totals.capped, "capped transfers").to.be.gt(0);
       expect(totals.topUps, "bounties topped up from a pot").to.be.gt(0);
       expect(totals.activations, "positions made active").to.be.gt(50);
       expect(totals.closes, "closes executed").to.be.gt(20);
-      expect(totals.staleCloses, "closes of positions liquidated while they waited").to.be.gt(0);
       expect(totals.bursts, "blocks with several actions").to.be.gt(50);
       expect(totals.burstReverts, "reverts inside such a block").to.be.gt(5);
       expect(totals.eras, "runs that crossed an era boundary").to.be.gt(0);
+    }
+    // A position removed while its close waited needs a longer run: the pipeline's, not the default.
+    if (RUNS >= 12 && FIRST_SEED === 1 && STEPS >= 200) {
+      expect(totals.staleCloses, "closes of positions removed while they waited").to.be.gt(0);
+      expect(totals.shortNotices, "notices that paid less than the penalty").to.be.gt(0);
     }
   });
 
@@ -268,6 +279,7 @@ describe("HashPerp against the model (differential)", function () {
           expect(v.maintenanceMargin, `${tag} maintenance`).to.equal(now.maintenance(pos));
           expect(v.effectiveSize, `${tag} effective size`).to.equal(now.effectiveSize(pos));
           expect(v.liquidatable, `${tag} liquidatable`).to.equal(now.liquidatable(pos));
+          expect(v.closeout, `${tag} closeout`).to.equal(now.closeout(pos));
         }
       }
 
@@ -331,7 +343,10 @@ describe("HashPerp against the model (differential)", function () {
           const peek = model.clone();
           peek.touch({ block: (await latest()) + 1n, difficulty }, me);
           const weak = peek.ids.filter((i) => peek.liquidatable(peek.positions.get(i)));
-          const id = weak.length > 0 && rand() < 0.7 ? pick(weak) : randomId();
+          // And among those, more often than not at one that would be given notice.
+          const band = weak.filter((i) => !peek.closeout(peek.positions.get(i)));
+          const aim = band.length > 0 && rand() < 0.6 ? band : weak;
+          const id = aim.length > 0 && rand() < 0.7 ? pick(aim) : randomId();
           await both(
             "liquidate",
             (m, ctx) => m.liquidate(ctx, me, id),
@@ -382,8 +397,13 @@ describe("HashPerp against the model (differential)", function () {
           );
         } else if (roll < 0.93) {
           // Mostly moderate moves; now and then a violent one, to reach liquidations and bad debt.
+          // A third of the rest are small, so that positions come to rest between their
+          // maintenance and close-out margins and near each of them.
           const violent = rand() < (isLeveraged(seed) ? 0.45 : 0.15);
-          difficulty = scaled(difficulty, violent ? 0.25 : 0.8, violent ? 4 : 1.25);
+          const small = !violent && rand() < 0.35;
+          difficulty = small
+            ? scaled(difficulty, 0.97, 1.03)
+            : scaled(difficulty, violent ? 0.25 : 0.8, violent ? 4 : 1.25);
           if (difficulty < 10n ** 9n) difficulty = 10n ** 9n;
           await perp.setDifficulty(difficulty);
           counts.difficulty = (counts.difficulty || 0) + 1;
@@ -433,7 +453,10 @@ describe("HashPerp against the model (differential)", function () {
       }
       // The run has to have exercised the mechanism, not only bounced off its guards.
       expect(model.stats.activations, "positions made active").to.be.gt(5);
-      expect(model.stats.closes + model.stats.liquidations, "positions closed or liquidated").to.be.gt(2);
+      expect(
+        model.stats.closes + model.stats.liquidations + model.stats.notices,
+        "positions closed or liquidated",
+      ).to.be.gt(2);
     });
   }
 });

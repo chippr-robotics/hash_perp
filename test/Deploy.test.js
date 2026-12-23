@@ -44,13 +44,17 @@ describe("CREATE2 deployment", function () {
     const cases = {
       "noticeBlocks is below 100": { noticeBlocks: 99n },
       "minNotional is below 0.01 coin": { minNotional: 10n ** 16n - 1n, executionBounty: 10n ** 14n },
-      "the penalty is above a quarter of maintenance": {
-        liquidationPenaltyRatio: good.maintenanceMarginRatio / 4n + 1n,
+      "the close-out margin is above half of maintenance": {
+        closeoutMarginRatio: good.maintenanceMarginRatio / 2n + 1n,
+      },
+      "the close-out margin is below twice the penalty": {
+        closeoutMarginRatio: good.liquidationPenaltyRatio * 2n - 1n,
       },
       "initial margin is below notional: a short's loss is unbounded": { initialMarginRatio: 10n ** 18n - 1n },
       "the liquidation penalty is below 0.1%": { liquidationPenaltyRatio: 10n ** 15n - 1n },
       "maintenance margin is below 1% of notional": {
         maintenanceMarginRatio: 10n ** 16n - 1n,
+        closeoutMarginRatio: 4n * 10n ** 15n,
         liquidationPenaltyRatio: 10n ** 15n,
       },
       "fundingIntervalBlocks is below 100": { fundingIntervalBlocks: 99n },
@@ -68,6 +72,7 @@ describe("CREATE2 deployment", function () {
         noticeBlocks: 100n,
         minNotional: 10n ** 16n,
         executionBounty: 10n ** 15n,
+        closeoutMarginRatio: good.maintenanceMarginRatio / 2n,
         liquidationPenaltyRatio: good.maintenanceMarginRatio / 4n,
         initialMarginRatio: 10n ** 18n,
         fundingIntervalBlocks: 100n,
@@ -78,6 +83,7 @@ describe("CREATE2 deployment", function () {
       checkParams({
         ...good,
         maintenanceMarginRatio: 10n ** 16n,
+        closeoutMarginRatio: 5n * 10n ** 15n,
         liquidationPenaltyRatio: 10n ** 15n,
         executionBounty: 1n,
       }),

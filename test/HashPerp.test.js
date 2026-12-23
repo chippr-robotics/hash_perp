@@ -88,7 +88,8 @@ describe("HashPerp", function () {
       "maintenance margin above 100%": { maintenanceMarginRatio: WAD + 1n },
       "initial margin not above maintenance": { initialMarginRatio: (WAD * 85n) / 100n },
       "initial margin above 100x": { initialMarginRatio: 100n * WAD + 1n },
-      "penalty above maintenance": { liquidationPenaltyRatio: (WAD * 86n) / 100n },
+      "close-out margin not below maintenance": { closeoutMarginRatio: (WAD * 85n) / 100n },
+      "penalty above the close-out margin": { liquidationPenaltyRatio: WAD / 4n + 1n },
       "open interest cap below the smallest position": { maxOpenInterest: 10n ** 12n - 1n },
       "open interest cap above 1e30": { maxOpenInterest: 10n ** 30n + 1n },
       "premium scale of 100%": { premiumScale: WAD },
@@ -110,7 +111,8 @@ describe("HashPerp", function () {
         fundingIntervalBlocks: 1_000_000n,
         initialMarginRatio: 100n * WAD,
         maintenanceMarginRatio: WAD,
-        liquidationPenaltyRatio: WAD,
+        closeoutMarginRatio: WAD - 1n,
+        liquidationPenaltyRatio: WAD - 1n,
         premiumScale: WAD - 1n,
         fundingK: 1000n * WAD,
         fundingCap: WAD,
@@ -461,10 +463,11 @@ describe("HashPerp", function () {
       // The owner can bring it back above the line before anyone liquidates it.
       await perp.connect(alice).addMargin(short.id, ETHER, { value: ETHER });
       expect((await perp.previewPosition(short.id)).liquidatable).to.equal(false);
+      // Otherwise anyone can give notice for it, and is paid out of it.
       const bounty = penaltyOf(UNIT, index, p);
       await expect(perp.connect(keeper).liquidate(long.id))
-        .to.emit(perp, "PositionLiquidated")
-        .withArgs(long.id, bob.address, keeper.address, long.margin, bounty, long.margin - bounty, index);
+        .to.emit(perp, "LiquidationNotice")
+        .withArgs(long.id, bob.address, keeper.address, long.margin, bounty, index);
     });
 
     it("executes requests in the order they were made, each only once", async function () {
@@ -568,9 +571,11 @@ describe("HashPerp", function () {
       await open(perp, alice, true, UNIT, { margin: 10n * ETHER, executor: keeper });
       const short = await open(perp, bob, false, UNIT, { executor: keeper });
       await perp.connect(bob).requestClose(short.id, { value: BOUNTY });
-      await scaleIndex(perp, 14n, 10n);
+      // More than double: the short is below its close-out margin and could be removed at once.
+      await scaleIndex(perp, 21n, 10n);
       await mineToDue(perp);
       await mine(1);
+      expect((await perp.previewPosition(short.id)).closeout).to.equal(true);
       expect((await perp.previewPosition(short.id)).liquidatable).to.equal(true);
       expect(await perp.dueRequests()).to.equal(1);
       // The call executes the close on its way and finds nothing left to liquidate. It reverts,
@@ -698,8 +703,9 @@ describe("HashPerp", function () {
       await open(perp, alice, true, UNIT, { executor: carol });
       const short = await open(perp, bob, false, UNIT, { executor: carol });
       await perp.connect(bob).requestClose(short.id, { value: BOUNTY });
-      await scaleIndex(perp, 14n, 10n);
+      await scaleIndex(perp, 21n, 10n);
       await perp.connect(keeper).liquidate(short.id);
+      expect(await perp.positionCount()).to.equal(1);
       expect(await perp.queuedRequests()).to.equal(1);
       let state = await solvency(perp);
       expect(state.held).to.equal(state.accounted);
@@ -1091,12 +1097,79 @@ describe("HashPerp", function () {
       await expect(perp.connect(keeper).liquidate(long.id)).to.be.revertedWithCustomError(perp, "NotLiquidatable");
     });
 
-    it("closes a long whose margin fell behind a rising index, pays the bounty and returns the rest", async function () {
+    it("gives notice for a position below maintenance, which pays for it and stays until the notice is out", async function () {
+      const { perp, alice, bob, carol, keeper, p } = await loadFixture(withBounty);
+      await open(perp, alice, true, UNIT, { margin: 5n * ETHER, executor: carol });
+      const short = await open(perp, bob, false, UNIT, { executor: carol });
+      // +40%: the short has lost 40% of its entry notional and holds 110% of it, 79% of
+      // notional now. Below maintenance, far above the close-out margin.
+      await scaleIndex(perp, 14n, 10n);
+      await perp.poke(0);
+      const index = await perp.getIndex();
+      const before = await perp.previewPosition(short.id);
+      expect(before.liquidatable).to.equal(true);
+      expect(before.closeout).to.equal(false);
+      const penalty = penaltyOf(UNIT, index, p);
+      const pot = (await perp.getMarket()).shortPot;
+      const owner = await perp.marginBalance(bob.address);
+
+      expect(await perp.connect(keeper).liquidate.staticCall(short.id)).to.equal(penalty);
+      const block = (await latest()) + 1n;
+      await expect(perp.connect(keeper).liquidate(short.id))
+        .to.emit(perp, "CloseRequested")
+        .withArgs(short.id, bob.address, block + p.noticeBlocks)
+        .and.to.emit(perp, "LiquidationNotice")
+        .withArgs(short.id, bob.address, keeper.address, before.equity, penalty, index);
+
+      // The liquidator is paid now, out of the position. So is the request to close it.
+      expect(await perp.marginBalance(keeper.address)).to.equal(penalty);
+      expect(await perp.marginBalance(bob.address)).to.equal(owner);
+      const market = await perp.getMarket();
+      expect(market.shortPot).to.equal(pot - penalty - BOUNTY);
+      expect(market.queuedRequests).to.equal(1);
+      expect(market.shortOpenInterest).to.equal(UNIT);
+      // What it had gained and lost is now its margin: it starts again from here.
+      const after = await perp.previewPosition(short.id);
+      expect(after.position.active).to.equal(true);
+      expect(after.position.closeFromBlock).to.equal(block + p.noticeBlocks);
+      expect(after.position.margin).to.equal(before.equity - penalty - BOUNTY);
+      expect(after.position.entryAcc).to.equal((await perp.shortSide()).acc);
+      expect(after.equity).to.equal(before.equity - penalty - BOUNTY);
+      expect(after.effectiveSize).to.equal(UNIT);
+      let state = await solvency(perp);
+      expect(state.held).to.equal(state.accounted);
+
+      // Notice has been given once. Neither a liquidator nor the owner can give it again.
+      expect(after.liquidatable).to.equal(false);
+      await expect(perp.connect(keeper).liquidate(short.id))
+        .to.be.revertedWithCustomError(perp, "CloseAlreadyRequested")
+        .withArgs(short.id);
+      await expect(perp.connect(bob).requestClose(short.id, { value: BOUNTY }))
+        .to.be.revertedWithCustomError(perp, "CloseAlreadyRequested")
+        .withArgs(short.id);
+
+      // It is exposed until the notice is out: a further 10% of entry notional is its to lose.
+      await scaleIndex(perp, 15n, 10n);
+      await perp.poke(0);
+      const moved = mulDiv(UNIT, (await perp.getIndex()) - index, WAD);
+      expect(moved).to.be.closeTo(notionalOf(UNIT, short.index) / 10n, 1000n);
+      expect(await perp.previewEquity(short.id)).to.be.closeTo(after.equity - moved, DUST);
+
+      await mineToDue(perp);
+      const worth = (await perp.previewPosition(short.id)).closeValue;
+      await expect(perp.connect(carol).poke(1)).to.emit(perp, "PositionClosed");
+      expect(await perp.marginBalance(bob.address)).to.equal(owner + worth);
+      expect(await perp.positionCount()).to.equal(1);
+      state = await solvency(perp);
+      expect(state.held).to.equal(state.accounted);
+    });
+
+    it("removes a position below its close-out margin at once, pays the bounty and returns the rest", async function () {
       const { perp, alice, keeper, p } = await loadFixture(noFunding);
-      // Alone on its side, the long gains nothing as the index doubles, while what it could lose
-      // once matched doubles: 150% of entry notional is 75% of notional now.
+      // Alone on its side, the long gains nothing as the index rises sevenfold, while what it
+      // could lose once matched does: 150% of entry notional is 21% of notional now.
       const long = await open(perp, alice, true, UNIT);
-      await scaleIndex(perp, 2n, 1n);
+      await scaleIndex(perp, 7n, 1n);
       await perp.poke(0);
       const index = await perp.getIndex();
 
@@ -1105,6 +1178,7 @@ describe("HashPerp", function () {
       expect(view.notional).to.equal((UNIT * index) / WAD);
       expect(view.maintenanceMargin).to.equal(maintenanceMargin(UNIT, index, p));
       expect(view.liquidatable).to.equal(true);
+      expect(view.closeout).to.equal(true);
       const bounty = penaltyOf(UNIT, index, p);
       const before = await perp.marginBalance(alice.address);
 
@@ -1118,15 +1192,175 @@ describe("HashPerp", function () {
       expect(await perp.positionCount()).to.equal(0);
     });
 
-    it("closes a short below maintenance after the index rises", async function () {
-      const { perp, alice, bob, keeper } = await loadFixture(noFunding);
-      await open(perp, alice, true, UNIT);
-      const short = await open(perp, bob, false, UNIT);
-      await scaleIndex(perp, 14n, 10n);
+    it("draws the line between notice and removal at the close-out margin exactly", async function () {
+      const { perp, alice, keeper, p } = await loadFixture(noFunding);
+      // An unmatched long is worth its margin whatever the index does, so the margin sets where
+      // it stands: one wei under a quarter of notional it is removed, at a quarter it is not.
+      const long = await open(perp, alice, true, UNIT);
+      await scaleIndex(perp, 8n, 1n);
       await perp.poke(0);
-      expect((await perp.previewPosition(short.id)).liquidatable).to.equal(true);
-      await perp.connect(keeper).liquidate(short.id);
-      expect(await perp.marginBalance(keeper.address)).to.be.gt(0);
+      const line = mulDiv(notionalOf(UNIT, await perp.getIndex()), p.closeoutMarginRatio, WAD);
+      await perp.connect(alice).addMargin(long.id, line - long.margin, { value: line - long.margin });
+      let view = await perp.previewPosition(long.id);
+      expect(view.equity).to.equal(line);
+      expect(view.liquidatable).to.equal(true);
+      expect(view.closeout).to.equal(false);
+
+      // A position that is closing has had its notice: at the line it cannot be touched.
+      await perp.connect(alice).requestClose(long.id);
+      view = await perp.previewPosition(long.id);
+      expect(view.liquidatable).to.equal(false);
+      expect(view.closeout).to.equal(false);
+      await expect(perp.connect(keeper).liquidate(long.id)).to.be.revertedWithCustomError(
+        perp,
+        "CloseAlreadyRequested",
+      );
+
+      // One step of difficulty further and it is under the line, closing or not.
+      await perp.setDifficulty((await perp.lastDifficulty()) - 1n);
+      await perp.poke(0);
+      view = await perp.previewPosition(long.id);
+      expect(view.equity).to.be.lt(mulDiv(view.notional, p.closeoutMarginRatio, WAD));
+      expect(view.liquidatable).to.equal(true);
+      expect(view.closeout).to.equal(true);
+      await expect(perp.connect(keeper).liquidate(long.id)).to.emit(perp, "PositionLiquidated");
+    });
+
+    describe("what a notice may take", function () {
+      // An unmatched long of one unit, worth its margin of 0.324 coin whatever the index does,
+      // in a market whose execution bounty is `bounty`. At `times` the starting index its
+      // notional is 0.216 coin times that, and its close-out margin a quarter of it.
+      const MARGIN = (324n * ETHER) / 1000n;
+      async function lone(bounty, times) {
+        const f = await fixture({ fundingK: 0n, executionBounty: bounty });
+        await f.perp.connect(f.alice).deposit({ value: ETHER });
+        const long = await open(f.perp, f.alice, true, UNIT, { executor: f.carol });
+        expect(long.margin).to.equal(MARGIN);
+        await scaleIndex(f.perp, times[0], times[1]);
+        await f.perp.poke(0);
+        const index = await f.perp.getIndex();
+        const line = mulDiv(notionalOf(UNIT, index), f.p.closeoutMarginRatio, WAD);
+        return { ...f, long, index, line, penalty: penaltyOf(UNIT, index, f.p) };
+      }
+      /** The close-out margin of that long at `times` the starting index. */
+      const lineAt = async (times) => (await lone(1n, times)).line;
+
+      it("takes the whole penalty while the position can spare it", async function () {
+        // Twice the index: 75% of notional, a penalty of 0.0216, and 0.116 above the close-out
+        // margin once the request is paid for.
+        const { perp, keeper, long, line, penalty } = await lone(ETHER / 10n, [2n, 1n]);
+        expect((await perp.previewPosition(long.id)).closeout).to.equal(false);
+        expect(MARGIN - line - ETHER / 10n).to.be.gt(penalty);
+        await perp.connect(keeper).liquidate(long.id);
+        expect(await perp.marginBalance(keeper.address)).to.equal(penalty);
+        expect((await perp.getPosition(long.id)).margin).to.equal(MARGIN - penalty - ETHER / 10n);
+      });
+
+      it("takes no more than the position holds above its close-out margin", async function () {
+        // Two and a half times: 60% of notional and a penalty of 0.027. A request costs 0.17,
+        // and 0.019 is all that is left above the close-out margin of 0.135 after that.
+        const price = (17n * ETHER) / 100n;
+        const { perp, alice, bob, keeper, long, index, line, penalty } = await lone(price, [5n, 2n]);
+        const view = await perp.previewPosition(long.id);
+        expect(view.liquidatable).to.equal(true);
+        expect(view.closeout).to.equal(false);
+        const spare = MARGIN - line - price;
+        expect(spare).to.be.gt(0n);
+        expect(spare).to.be.lt(penalty);
+        await expect(perp.connect(keeper).liquidate(long.id))
+          .to.emit(perp, "LiquidationNotice")
+          .withArgs(long.id, alice.address, keeper.address, MARGIN, spare, index);
+        expect(await perp.marginBalance(keeper.address)).to.equal(spare);
+
+        // The position is at its close-out margin to the wei, and not below it: the notice has
+        // not made it removable, by the liquidator again or by its owner's other account.
+        const after = await perp.previewPosition(long.id);
+        expect(after.equity).to.equal(line);
+        expect(after.position.closeFromBlock).to.be.gt(0);
+        expect(after.closeout).to.equal(false);
+        expect(after.liquidatable).to.equal(false);
+        for (const who of [keeper, bob]) {
+          await expect(perp.connect(who).liquidate(long.id)).to.be.revertedWithCustomError(
+            perp,
+            "CloseAlreadyRequested",
+          );
+        }
+        expect((await perp.getMarket()).queuedRequests).to.equal(1);
+        const { held, accounted } = await solvency(perp);
+        expect(held).to.equal(accounted);
+      });
+
+      it("gives notice for nothing when the request takes all the position holds above the margin", async function () {
+        const line = await lineAt([2n, 1n]);
+        const { perp, keeper, long } = await lone(MARGIN - line, [2n, 1n]);
+        expect((await perp.previewPosition(long.id)).closeout).to.equal(false);
+        // Nothing is left for the liquidator: the notice is all the call does.
+        expect(await perp.connect(keeper).liquidate.staticCall(long.id)).to.equal(0);
+        await perp.connect(keeper).liquidate(long.id);
+        expect((await perp.getPosition(long.id)).margin).to.equal(line);
+        expect(await perp.queuedRequests()).to.equal(1);
+      });
+
+      it("removes at once a position that cannot pay for a request and keep its close-out margin", async function () {
+        // One wei more a request than the position holds above the margin.
+        const line = await lineAt([2n, 1n]);
+        const { perp, alice, keeper, long, index, penalty } = await lone(MARGIN - line + 1n, [2n, 1n]);
+        const view = await perp.previewPosition(long.id);
+        // 75% of notional, well above the close-out margin, and yet no notice it could be given.
+        expect(view.equity).to.be.gt(line);
+        expect(view.liquidatable).to.equal(true);
+        expect(view.closeout).to.equal(true);
+        const before = await perp.marginBalance(alice.address);
+        await expect(perp.connect(keeper).liquidate(long.id))
+          .to.emit(perp, "PositionLiquidated")
+          .withArgs(long.id, alice.address, keeper.address, MARGIN, penalty, MARGIN - penalty, index);
+        expect(await perp.marginBalance(alice.address)).to.equal(before + MARGIN - penalty);
+        expect(await perp.queuedRequests()).to.equal(0);
+      });
+
+      it("takes no more than the side's pot can pay, and leaves a closing position alone after that", async function () {
+        const price = ETHER / 1000n;
+        const { perp, alice, bob, carol, keeper } = await fixture({ fundingK: 0n, executionBounty: price });
+        // A short of five units at the minimum and one of one unit with 0.6 coin, against a
+        // long of six. At 2.7 times the index the first is under water and has emptied most of
+        // the pot; the second is at 40% of notional, worth more than the pot holds.
+        const thin = await open(perp, alice, false, 5n * UNIT, { executor: keeper });
+        const fat = await open(perp, carol, false, UNIT, { margin: (6n * ETHER) / 10n, executor: keeper });
+        await open(perp, bob, true, 6n * UNIT, { margin: 20n * ETHER, executor: keeper });
+        await scaleIndex(perp, 27n, 10n);
+        await perp.poke(0);
+        expect(await perp.previewEquity(thin.id)).to.be.lt(0n);
+        const pot = (await perp.getMarket()).shortPot;
+        const view = await perp.previewPosition(fat.id);
+        const line = mulDiv(view.notional, (await paramsOf(perp)).closeoutMarginRatio, WAD);
+        expect(view.equity - line).to.be.gt(pot);
+        expect(view.closeValue).to.equal(pot);
+        expect(view.closeout).to.equal(false);
+        expect(pot - price).to.be.lt(penaltyOf(UNIT, await perp.getIndex(), await paramsOf(perp)));
+
+        const before = await perp.marginBalance(keeper.address);
+        await perp.connect(keeper).liquidate(fat.id);
+        expect((await perp.marginBalance(keeper.address)) - before).to.equal(pot - price);
+        expect((await perp.getMarket()).shortPot).to.equal(0n);
+        // It is closing, above its close-out margin, and its side has nothing to pay it with.
+        // It stays until its close; nobody can remove it for a bounty its neighbours would owe.
+        const after = await perp.previewPosition(fat.id);
+        expect(after.equity).to.equal(view.equity - pot);
+        expect(after.equity).to.be.gt(line);
+        expect(after.closeValue).to.equal(0n);
+        expect(after.liquidatable).to.equal(false);
+        await expect(perp.connect(keeper).liquidate(fat.id)).to.be.revertedWithCustomError(
+          perp,
+          "CloseAlreadyRequested",
+        );
+        const { held, accounted } = await solvency(perp);
+        expect(held).to.equal(accounted);
+        // The close goes through when it is due and pays what the pot holds: nothing.
+        await mineToDue(perp);
+        await expect(perp.connect(keeper).poke(1))
+          .to.emit(perp, "PositionClosed")
+          .withArgs(fat.id, carol.address, after.equity, 0n, await perp.getIndex());
+      });
     });
 
     it("lets funding alone push a position into liquidation", async function () {
@@ -1208,15 +1442,16 @@ describe("HashPerp", function () {
       // Leveraged, so that a fall in the index can leave a long with less than the penalty.
       const f = await fixture({
         fundingK: 0n,
-        initialMarginRatio: WAD / 10n,
-        maintenanceMarginRatio: WAD / 20n,
+        initialMarginRatio: WAD / 5n,
+        maintenanceMarginRatio: WAD / 10n,
+        closeoutMarginRatio: WAD / 20n,
         liquidationPenaltyRatio: WAD / 20n,
       });
       const { perp, alice, bob, carol, keeper, p } = f;
       const thin = await open(perp, alice, true, UNIT);
       const fat = await open(perp, carol, true, UNIT, { margin: 5n * ETHER });
       await open(perp, bob, false, 2n * UNIT, { margin: 5n * ETHER });
-      await scaleIndex(perp, 91n, 100n); // -9% against 10% of margin
+      await scaleIndex(perp, 81n, 100n); // -19% against 20% of margin
       await perp.poke(0);
       const index = await perp.getIndex();
       const equity = await perp.previewEquity(thin.id);
