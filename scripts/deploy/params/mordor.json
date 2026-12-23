@@ -1,6 +1,6 @@
 {
   "eraLength": "2000000",
-  "unitHashrate": "1000000",
+  "unitHashrate": "1000",
   "emaWindowBlocks": "270",
   "fundingIntervalBlocks": "270",
   "initialMarginRatio": "1500000000000000000",

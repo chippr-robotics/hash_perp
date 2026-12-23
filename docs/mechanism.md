@@ -136,7 +136,7 @@ be closed.
 | Parameter                 | Mordor     | ETC (draft) | Meaning                               |
 | ------------------------- | ---------- | ----------- | ------------------------------------- |
 | `eraLength`               | 2,000,000  | 5,000,000   | ECIP-1017 era length                  |
-| `unitHashrate`            | 1e6 (MH/s) | 1e9 (GH/s)  | Hashes per second in one unit         |
+| `unitHashrate`            | 1e3 (kH/s) | 1e9 (GH/s)  | Hashes per second in one unit         |
 | `emaWindowBlocks`         | 270        | 270         | About an hour                         |
 | `fundingIntervalBlocks`   | 270        | 270         | About an hour                         |
 | `initialMarginRatio`      | 1.5        | 1.5         |                                       |
@@ -147,8 +147,9 @@ be closed.
 | `fundingCap`              | 0.01       | 0.01        | Per interval                          |
 | `minNotional`             | 0.01 coin  | 0.01 coin   | Dust floor                            |
 
-Mordor's hashrate is tiny and erratic; its unit is chosen so that the index is a readable number,
-not to model anything. The deployment script prints the starting index before it sends anything.
+Mordor's hashrate is tiny and erratic (a few hundred kH/s in total, with the index swinging
+severalfold within a month); its unit is chosen so that the index is a readable number, between
+about 8 and 30 coin per kH/s per day through 2026, not to model anything. The deployment script prints the starting index before it sends anything.
 
 ## 8. Differences from the original concept note
 

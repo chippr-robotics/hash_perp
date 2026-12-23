@@ -27,7 +27,7 @@ const abi = parseAbi([
 ]);
 
 // deploy-local.js leaves the index at 2 coins per unit per day with this difficulty.
-const BASE_DIFFICULTY = 216_000_000_000n;
+const BASE_DIFFICULTY = 216_000_000n;
 const EMA_WINDOW = 270;
 
 let rpcId = 0;
@@ -204,7 +204,7 @@ async function main() {
     // The counterparty shorts 2 units over JSON-RPC: longs become the heavier side at 40%.
     await sendAs(counterparty, "openPosition", [false, parseEther("2"), parseEther("6"), 0n, 2n ** 256n - 1n], parseEther("6"));
     await waitForText(page.getByTestId("oi-summary"), /Longs are the heavier side and are scaled to 40\.0%/, "skew summary");
-    await waitForText(mine, /Exposed\s*2 MH\/s/, "exposed size of the long");
+    await waitForText(mine, /Exposed\s*2 kH\/s/, "exposed size of the long");
     ok("shows the heavier side scaled to the matched amount");
 
     // Index 2 → 2.5: the long gains 0.5 on each of its 2 exposed units, less the funding it pays.

@@ -10,8 +10,8 @@ const hre = require("hardhat");
 
 const params = require("../deploy/params/mordor.json");
 
-// With the era-0 reward of 5 coins and a unit of 1 MH/s this difficulty puts the index at exactly 2.
-const LOCAL_DIFFICULTY = 216_000_000_000n;
+// With the era-0 reward of 5 coins and a unit of 1 kH/s this difficulty puts the index at exactly 2.
+const LOCAL_DIFFICULTY = 216_000_000n;
 
 async function main() {
   if (hre.network.config.chainId !== undefined && hre.network.config.chainId !== 31337) {
