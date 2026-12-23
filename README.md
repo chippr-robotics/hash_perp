@@ -8,9 +8,10 @@ One immutable contract. No owner, no upgrade path, no oracle, no pool, no token.
 computed from two things the EVM already knows: the block height and the block difficulty.
 
 > **Status: testnet research code, unaudited.** The dapp targets the Mordor testnet. Do not use it
-> with funds that matter. Two adversarial reviews found no way to take or strand funds, and left
-> mechanism findings open, the largest of which lets a trader who reads block times trade ahead of
-> the index. They are listed in [docs/security.md](docs/security.md#reviews).
+> with funds that matter. Adversarial reviews of v0.1.0 and v0.2.0 found no way to take or strand
+> funds, and left mechanism findings open: a trader who reads block times can trade ahead of the
+> index, fees can be collected by an account that arrives just before they fall due, and the index
+> is only as fresh as the last calls. They are listed in [docs/security.md](docs/security.md#reviews).
 
 - Dapp: <https://chippr-robotics.github.io/hash_perp/>
 - Mordor deployment: v0.2.0 is not deployed yet; the dapp shows that state until it is. v0.1.0 was at

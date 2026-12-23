@@ -81,7 +81,9 @@ cadence is safe for the contract's funds and costs its users: the index falls be
 a position that closes is settled at the stale index and leaves the rest of its gain with the
 other side, and an account that touches the contract only in blocks that suit it gains a small
 edge over one that does not. Liquidations need a caller too: watch
-`previewPosition(id).liquidatable`.
+`previewPosition(id).liquidatable`. A liquidation sent behind somebody's close in the same block
+can revert with `NotLiquidatable`: the exit fee that close paid may have lifted the position back
+over its maintenance margin.
 
 ## Releases
 

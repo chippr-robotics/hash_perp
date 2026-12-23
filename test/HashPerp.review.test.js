@@ -493,4 +493,52 @@ describe("HashPerp review findings: v0.2.0", function () {
       expect((await perp.previewPosition(hedge.id)).liquidatable).to.equal(false);
     });
   });
+
+  // Open findings are pinned here as they stand, so that a change which closes one, or makes it
+  // worse, shows up as a failing test. See docs/security.md.
+  describe("open: fees are paid to whoever is there when they fall due", function () {
+    it("pays an account that opens beside two positions leaving opposite sides in one block", async function () {
+      const { perp, signers, p } = await market();
+      const [miner, taker, attacker] = signers;
+      const PENDING = { blockTag: "pending" };
+      const GAS = { gasLimit: 900_000n };
+      const short = await openAt(perp, miner, false, 3000n * UNIT, 200n);
+      const long = await openAt(perp, taker, true, 1000n * UNIT, 200n);
+      await mine(20);
+
+      const index = await perp.getIndex(PENDING);
+      const flat = entryFee(1000n * UNIT, index, p);
+      const quote = async (id) => {
+        const v = await perp.previewPosition(id, PENDING);
+        return v.closeValue - v.exitFee;
+      };
+      const quoted = { short: await quote(short.id), long: await quote(long.id) };
+      const margin = (((1000n * UNIT * index) / WAD) * 151n) / 100n;
+      await perp.connect(attacker).deposit({ value: margin + flat });
+      const id = await perp.nextPositionId();
+
+      const [, shortOut, longOut, attackerOut] = await sameBlock([
+        // In front: a short beside the miner's. It takes a quarter of the match and pays for it.
+        () => perp.connect(attacker).openPosition(false, 1000n * UNIT, margin, 0n, MAX_UINT, flat, GAS),
+        // The miner leaves. Its exposure passes to the attacker, which is paid for taking it on.
+        () => perp.connect(miner).closePosition(short.id, quoted.short, GAS),
+        // The long leaves. The attacker is paid again, for losing the exposure it was just paid for.
+        () => perp.connect(taker).closePosition(long.id, quoted.long, GAS),
+        // Unmatched, it leaves for nothing and accepts no loss.
+        () => perp.connect(attacker).closePosition(id, margin, GAS),
+      ]);
+      for (const receipt of [shortOut, longOut, attackerOut]) expect(receipt.status).to.equal(1);
+
+      // Nobody is paid less than they were quoted: the two would have paid each other.
+      expect(eventOf(perp, shortOut, "PositionClosed").paid).to.be.gte(quoted.short);
+      expect(eventOf(perp, longOut, "PositionClosed").paid).to.be.gte(quoted.long);
+      const exit = eventOf(perp, attackerOut, "PositionClosed");
+      expect(exit.feeToLongs + exit.feeToShorts).to.equal(0n);
+      // It paid a quarter of a flat fee at the door, was paid three quarters by the miner and one
+      // by the long, and ends a block later with one and a half: 0.75% of the long's notional.
+      const gain = (await balance(perp, attacker)) - margin - flat;
+      expect(gain).to.be.closeTo((flat * 3n) / 2n, flat / 100n);
+      expect(await perp.openPositionCount()).to.equal(0n);
+    });
+  });
 });

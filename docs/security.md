@@ -56,11 +56,13 @@ are wrong. The review regression tests and the property below are aimed at the r
 
 ### Nothing to gain inside a block
 
-Fees are paid for exposure, and nothing is carried inside one block. The second suite in
+Fees are paid for exposure, and an account acting alone carries nothing inside one block. The second suite in
 `test/HashPerp.invariant.test.js` builds a random market with a lead in one direction or the other,
 then compares two versions of the next block: one with only a keeper's call, and one in which an
 account also opens and closes two to six positions on either side, beside whatever it already
-holds. Its margin balance plus the equity of its positions must be no higher in the second.
+holds. Its margin balance plus the equity of its positions must be no higher in the second. The
+block holds nobody else's transactions: with two exits by others in it the property does not hold
+(third review, M-1), and `test/HashPerp.review.test.js` pins that case as it stands.
 
 ### Mutation testing
 
@@ -124,6 +126,12 @@ Checked after every action in the randomised tests and as Medusa properties:
 - The lead is measured from this block's difficulty. It does not see where difficulty itself is
   heading, which block times foretell for hours after hashrate moves. A position can enter or
   leave on that information for the flat fee and a small part of the move (finding H-1 below).
+- Fees are paid to whoever is on the receiving side when they fall due. An account that opens
+  beside the first of two positions leaving opposite sides in one block is paid by both and leaves
+  for nothing (third review, M-1). A liquidation is such an exit, and anyone can call it.
+- The index is only as fresh as the last calls. Nobody is paid to call `poke()`, and a position
+  that closes into a stale index leaves the rest of its gain with the other side (second review,
+  M-2).
 - One account can hold both sides up to the open interest limit at no cost but locked margin, and
   nobody else can then open (finding M-2 below).
 - The index excludes fees and uncle rewards.
@@ -160,14 +168,16 @@ someone who did not write it. Before a deployment that holds funds of value:
 
 ## Reviews
 
-Two adversarial reviews have been run, each by a reviewer that had no part in writing the code and
-each with a runnable proof of concept for every finding. Both were commissioned by the author with
-the author's tooling. Neither replaces a third-party audit.
+Four adversarial reviews have been run, one of v0.1.0 and three of v0.2.0 as it changed, each by a
+reviewer that had no part in writing the code and each with a runnable proof of concept for every
+finding. All were commissioned by the author with the author's tooling. None replaces a
+third-party audit.
 
-Neither found a defect in arithmetic, accounting, access control or re-entrancy: no way to take
-coin the rules do not give, to make the contract insolvent or to strand funds. Both found
-weaknesses in the mechanism. `test/HashPerp.review.test.js` replays the attacks that have been
-fixed, at the parameters in `scripts/deploy/params/etc.json`, and requires that they no longer pay.
+None found a defect in arithmetic, accounting, access control or re-entrancy: no way to make the
+contract insolvent, to strand funds or to take principal. Each found weaknesses in the mechanism,
+and each fix was the next review's subject. `test/HashPerp.review.test.js` replays the attacks
+that have been fixed, at the parameters in `scripts/deploy/params/etc.json`, and requires that
+they no longer pay; it also pins one that is open.
 
 ### Review of v0.1.0
 
@@ -246,9 +256,24 @@ the average by more than 32 blocks' worth in one call. Its verdict was still "no
 | I-3 | **The notes described rules the code no longer had.**                                                                                                                                                                                                                                                                                                | **Fixed.**                                                                                                                                                                                                                                                                                                                                                                        |
 | I-4 | **`openedAtBlock` is written and never read** by the contract.                                                                                                                                                                                                                                                                                       | **Kept.** It is returned with the position for whoever reads it off chain.                                                                                                                                                                                                                                                                                                        |
 
-The fixes for M-1 and L-1 were made after this review. They are covered by the tests above, by the
-reviewer's own proofs turned round, and by the model search; they have not had an independent
-review of their own.
+### Third review of v0.2.0
+
+The fixes for M-1 and L-1 above were made after the second review, so a third looked at those two
+changes alone. Both do what they say: an exit is charged once on the exposure it has, a
+liquidation cannot revert or overpay and its bounty is what it was, previews match what is
+charged, and the contract stays solvent. One claim did not survive.
+
+| #   | Finding                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| M-1 | **Two exits on opposite sides in one block pay an account between them twice.** It opens beside the first leaver, is paid for the exposure that leaver passes to it, is paid again by the second leaver for losing that exposure, and leaves unmatched for nothing: 0.75% of the smaller leaver's notional with no lead, 2.9% with hashrate 3% down. With a liquidation as one exit the account calls it itself: 3.95% of the liquidated notional beside one honest close, with nothing to lose if the order fails; 11.1% with two liquidations and nobody else. Both leavers are paid at least their quote, so `minPaid` does not stop it; what is taken is the fee one leaver would have had from the other. | **Open.** It was there before the two fixes for two closes; charging the flat fee on passed exposure raised what it pays, and charging a liquidation the exit fee gave it a leg the attacker can trigger. No small patch closed it on the model without reopening an earlier finding. The cause is that fees are earned by being present when they fall due; the remedy is to let them vest to exposure carried over time, which is a change of mechanism for the next version. A test pins the case as it stands. |
+| L-1 | **An owner that liquidates its own position through a second account keeps up to the bounty more than a close leaves,** once the position cannot pay both bounty and exit fee (equity near 5% to 10% of notional).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | **Open, accepted.** The keeper is paid before the fee so that a position is always worth removing; the other order takes the bounty from the position's neighbours instead. The notes no longer claim otherwise.                                                                                                                                                                                                                                                                                                   |
+| I-1 | The comment on a guard in `_exitFee` described a case that cannot arise.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | **Fixed.**                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| I-2 | An exit fee paid to a side can lift a position on it back over maintenance, so a liquidation behind a close in the same block can revert.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Noted for keepers in deployment.md.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+
+After three reviews the contract has no known way to lose, strand or misdirect principal. What is
+open is who ends up with fees and with moves the index has not yet made: H-1, the second review's
+M-2 and this M-1. None is closed by a parameter. They are the reason this version is for a test
+network with capped open interest, and the agenda for the next one.
 
 ## Reporting
 

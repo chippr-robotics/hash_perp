@@ -145,8 +145,9 @@ close:  removed = min(own, opposite) − min(own − size, opposite)            
 A fee is added to the receiving side's pot and accumulator while the payer is not on that side's
 books (before an entrant joins, after a leaver has gone), so nobody has a share in their own fee.
 An exit fee comes out of what the position is paid and cannot exceed it. A liquidation pays the
-bounty first and then the same exit fee from what is left, so that being liquidated, by a stranger
-or by the owner's second account, is not a cheaper way out than closing.
+bounty first and then the same exit fee from what is left, so that being liquidated is not a
+cheaper way out than closing. (Where the position cannot pay both, the keeper is paid first: an
+owner liquidating through a second account then keeps up to the bounty more than a close leaves.)
 
 **Why exposure and not size.** v0.2.0 as first written charged the entry fee on nominal size, to
 whoever was already there, and let them leave for nothing. The review (security.md) showed what
@@ -159,8 +160,9 @@ exposure in both directions, each of those nets nothing:
   leaves the match as it was and passes on no exposure. The first position in an empty market and
   a position that was never matched pay nothing.
 - A counterparty that arrives is paid by the positions it serves and pays them the same on the way
-  out. Being there for a block earns nothing; a test drives random sequences of opens and closes
-  inside one block and requires that the account never ends it better off.
+  out. Round one transaction by somebody else, being there for a block earns nothing; a test
+  drives random sequences of opens and closes inside one block and requires that the account never
+  ends it better off.
 - What an entry pays the positions it dilutes does not depend on what else is opened and closed
   around it in the block.
 - Exposure taken on for a fee cannot be handed on for nothing. A position on the heavier side that
@@ -168,6 +170,14 @@ exposure in both directions, each of those nets nothing:
   it was paid. Without that, size parked beside a resting position took its share of every
   taker's fee and left the resting position all of the exposure (second review, M-1). The cost
   falls on an honest position too: leaving the heavier side of a matched book is not free.
+
+**What this does not cover.** A fee is paid to whoever is on the receiving side at the moment it
+falls due. When two positions on opposite sides leave in one block, an account that opens beside
+the first is paid by it for the exposure it inherits and by the second for losing that exposure
+again, and then leaves unmatched for nothing. Both leavers are paid what they were quoted; what the
+account takes is the fee one of them would have had from the other. This is open (security.md,
+third review). Closing it needs fees that are earned by carrying exposure over time and not by
+being present at an event, which is a change of mechanism.
 
 **Why the lead.** The average lags difficulty by design, so when difficulty has moved, part of the
 index's next move is public. In v0.1.0 that was free money against whoever was already in the

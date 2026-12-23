@@ -210,7 +210,8 @@ lead      = how far this block's difficulty has already moved the index beyond i
           on exposure and not on size. An order that neither adds to the match nor takes from anybody is free, so the
           first position in an empty market pays nothing, and so does a position that leaves without having been
           matched. A counterparty that arrives is paid by the positions it serves on the way in and pays them on the way
-          out, so being there for a block earns nothing.
+          out, so being there for a block round somebody else's order earns nothing. One case is open: when positions on
+          opposite sides leave in the same block, an account that opened beside the first is paid by both.
         </p>
         <p className="mt-3 text-sm text-muted">
           The lead exists because the average lags. When difficulty has moved and the average has not caught up, part of

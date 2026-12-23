@@ -533,7 +533,7 @@ contract HashPerp is ReentrancyGuard {
             penalty = Math.mulDiv(notional, LIQUIDATION_PENALTY_RATIO, WAD);
         }
 
-        // Being liquidated is not a cheaper way out than closing: the fee is charged as well.
+        // The fee a close would pay is charged as well, from what the bounty leaves.
         Exit memory x = _exit(positionId, p, index, penalty);
         bounty = x.bounty;
         if (bounty < penalty) bounty += _takeFromSide(positionId, isLong, penalty - bounty);
@@ -903,7 +903,7 @@ contract HashPerp is ReentrancyGuard {
 
         uint256 lead = _lead(!isLong, index);
         toOpposite = _feeOn(removed, index, lead);
-        // Rounding can leave `exposed` a wei under `removed` when they are equal in truth.
+        // `exposed` is never below `removed`; the comparison guards the subtraction.
         if (exposed > removed) toOwn = _feeOn(exposed - removed, index, lead);
     }
 
