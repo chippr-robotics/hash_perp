@@ -4,11 +4,17 @@ import type { AppData } from "../hooks/useAppData";
 import type { PositionView } from "../hooks/useHashPerp";
 import { useTx } from "../hooks/useTx";
 import { formatCoin, formatPercent, formatSignedCoin, formatSize, parseAmount, shorten } from "../lib/format";
-import { WAD, fundingPerInterval, liquidationMove, max, min, mulDivUp } from "../lib/perp";
+import { hashprice } from "../lib/hashprice";
+import { WAD, fundingPerInterval, liquidationMove, max, min, mulDivUp, notional } from "../lib/perp";
 import { describeLiquidation } from "./Ticket";
 import { Button, Card, Empty, Field, Mini, cn } from "./ui";
 
-const ratioOf = (v: PositionView): bigint => (v.position.entryNotional === 0n ? 0n : (v.equity * WAD) / v.position.entryNotional);
+/** Equity over notional at the index now: the ratio the contract's margin rules are written in. */
+const ratioOf = (v: PositionView): bigint => (v.notional === 0n ? 0n : (v.equity * WAD) / v.notional);
+/** A close is rejected if it would pay this much less than the value shown. */
+const CLOSE_TOLERANCE_BPS = 100n;
+/** Warn before a close when the index is this far behind the block's difficulty, in the position's favour. */
+const STALE_INDEX_WARNING = WAD / 100n;
 
 export function YourPositions({ data }: { data: AppData }) {
   const { params, account } = data;
@@ -24,7 +30,7 @@ export function YourPositions({ data }: { data: AppData }) {
         <Empty>
           Nothing open. A miner typically shorts their hashrate; capital that wants mining revenue without machines goes long.
           {params
-            ? ` Opening takes ${formatPercent(params.initialMarginRatio, 0)} of entry notional as margin, and a position can be liquidated below ${formatPercent(params.maintenanceMarginRatio, 0)}.`
+            ? ` Opening takes ${formatPercent(params.initialMarginRatio, 0)} of notional as margin plus an entry fee, and a position can be liquidated when its equity is below ${formatPercent(params.maintenanceMarginRatio, 0)} of its notional at the current index.`
             : ""}
         </Empty>
       ) : (
@@ -56,12 +62,36 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
   const tick = Number((maintenance * 1000n) / scaleTop) / 10;
 
   const sidePot = market ? (p.isLong ? market.longPot : market.shortPot) : 0n;
-  const requiredInitial = mulDivUp(p.entryNotional, initial, WAD);
+  const requiredInitial = market ? mulDivUp(notional(p.size, market.index), initial, WAD) : 0n;
   const removable = max(0n, min(min(p.margin, view.equity - requiredInitial), sidePot));
   const balance = data.marginBalance ?? 0n;
+  // What a close pays, after the exit fee, depends on the block that mines it.
+  const closePays = view.closeValue - view.exitFee;
+  const minPaid = (closePays * (10_000n - CLOSE_TOLERANCE_BPS)) / 10_000n;
+
+  // Where this block's difficulty puts the index, against where the average has it. A close
+  // settles at the average: what the average has not caught up with stays with the other side.
+  const spotIndex =
+    market && params && market.spotDifficulty > 0n
+      ? hashprice(market.blockReward, market.spotDifficulty, params.unitHashrate)
+      : undefined;
+  const behind =
+    market && spotIndex !== undefined && market.index > 0n
+      ? ((p.isLong ? spotIndex - market.index : market.index - spotIndex) * WAD) / market.index
+      : 0n;
+  const leftBehind = view.effectiveSize > 0n && behind >= STALE_INDEX_WARNING ? behind : undefined;
 
   const liquidation = market
-    ? describeLiquidation(liquidationMove({ isLong: p.isLong, effectiveSize: view.effectiveSize, equity: view.equity, maintenanceMargin: view.maintenanceMargin, index: market.index }))
+    ? describeLiquidation(
+        liquidationMove({
+          isLong: p.isLong,
+          size: p.size,
+          effectiveSize: view.effectiveSize,
+          equity: view.equity,
+          maintenanceRatio: maintenance,
+          index: market.index,
+        }),
+      )
     : "—";
   const funding = market && params ? fundingPerInterval(p.isLong, p.size, market.longOpenInterest, market.shortOpenInterest, market.index, params) : 0n;
 
@@ -91,17 +121,42 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
       </div>
 
       <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 font-mono text-xs sm:grid-cols-4">
-        <Mini k="Exposed" v={`${formatSize(view.effectiveSize)} ${unit}`} tone={view.effectiveSize < p.size ? "copper" : "neutral"} />
-        <Mini k="Entry notional" v={`${formatCoin(p.entryNotional)} ${symbol}`} />
+        <Mini
+          k="Exposed"
+          v={`${formatSize(view.effectiveSize)} ${unit}`}
+          tone={view.effectiveSize < p.size ? "copper" : "neutral"}
+        />
+        <Mini k="Notional now" v={`${formatCoin(view.notional)} ${symbol}`} />
         <Mini k="Margin" v={`${formatCoin(p.margin)} ${symbol}`} />
         <Mini k="Equity" v={`${formatCoin(view.equity)} ${symbol}`} />
         <Mini k="Ratio" v={`${formatPercent(ratio, 0)} / ${formatPercent(maintenance, 0)} maint.`} tone={view.liquidatable ? "copper" : "neutral"} />
         <Mini k="Liquidation index" v={liquidation} />
-        <Mini k="Funding / interval" v={`${formatSignedCoin(funding, 6)} ${symbol}`} tone={funding > 0n ? "jade" : funding < 0n ? "copper" : "neutral"} />
-        <Mini k="Close value" v={`${formatCoin(view.closeValue)} ${symbol}`} />
+        <Mini
+          k="Funding / interval"
+          v={`${formatSignedCoin(funding, 6)} ${symbol}`}
+          tone={funding > 0n ? "jade" : funding < 0n ? "copper" : "neutral"}
+        />
+        <Mini k="Close pays" v={`${formatCoin(closePays)} ${symbol}`} />
       </dl>
 
-      {view.liquidatable ? <p className="mt-2 text-xs text-copper">Below maintenance. Anyone can liquidate this position; add margin or close it.</p> : null}
+      {view.liquidatable ? (
+        <p className="mt-2 text-xs text-copper">
+          Below maintenance. Anyone can liquidate this position; add margin or close it.
+        </p>
+      ) : null}
+      {leftBehind !== undefined ? (
+        <p className="mt-2 text-xs text-copper" data-testid="index-behind">
+          The index is {formatPercent(leftBehind, 1)} behind this block's difficulty, in this position's favour. A close
+          settles at the index: closing now leaves that with the other side. The index catches up as the contract is
+          touched.
+        </p>
+      ) : null}
+      {view.exitFee > 0n ? (
+        <p className="mt-2 text-xs text-muted" data-testid="exit-fee">
+          Closing now costs an exit fee of {formatCoin(view.exitFee, 6)} {symbol}, paid to the positions that stay, for
+          the exposure they lose or take on.
+        </p>
+      ) : null}
 
       <div className="mt-3 flex flex-wrap items-end gap-2">
         <Field
@@ -140,8 +195,13 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
           <Button
             variant="primary"
             disabled={busy || Boolean(data.blocked)}
-            title={data.blocked}
-            onClick={() => void send(`Close ${p.isLong ? "long" : "short"} #${id.toString()}`, { functionName: "closePosition", args: [id] })}
+            title={data.blocked ?? `Rejected if it would pay less than ${formatCoin(minPaid)} ${symbol}`}
+            onClick={() =>
+              void send(`Close ${p.isLong ? "long" : "short"} #${id.toString()}`, {
+                functionName: "closePosition",
+                args: [id, minPaid],
+              })
+            }
           >
             Close
           </Button>
@@ -171,7 +231,10 @@ export function AllPositions({ data }: { data: AppData }) {
     >
       <p className="mb-3 text-sm text-muted">
         Anyone may liquidate a position whose equity is below its maintenance margin
-        {params ? ` and earns up to ${formatPercent(params.liquidationPenaltyRatio, 0)} of its entry notional` : ""}. Sorted by margin ratio, weakest first.
+        {params
+          ? ` and earns ${formatPercent(params.liquidationPenaltyRatio, 0)} of its notional at the current index`
+          : ""}
+        . Sorted by margin ratio, weakest first.
         {rows.length > 0 ? ` ${liquidatable} of ${rows.length} can be liquidated now.` : ""}
       </p>
       {rows.length === 0 ? (

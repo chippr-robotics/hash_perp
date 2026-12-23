@@ -1,12 +1,14 @@
 const { expect } = require("chai");
-const { ethers } = require("hardhat");
+const { ethers, network } = require("hardhat");
 const { mine, setBalance } = require("@nomicfoundation/hardhat-network-helpers");
 const { WAD, UNIT, DEFAULT_DIFFICULTY, MAX_UINT, deployPerp, paramsOf } = require("./helpers");
 const { Model, ModelRevert } = require("./model");
 
 // Differential test. Random actions run against the contract and against the independent model in
 // test/model.js. After every step all stored state, every view and every revert reason must agree
-// exactly, to the wei: the contract may not do anything the model does not predict.
+// exactly, to the wei: the contract may not do anything the model does not predict. About one step
+// in five is a burst: several actions mined in one block, in order, so that what one transaction
+// leaves behind is what the next one in the same block finds.
 //
 //   HASHPERP_DIFFERENTIAL_RUNS   number of seeds (default 6)
 //   HASHPERP_DIFFERENTIAL_STEPS  actions per seed (default 150)
@@ -27,10 +29,22 @@ function mulberry32(seed) {
 
 const isLeveraged = (seed) => seed % 2 === 1;
 
-/** Odd seeds: a leveraged shape that produces bad debt. Even seeds: the deployment shape, or a one-block average. */
-function paramsFor(seed) {
+/**
+ * Odd seeds: a leveraged shape that produces bad debt. Even seeds: the deployment shape, or a
+ * one-block average. Every third seed crosses an era boundary part way through, and the fee and
+ * the open-interest limit vary with the seed.
+ */
+function paramsFor(seed, block) {
+  const common = {
+    feeRatio: [0n, WAD / 100n, WAD / 20n][seed % 3],
+    // What one sample of difficulty may stand for: a block or two, a few, or any gap at all.
+    emaSampleCapBlocks: [2n ** 32n, 2n, 8n, 1n][seed % 4],
+    maxOpenInterest: seed % 5 === 0 ? 6n * UNIT : 10n ** 30n,
+    ...(seed % 3 === 0 ? { eraLength: block + 90n } : {}),
+  };
   if (isLeveraged(seed)) {
     return {
+      ...common,
       emaWindowBlocks: seed % 4 === 1 ? 1n : 5n,
       fundingIntervalBlocks: 10n,
       initialMarginRatio: WAD / 5n,
@@ -42,13 +56,26 @@ function paramsFor(seed) {
     };
   }
   return seed % 4 === 0
-    ? { emaWindowBlocks: 1n, fundingIntervalBlocks: 100n, minNotional: 10n ** 12n }
-    : { emaWindowBlocks: 270n, fundingIntervalBlocks: 270n };
+    ? { ...common, emaWindowBlocks: 1n, fundingIntervalBlocks: 100n, minNotional: 10n ** 12n }
+    : { ...common, emaWindowBlocks: 270n, fundingIntervalBlocks: 270n };
 }
 
 describe("HashPerp against the model (differential)", function () {
   this.timeout(900_000);
-  const totals = { capped: 0, shortfalls: 0, surpluses: 0, liquidations: 0 };
+  const totals = {
+    capped: 0,
+    shortfalls: 0,
+    surpluses: 0,
+    liquidations: 0,
+    topUps: 0,
+    fees: 0,
+    splitFees: 0,
+    exitFees: 0,
+    exitFeesToOwn: 0,
+    eras: 0,
+    bursts: 0,
+    burstReverts: 0,
+  };
 
   after(function () {
     if (process.env.HASHPERP_DIFFERENTIAL_VERBOSE) console.log("      unusual paths:", JSON.stringify(totals));
@@ -57,6 +84,14 @@ describe("HashPerp against the model (differential)", function () {
       expect(totals.liquidations, "liquidations").to.be.gt(5);
       expect(totals.shortfalls, "mutualised shortfalls").to.be.gt(0);
       expect(totals.capped, "capped transfers").to.be.gt(0);
+      expect(totals.topUps, "bounties topped up from a pot").to.be.gt(0);
+      expect(totals.fees, "entry fees").to.be.gt(20);
+      expect(totals.splitFees, "entry fees split between the sides").to.be.gt(0);
+      expect(totals.exitFees, "exit fees").to.be.gt(20);
+      expect(totals.exitFeesToOwn, "exit fees paid to the leaver's own side").to.be.gt(0);
+      expect(totals.bursts, "blocks with several actions").to.be.gt(50);
+      expect(totals.burstReverts, "reverts inside such a block").to.be.gt(5);
+      expect(totals.eras, "runs that crossed an era boundary").to.be.gt(0);
     }
   });
 
@@ -64,14 +99,14 @@ describe("HashPerp against the model (differential)", function () {
     const seed = FIRST_SEED + run;
 
     it(`agrees with the model through ${STEPS} random actions (seed ${seed})`, async function () {
-      const rand = mulberry32(seed * 7919);
+      const rand = mulberry32(seed * 104729);
       const int = (n) => Math.floor(rand() * n);
       const pick = (list) => list[int(list.length)];
       const scaled = (value, lo, hi) => (value * BigInt(Math.floor((lo + rand() * (hi - lo)) * 1e6))) / 1_000_000n;
 
       const actors = (await ethers.getSigners()).slice(1, 6);
       for (const a of actors) await setBalance(a.address, 10n ** 27n);
-      const perp = await deployPerp(paramsFor(seed));
+      const perp = await deployPerp(paramsFor(seed, BigInt(await ethers.provider.getBlockNumber())));
       const p = await paramsOf(perp);
       const address = await perp.getAddress();
       let difficulty = DEFAULT_DIFFICULTY;
@@ -80,9 +115,27 @@ describe("HashPerp against the model (differential)", function () {
 
       const latest = async () => BigInt(await ethers.provider.getBlockNumber());
 
+      // Inside a burst: the actions sent so far, to be mined together.
+      let pending = null;
+
       /** Runs one action on both sides and requires the same outcome. */
       async function both(name, apply, send) {
         const ctx = { block: (await latest()) + 1n, difficulty };
+        if (pending) {
+          // Not mined yet: the model moves on at once, so the next action in the block is chosen
+          // and predicted against what this one leaves behind.
+          const next = model.clone();
+          let expected = null;
+          try {
+            apply(next, ctx);
+            model = next;
+          } catch (error) {
+            if (!(error instanceof ModelRevert)) throw error;
+            expected = error.reason;
+          }
+          pending.push({ name, expected, tx: await send({ gasLimit: 1_500_000n }) });
+          return;
+        }
         const next = model.clone();
         let expected = null;
         try {
@@ -162,6 +215,14 @@ describe("HashPerp against the model (differential)", function () {
         expect(market.shortOpenInterest, `${where}: view short open interest`).to.equal(now.short.oi);
         expect(market.openPositionCount, `${where}: view position count`).to.equal(BigInt(now.openIds.length));
 
+        // The fee quote, for a size on each side.
+        for (const isLong of [true, false]) {
+          const quote = await perp.previewEntryFee(isLong, UNIT / 3n);
+          const expected = now.entryFee(isLong, UNIT / 3n, difficulty);
+          expect(quote.toLongs, `${where}: fee quoted to longs`).to.equal(expected.toLongs);
+          expect(quote.toShorts, `${where}: fee quoted to shorts`).to.equal(expected.toShorts);
+        }
+
         // Positions, in the contract's enumeration order.
         expect(
           views.map((v) => v.id),
@@ -178,7 +239,9 @@ describe("HashPerp against the model (differential)", function () {
           expect(v.position.entryAcc, `${tag} entry accumulator`).to.equal(stored.entryAcc);
           expect(v.position.entryNotional, `${tag} entry notional`).to.equal(stored.entryNotional);
           expect(v.equity, `${tag} equity`).to.equal(now.equity(pos));
+          expect(v.notional, `${tag} notional`).to.equal(now.notional(pos));
           expect(v.closeValue, `${tag} close value`).to.equal(now.closeValue(pos));
+          expect(v.exitFee, `${tag} exit fee`).to.equal(now.exitFeeCharged(pos, difficulty));
           expect(v.maintenanceMargin, `${tag} maintenance`).to.equal(now.maintenance(pos));
           expect(v.effectiveSize, `${tag} effective size`).to.equal(now.effectiveSize(pos));
           expect(v.liquidatable, `${tag} liquidatable`).to.equal(now.equity(pos) < now.maintenance(pos));
@@ -197,10 +260,11 @@ describe("HashPerp against the model (differential)", function () {
         return pick(model.openIds);
       };
 
-      for (let step = 0; step < STEPS; step++) {
+      /** One random action. Inside a burst only the contract's own actions are drawn. */
+      async function act() {
         const who = pick(actors);
         const me = who.address;
-        const roll = rand();
+        const roll = pending ? rand() * 0.82 : rand();
 
         if (roll < 0.22) {
           const index = await nextIndex();
@@ -210,8 +274,16 @@ describe("HashPerp against the model (differential)", function () {
           const required = (notional * p.initialMarginRatio + WAD - 1n) / WAD;
           // Below, at and above the requirement.
           const margin =
-            rand() < 0.1 ? required - 1n : rand() < 0.2 ? required : scaled(required, 1, isLeveraged(seed) ? 1.5 : 3);
-          const value = rand() < 0.7 ? margin : 0n;
+            rand() < 0.1 ? required - 1n : rand() < 0.2 ? required : scaled(required, 1, isLeveraged(seed) ? 1.3 : 3);
+          // The fee is due on top of the margin: sometimes sent, sometimes left to the balance.
+          const quote = model.clone();
+          quote.accrue((await latest()) + 1n, difficulty);
+          const { fee } = quote.entryFee(isLong, size, difficulty);
+          const funding = rand();
+          const value = funding < 0.6 ? margin + fee : funding < 0.8 ? margin : 0n;
+          // At, just under and well above what the model says the fee will be.
+          const cap = rand();
+          const maxFee = cap < 0.1 && fee > 0n ? fee - 1n : cap < 0.4 ? fee : MAX_UINT;
           const band = rand();
           const [lo, hi] =
             band < 0.1
@@ -223,25 +295,32 @@ describe("HashPerp against the model (differential)", function () {
                   : [0n, MAX_UINT];
           await both(
             "open",
-            (m, ctx) => m.open(ctx, me, isLong, size, margin, lo, hi, value),
-            () => perp.connect(who).openPosition(isLong, size, margin, lo, hi, { value }),
+            (m, ctx) => m.open(ctx, me, isLong, size, margin, lo, hi, maxFee, value),
+            (o) => perp.connect(who).openPosition(isLong, size, margin, lo, hi, maxFee, { value, ...o }),
           );
         } else if (roll < 0.32) {
           const id = randomId();
           await both(
             "close",
             (m, ctx) => m.close(ctx, me, id),
-            () => perp.connect(who).closePosition(id),
+            (o = {}) => perp.connect(who).closePosition(id, 0, o),
           );
         } else if (roll < 0.4) {
           // The owner closes, so positions do not only pile up.
-          if (model.openIds.length === 0) continue;
+          if (model.openIds.length === 0) return;
           const id = pick(model.openIds);
           const owner = actors.find((a) => a.address === model.positions.get(id).owner);
+          // With a minimum at, above or well below what the model says the close will pay.
+          const peek = model.clone();
+          peek.accrue((await latest()) + 1n, difficulty);
+          const leaving = peek.positions.get(id);
+          const worth = peek.closeValue(leaving) - peek.exitFeeCharged(leaving, difficulty);
+          const bound = rand();
+          const minPaid = bound < 0.15 ? worth + 1n : bound < 0.5 ? worth : 0n;
           await both(
             "close",
-            (m, ctx) => m.close(ctx, owner.address, id),
-            () => perp.connect(owner).closePosition(id),
+            (m, ctx) => m.close(ctx, owner.address, id, minPaid),
+            (o = {}) => perp.connect(owner).closePosition(id, minPaid, o),
           );
         } else if (roll < 0.5) {
           // Usually aim at a position the model says is liquidatable, if there is one.
@@ -254,7 +333,7 @@ describe("HashPerp against the model (differential)", function () {
           await both(
             "liquidate",
             (m, ctx) => m.liquidate(ctx, me, id),
-            () => perp.connect(who).liquidate(id),
+            (o = {}) => perp.connect(who).liquidate(id, o),
           );
         } else if (roll < 0.58) {
           const id = randomId();
@@ -263,7 +342,7 @@ describe("HashPerp against the model (differential)", function () {
           await both(
             "addMargin",
             (m, ctx) => m.addMargin(ctx, me, id, amount, value),
-            () => perp.connect(who).addMargin(id, amount, { value }),
+            (o) => perp.connect(who).addMargin(id, amount, { value, ...o }),
           );
         } else if (roll < 0.66) {
           const id = randomId();
@@ -274,14 +353,14 @@ describe("HashPerp against the model (differential)", function () {
           await both(
             "removeMargin",
             (m, ctx) => m.removeMargin(ctx, owner.address, id, amount),
-            () => perp.connect(owner).removeMargin(id, amount),
+            (o = {}) => perp.connect(owner).removeMargin(id, amount, o),
           );
         } else if (roll < 0.72) {
           const value = rand() < 0.05 ? 0n : scaled(WAD, 0.1, 500);
           await both(
             "deposit",
             (m, ctx) => m.deposit(ctx, me, value),
-            () => perp.connect(who).deposit({ value }),
+            (o) => perp.connect(who).deposit({ value, ...o }),
           );
         } else if (roll < 0.78) {
           const held = model.balances.get(me) ?? 0n;
@@ -289,17 +368,17 @@ describe("HashPerp against the model (differential)", function () {
           await both(
             "withdraw",
             (m, ctx) => m.withdraw(ctx, me, amount),
-            () => perp.connect(who).withdraw(amount),
+            (o = {}) => perp.connect(who).withdraw(amount, o),
           );
         } else if (roll < 0.82) {
           await both(
             "poke",
             (m, ctx) => m.poke(ctx),
-            () => perp.connect(who).poke(),
+            (o = {}) => perp.connect(who).poke(o),
           );
         } else if (roll < 0.93) {
           // Mostly moderate moves; now and then a violent one, to reach liquidations and bad debt.
-          const violent = rand() < (isLeveraged(seed) ? 0.35 : 0.15);
+          const violent = rand() < (isLeveraged(seed) ? 0.45 : 0.15);
           difficulty = scaled(difficulty, violent ? 0.25 : 0.8, violent ? 4 : 1.25);
           if (difficulty < 10n ** 9n) difficulty = 10n ** 9n;
           await perp.setDifficulty(difficulty);
@@ -308,11 +387,43 @@ describe("HashPerp against the model (differential)", function () {
           await mine(1 + int(Number(p.fundingIntervalBlocks) * 2));
           counts.mine = (counts.mine || 0) + 1;
         }
+      }
 
+      /** Several actions in one block. Each must end as the model says: mined, or reverted. */
+      async function burst() {
+        await network.provider.send("evm_setAutomine", [false]);
+        pending = [];
+        let sent;
+        try {
+          const actions = 2 + int(3);
+          for (let i = 0; i < actions; i++) await act();
+        } finally {
+          sent = pending;
+          pending = null;
+          await network.provider.send("evm_setAutomine", [true]);
+        }
+        await mine(1);
+        for (const [i, { name, expected, tx }] of sent.entries()) {
+          const receipt = await ethers.provider.getTransactionReceipt(tx.hash);
+          const tag = `burst action ${i} (${name}, model: ${expected ?? "ok"})`;
+          expect(BigInt(receipt.blockNumber), `${tag}: block`).to.equal(await latest());
+          expect(receipt.index, `${tag}: order in the block`).to.equal(i);
+          expect(receipt.status, `${tag}: status`).to.equal(expected === null ? 1 : 0);
+          const key = expected === null ? name : `${name}:${expected}`;
+          counts[key] = (counts[key] || 0) + 1;
+          if (expected !== null) totals.burstReverts++;
+        }
+        if (sent.length > 1) totals.bursts++;
+      }
+
+      for (let step = 0; step < STEPS; step++) {
+        if (rand() < 0.2) await burst();
+        else await act();
         await compare(`seed ${seed} step ${step}`);
       }
 
-      for (const k of Object.keys(totals)) totals[k] += model.stats[k];
+      for (const k of Object.keys(model.stats)) totals[k] += model.stats[k];
+      if ((await latest()) > p.eraLength) totals.eras++;
       if (process.env.HASHPERP_DIFFERENTIAL_VERBOSE) {
         console.log(`      seed ${seed}:`, JSON.stringify(counts), JSON.stringify(model.stats));
       }

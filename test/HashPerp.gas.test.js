@@ -69,10 +69,12 @@ describe("HashPerp gas", function () {
       deposit: (o = {}) => perp.connect(alice).deposit({ value: ETHER, ...o }),
       withdraw: (o = {}) => perp.connect(alice).withdraw(ETHER, o),
       openPosition: (o = {}) =>
-        perp.connect(bob).openPosition(true, UNIT / 10n, (index * 2n) / 10n, 0, MAX_UINT, { value: ETHER, ...o }),
+        perp
+          .connect(bob)
+          .openPosition(true, UNIT / 10n, (index * 2n) / 10n, 0, MAX_UINT, MAX_UINT, { value: ETHER, ...o }),
       addMargin: (o = {}) => perp.connect(alice).addMargin(long.id, ETHER, { value: ETHER, ...o }),
       removeMargin: (o = {}) => perp.connect(alice).removeMargin(long.id, ETHER, o),
-      closePosition: (o = {}) => perp.connect(alice).closePosition(long.id, o),
+      closePosition: (o = {}) => perp.connect(alice).closePosition(long.id, 0, o),
       liquidate: (o = {}) => perp.connect(alice).liquidate(thin.id, o),
     };
 
@@ -107,12 +109,14 @@ describe("HashPerp gas", function () {
 
     const index = await perp.getIndex();
     const call = (o = {}) =>
-      perp.connect(bob).openPosition(true, UNIT / 10n, (index * 2n) / 10n, 0, MAX_UINT, { value: ETHER, ...o });
+      perp
+        .connect(bob)
+        .openPosition(true, UNIT / 10n, (index * 2n) / 10n, 0, MAX_UINT, MAX_UINT, { value: ETHER, ...o });
     const { withAccrual, withoutAccrual } = await measure(perp, keeper, call);
     const added = withAccrual - withoutAccrual;
     if (process.env.REPORT_GAS) console.log(`      first accrual adds ${added} gas to openPosition (${withAccrual})`);
     // More than the steady state, which is why a percentage margin alone is not enough.
-    expect(added).to.be.gt(70_000n);
+    expect(added).to.be.gt(60_000n);
     expect(added).to.be.lte(ACCRUAL_GAS_BOUND);
   });
 

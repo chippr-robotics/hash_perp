@@ -11,6 +11,7 @@ const {
   deployPerp,
   initialMargin,
   notionalOf,
+  penaltyOf,
   open,
   paramsOf,
 } = require("./helpers");
@@ -38,7 +39,7 @@ describe("HashPerp boundaries", function () {
       const { perp, alice, p } = await quiet({ minNotional });
       // The index is the same in every block of a fresh deployment, so the notional is too.
       const margin = initialMargin(size, await perp.getIndex(), p);
-      const call = perp.connect(alice).openPosition(true, size, margin, 0, MAX_UINT, { value: margin });
+      const call = perp.connect(alice).openPosition(true, size, margin, 0, MAX_UINT, MAX_UINT, { value: margin });
       if (accepted) await call;
       else await expect(call).to.be.revertedWithCustomError(perp, "NotionalTooSmall").withArgs(notional, minNotional);
     }
@@ -52,10 +53,10 @@ describe("HashPerp boundaries", function () {
     while ((notionalOf(size, index) * p.initialMarginRatio) % WAD === 0n) size += 1n;
     const notional = notionalOf(size, index);
     const exact = (notional * p.initialMarginRatio) / WAD; // rounded down
-    await expect(perp.connect(alice).openPosition(true, size, exact, 0, MAX_UINT, { value: exact }))
+    await expect(perp.connect(alice).openPosition(true, size, exact, 0, MAX_UINT, MAX_UINT, { value: exact }))
       .to.be.revertedWithCustomError(perp, "InsufficientMargin")
       .withArgs(exact, exact + 1n);
-    await perp.connect(alice).openPosition(true, size, exact + 1n, 0, MAX_UINT, { value: exact + 1n });
+    await perp.connect(alice).openPosition(true, size, exact + 1n, 0, MAX_UINT, MAX_UINT, { value: exact + 1n });
   });
 
   it("liquidates one wei below maintenance and not at it", async function () {
@@ -88,18 +89,38 @@ describe("HashPerp boundaries", function () {
 
   it("lets a position in profit remove all of its margin, and not a wei more", async function () {
     const { perp, alice, bob } = await loadFixture(base);
-    const long = await open(perp, alice, true, UNIT);
-    await open(perp, bob, false, UNIT, { margin: 5_000n * WAD });
-    // The index triples: the long's profit alone is twice its notional, above the 150% it must keep.
-    await perp.setDifficulty(DEFAULT_DIFFICULTY / 3n);
+    await open(perp, alice, true, UNIT, { margin: 5n * WAD });
+    const short = await open(perp, bob, false, UNIT);
+    // The index falls to a third: the short's profit is two thirds of its entry notional, above
+    // the 150% of the smaller notional it must now keep.
+    await perp.setDifficulty(DEFAULT_DIFFICULTY * 3n);
     await perp.poke();
-    const margin = (await perp.getPosition(long.id)).margin;
-    await expect(perp.connect(alice).removeMargin(long.id, margin + 1n))
+    const margin = (await perp.getPosition(short.id)).margin;
+    const before = await perp.marginBalance(bob.address);
+    await expect(perp.connect(bob).removeMargin(short.id, margin + 1n))
       .to.be.revertedWithCustomError(perp, "InsufficientBalance")
       .withArgs(margin, margin + 1n);
-    await perp.connect(alice).removeMargin(long.id, margin);
-    expect((await perp.getPosition(long.id)).margin).to.equal(0n);
-    expect(await perp.marginBalance(alice.address)).to.equal(margin);
+    await perp.connect(bob).removeMargin(short.id, margin);
+    expect((await perp.getPosition(short.id)).margin).to.equal(0n);
+    expect(await perp.marginBalance(bob.address)).to.equal(before + margin);
+  });
+
+  it("measures the margin a position must keep at the index now, not at entry", async function () {
+    const { perp, alice, bob, p } = await loadFixture(base);
+    const long = await open(perp, alice, true, UNIT, { margin: 5n * WAD });
+    await open(perp, bob, false, UNIT, { margin: 5n * WAD });
+    await perp.setDifficulty(DEFAULT_DIFFICULTY / 2n); // the index doubles
+    await perp.poke();
+    const index = await perp.getIndex();
+    const required = initialMargin(UNIT, index, p);
+    const equity = await perp.previewEquity(long.id);
+    const spare = equity - required;
+    expect(spare).to.be.gt(0n);
+    await expect(perp.connect(alice).removeMargin(long.id, spare + 1n))
+      .to.be.revertedWithCustomError(perp, "InsufficientMargin")
+      .withArgs(required - 1n, required);
+    await perp.connect(alice).removeMargin(long.id, spare);
+    expect(await perp.previewEquity(long.id)).to.equal(required);
   });
 
   it("rounds the margin a position must keep up when margin is removed", async function () {
@@ -109,7 +130,9 @@ describe("HashPerp boundaries", function () {
     while ((notionalOf(size, index) * p.initialMarginRatio) % WAD === 0n) size += 1n;
     const required = initialMargin(size, index, p); // rounded up
     const extra = 10n;
-    await perp.connect(alice).openPosition(true, size, required + extra, 0, MAX_UINT, { value: required + extra });
+    await perp
+      .connect(alice)
+      .openPosition(true, size, required + extra, 0, MAX_UINT, MAX_UINT, { value: required + extra });
     // Removing one wei more than the surplus would leave the requirement rounded down.
     await expect(perp.connect(alice).removeMargin(1, extra + 1n))
       .to.be.revertedWithCustomError(perp, "InsufficientMargin")
@@ -172,7 +195,7 @@ describe("HashPerp boundaries", function () {
     });
 
     it("charges a shortfall to the rest of the side rounded up", async function () {
-      const { perp, alice, bob, carol } = await loadFixture(base);
+      const { perp, alice, bob, carol, p } = await loadFixture(base);
       await open(perp, alice, true, UNIT, { margin: 5_000n * WAD });
       const thin = await open(perp, bob, false, UNIT / 3n);
       const fatSize = (UNIT * 2n) / 7n;
@@ -184,9 +207,18 @@ describe("HashPerp boundaries", function () {
       expect(equity).to.be.lt(0n);
       const before = (await perp.shortSide()).acc;
 
-      await expect(perp.connect(carol).liquidate(thin.id)).to.emit(perp, "Mutualised").withArgs(thin.id, false, equity);
+      // The bounty it cannot pay is charged the same way, rounded up again.
+      const penalty = penaltyOf(UNIT / 3n, await perp.getIndex(), p);
+      await expect(perp.connect(carol).liquidate(thin.id))
+        .to.emit(perp, "Mutualised")
+        .withArgs(thin.id, false, equity)
+        .and.to.emit(perp, "Mutualised")
+        .withArgs(thin.id, false, -penalty);
       expect((-equity * ACC) % fatSize).to.not.equal(0n);
-      expect((await perp.shortSide()).acc).to.equal(before - ceilDiv(-equity * ACC, fatSize));
+      expect((penalty * ACC) % fatSize).to.not.equal(0n);
+      expect((await perp.shortSide()).acc).to.equal(
+        before - ceilDiv(-equity * ACC, fatSize) - ceilDiv(penalty * ACC, fatSize),
+      );
     });
 
     it("closes the last position on a side when it is left a wei underwater", async function () {

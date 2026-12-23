@@ -12,7 +12,11 @@ const MESSAGES: Record<string, (args: Args, symbol: string) => string> = {
   IndexOutOfRange: () => "The index moved outside your accepted range before the transaction was mined. Try again.",
   SizeTooSmall: () => "The size is below the contract minimum.",
   NotionalTooSmall: (a, s) => `The position is too small: notional ${coin(a?.[0])} ${s}, minimum ${coin(a?.[1])} ${s}.`,
-  OpenInterestCap: () => "That would exceed the open interest cap on this side.",
+  OpenInterestCap: () => "That would take this side over its open interest limit.",
+  FeeAboveMaximum: (a, s) =>
+    `The entry fee rose to ${coin(a?.[0])} ${s}, above your limit of ${coin(a?.[1])} ${s}, before the transaction was mined. Try again.`,
+  PaidBelowMinimum: (a, s) =>
+    `Closing would pay ${coin(a?.[0])} ${s}, below the ${coin(a?.[1])} ${s} shown when you asked. Check the close value and try again.`,
   InsufficientMargin: (a, s) => `Margin too low: ${coin(a?.[0])} ${s} against ${coin(a?.[1])} ${s} required.`,
   UnknownPosition: () => "That position is no longer open.",
   NotPositionOwner: () => "Only the position's owner can do that.",

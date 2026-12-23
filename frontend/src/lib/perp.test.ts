@@ -73,25 +73,58 @@ describe("notional", () => {
 
 describe("liquidation move", () => {
   const index = 10n * WAD;
-  const base = { effectiveSize: u(1), maintenanceMargin: (115n * 10n * WAD) / 100n, index };
+  // One unit, fully exposed, maintenance 85% of notional at the index now.
+  const base = { size: u(1), effectiveSize: u(1), maintenanceRatio: (85n * WAD) / 100n, index };
 
   it("finds the short's index rise", () => {
-    // Equity 15, maintenance 11.5, one exposed unit: 3.5 of index rise, 35%.
+    // Equity 15 falls by 1 per unit of index while the requirement, 8.5, rises by 0.85:
+    // the buffer of 6.5 is gone after a rise of 6.5 / 1.85.
     const move = liquidationMove({ ...base, isLong: false, equity: 15n * WAD });
-    expect(move).toEqual({ kind: "move", index: 135n * WAD / 10n, changeWad: (35n * WAD) / 100n });
+    const delta = (65n * WAD * 100n) / 1850n;
+    expect(move).toEqual({ kind: "move", index: index + delta, changeWad: (delta * WAD) / index });
+    expect(move.kind === "move" && move.changeWad).toBe(351351351351351351n);
   });
 
-  it("finds the long's index fall", () => {
-    const move = liquidationMove({ ...base, isLong: true, equity: 15n * WAD });
-    expect(move).toEqual({ kind: "move", index: 65n * WAD / 10n, changeWad: -(35n * WAD) / 100n });
+  it("reports a fully exposed long as safe from any fall", () => {
+    // Equity falls by 1 per unit of index and the requirement by 0.85: at an index of zero there
+    // is still 15 - 10 = 5 of equity against a requirement of nothing.
+    expect(liquidationMove({ ...base, isLong: true, equity: 15n * WAD })).toEqual({ kind: "none" });
   });
 
-  it("reports a long that cannot be liquidated above zero", () => {
-    expect(liquidationMove({ ...base, isLong: true, equity: 30n * WAD })).toEqual({ kind: "none" });
+  it("finds the index fall for a long with thin margin", () => {
+    // Equity 9 against 8.5: the buffer of 0.5 closes at 0.15 per unit of index.
+    const move = liquidationMove({ ...base, isLong: true, equity: 9n * WAD });
+    const delta = (5n * WAD * 100n) / 150n;
+    expect(move).toEqual({ kind: "move", index: index - delta, changeWad: -((delta * WAD) / index) });
   });
 
-  it("reports unexposed and already-liquidatable positions", () => {
-    expect(liquidationMove({ ...base, isLong: true, equity: 15n * WAD, effectiveSize: 0n })).toEqual({ kind: "unexposed" });
-    expect(liquidationMove({ ...base, isLong: true, equity: 11n * WAD })).toEqual({ kind: "now" });
+  it("finds the index rise that catches a long with little of its size exposed", () => {
+    // A tenth exposed: equity gains 0.1 per unit of index, the requirement 0.85.
+    const move = liquidationMove({ ...base, isLong: true, effectiveSize: u(1) / 10n, equity: 15n * WAD });
+    const delta = (65n * WAD * 100n) / 750n;
+    expect(move).toEqual({ kind: "move", index: index + delta, changeWad: (delta * WAD) / index });
+  });
+
+  it("finds the index rise for a position with no exposure", () => {
+    // Equity stays at 15; the requirement reaches it at an index of 15 / 0.85.
+    for (const isLong of [true, false]) {
+      const move = liquidationMove({ ...base, isLong, effectiveSize: 0n, equity: 15n * WAD });
+      expect(move).toEqual({
+        kind: "move",
+        index: index + (65n * WAD * 100n) / 850n,
+        changeWad: (65n * WAD * 10n) / 850n,
+      });
+    }
+  });
+
+  it("reports a long whose equity and requirement move together", () => {
+    expect(liquidationMove({ ...base, isLong: true, effectiveSize: (u(1) * 85n) / 100n, equity: 15n * WAD })).toEqual({
+      kind: "none",
+    });
+  });
+
+  it("reports positions already below maintenance, and a market without an index", () => {
+    expect(liquidationMove({ ...base, isLong: true, equity: 8n * WAD })).toEqual({ kind: "now" });
+    expect(liquidationMove({ ...base, isLong: false, equity: 15n * WAD, index: 0n })).toEqual({ kind: "none" });
   });
 });

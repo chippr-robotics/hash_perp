@@ -46,6 +46,7 @@ contract HashPerpFuzz {
                 eraLength: 5_000_000,
                 unitHashrate: 1e9,
                 emaWindowBlocks: 20,
+                emaSampleCapBlocks: 5,
                 fundingIntervalBlocks: 50,
                 initialMarginRatio: 0.2e18,
                 maintenanceMarginRatio: 0.1e18,
@@ -53,7 +54,9 @@ contract HashPerpFuzz {
                 premiumScale: 0.1e18,
                 fundingK: 0.5e18,
                 fundingCap: 0.05e18,
-                minNotional: 1e12
+                minNotional: 1e12,
+                feeRatio: 0.005e18,
+                maxOpenInterest: 1e30
             })
         );
         for (uint256 i = 0; i < ACTORS; ++i) {
@@ -106,10 +109,15 @@ contract HashPerpFuzz {
     }
 
     function _open(FuzzActor actor, bool isLong, uint256 size, uint256 margin) internal returns (bool ok) {
-        (ok, ) = actor.forward{value: margin}(
-            abi.encodeCall(HashPerp.openPosition, (isLong, size, margin, 0, type(uint256).max)),
-            margin
+        // The fee quoted in this block is the fee charged in this block.
+        (uint256 toLongs, uint256 toShorts) = PERP.previewEntryFee(isLong, size);
+        uint256 fee = toLongs + toShorts;
+        uint256 before = PERP.marginBalance(address(actor));
+        (ok, ) = actor.forward{value: margin + fee}(
+            abi.encodeCall(HashPerp.openPosition, (isLong, size, margin, 0, type(uint256).max, fee)),
+            margin + fee
         );
+        if (ok) assert(PERP.marginBalance(address(actor)) == before);
     }
 
     function close(uint256 positionSeed) external {
@@ -117,13 +125,15 @@ contract HashPerpFuzz {
         if (!found) return;
         uint256 before = PERP.marginBalance(v.position.owner);
         (bool ok, bytes memory result) = FuzzActor(payable(v.position.owner)).forward(
-            abi.encodeCall(HashPerp.closePosition, (v.id)),
+            abi.encodeCall(HashPerp.closePosition, (v.id, v.closeValue - v.exitFee)),
             0
         );
-        // An owner can always close, whatever the position is worth, and is paid the previewed value.
+        // An owner can always close, whatever the position is worth, and is paid the previewed
+        // value less the previewed fee.
         assert(ok);
         uint256 paid = abi.decode(result, (uint256));
-        assert(paid == v.closeValue);
+        assert(v.exitFee <= v.closeValue);
+        assert(paid == v.closeValue - v.exitFee);
         assert(PERP.marginBalance(v.position.owner) == before + paid);
     }
 
@@ -149,7 +159,7 @@ contract HashPerpFuzz {
         );
         if (ok) {
             // Whatever is taken out leaves the position at or above the initial requirement.
-            int256 required = int256((v.position.entryNotional * PERP.INITIAL_MARGIN_RATIO()) / WAD);
+            int256 required = int256((v.notional * PERP.INITIAL_MARGIN_RATIO()) / WAD);
             assert(PERP.previewEquity(v.id) >= required);
         }
     }
@@ -165,14 +175,20 @@ contract HashPerpFuzz {
         assert(ok == v.liquidatable);
         if (!ok) return;
         uint256 bounty = abi.decode(result, (uint256));
-        uint256 cap = (v.position.entryNotional * PERP.LIQUIDATION_PENALTY_RATIO()) / WAD;
-        assert(bounty <= cap);
-        assert(bounty <= v.closeValue);
+        // The bounty is the penalty where the position or its side's pot can pay it, and never
+        // more. The position pays first, then the exit fee a close would pay as far as there is
+        // anything left; its owner keeps the rest.
+        uint256 penalty = (v.notional * PERP.LIQUIDATION_PENALTY_RATIO()) / WAD;
+        uint256 fromPosition = v.closeValue < penalty ? v.closeValue : penalty;
+        uint256 returned = v.closeValue - fromPosition;
+        returned -= v.exitFee < returned ? v.exitFee : returned;
+        assert(bounty <= penalty);
+        assert(bounty >= fromPosition);
         if (v.position.owner == address(keeper)) {
-            assert(PERP.marginBalance(address(keeper)) == keeperBefore + v.closeValue);
+            assert(PERP.marginBalance(address(keeper)) == keeperBefore + bounty + returned);
         } else {
             assert(PERP.marginBalance(address(keeper)) == keeperBefore + bounty);
-            assert(PERP.marginBalance(v.position.owner) == ownerBefore + v.closeValue - bounty);
+            assert(PERP.marginBalance(v.position.owner) == ownerBefore + returned);
         }
     }
 

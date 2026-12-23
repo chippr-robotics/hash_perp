@@ -8,6 +8,7 @@ const {
   FACTORY_CREATION_CODE,
   PARAM_KEYS,
   loadParams,
+  checkParams,
   resolveSalt,
   plan,
 } = require("../scripts/deploy/create2");
@@ -33,6 +34,53 @@ describe("CREATE2 deployment", function () {
       expect(await perp.UNIT_HASHRATE()).to.equal(name === "mordor" ? 10n ** 3n : 10n ** 9n);
     });
   }
+
+  it("refuses parameters that pass the constructor and make a market nobody should use", function () {
+    const good = loadParams("etc");
+    expect(checkParams(good)).to.deep.equal([]);
+    const cases = {
+      "emaWindowBlocks is below 16": { emaWindowBlocks: 15n, emaSampleCapBlocks: 3n },
+      "emaSampleCapBlocks is above a quarter of the window": { emaSampleCapBlocks: good.emaWindowBlocks / 4n + 1n },
+      "minNotional is below 0.01 coin": { minNotional: 10n ** 16n - 1n },
+      "the penalty is above a quarter of maintenance": {
+        liquidationPenaltyRatio: good.maintenanceMarginRatio / 4n + 1n,
+      },
+      "initial margin is below notional: a short's loss is unbounded": { initialMarginRatio: 10n ** 18n - 1n },
+      "emaSampleCapBlocks is below a thirty-second of the window": { emaSampleCapBlocks: 8n },
+      "the liquidation penalty is below 0.1%": { liquidationPenaltyRatio: 10n ** 15n - 1n },
+      "maintenance margin is below 1% of notional": {
+        maintenanceMarginRatio: 10n ** 16n - 1n,
+        liquidationPenaltyRatio: 10n ** 15n,
+      },
+      "fundingIntervalBlocks is below 100": { fundingIntervalBlocks: 99n },
+      "fundingCap is above 10% per interval": { fundingCap: 10n ** 17n + 1n },
+    };
+    for (const [problem, overrides] of Object.entries(cases)) {
+      expect(checkParams({ ...good, ...overrides }), problem).to.deep.equal([problem]);
+    }
+    // At the limits themselves there is nothing to report.
+    expect(
+      checkParams({
+        ...good,
+        emaWindowBlocks: 16n,
+        emaSampleCapBlocks: 4n,
+        minNotional: 10n ** 16n,
+        liquidationPenaltyRatio: good.maintenanceMarginRatio / 4n,
+        initialMarginRatio: 10n ** 18n,
+        fundingIntervalBlocks: 100n,
+        fundingCap: 10n ** 17n,
+      }),
+    ).to.deep.equal([]);
+    expect(
+      checkParams({
+        ...good,
+        emaWindowBlocks: 288n,
+        emaSampleCapBlocks: 9n,
+        maintenanceMarginRatio: 10n ** 16n,
+        liquidationPenaltyRatio: 10n ** 15n,
+      }),
+    ).to.deep.equal([]);
+  });
 
   it("rejects a parameter file that is missing", function () {
     expect(() => loadParams("nowhere")).to.throw(/No parameter file/);

@@ -21,6 +21,11 @@ export const hashPerpAbi = [
           },
           {
             "internalType": "uint256",
+            "name": "emaSampleCapBlocks",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
             "name": "fundingIntervalBlocks",
             "type": "uint256"
           },
@@ -58,6 +63,16 @@ export const hashPerpAbi = [
             "internalType": "uint256",
             "name": "minNotional",
             "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "feeRatio",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "maxOpenInterest",
+            "type": "uint256"
           }
         ],
         "internalType": "struct HashPerp.Params",
@@ -67,6 +82,22 @@ export const hashPerpAbi = [
     ],
     "stateMutability": "nonpayable",
     "type": "constructor"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "fee",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "maximum",
+        "type": "uint256"
+      }
+    ],
+    "name": "FeeAboveMaximum",
+    "type": "error"
   },
   {
     "inputs": [
@@ -176,6 +207,22 @@ export const hashPerpAbi = [
   {
     "inputs": [],
     "name": "OpenInterestCap",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "paid",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "minimum",
+        "type": "uint256"
+      }
+    ],
+    "name": "PaidBelowMinimum",
     "type": "error"
   },
   {
@@ -294,7 +341,7 @@ export const hashPerpAbi = [
         "type": "uint256"
       }
     ],
-    "name": "Deposited",
+    "name": "Credited",
     "type": "event"
   },
   {
@@ -392,6 +439,18 @@ export const hashPerpAbi = [
         "internalType": "uint256",
         "name": "index",
         "type": "uint256"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "feeToLongs",
+        "type": "uint256"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "feeToShorts",
+        "type": "uint256"
       }
     ],
     "name": "PositionClosed",
@@ -440,6 +499,18 @@ export const hashPerpAbi = [
         "indexed": false,
         "internalType": "uint256",
         "name": "index",
+        "type": "uint256"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "feeToLongs",
+        "type": "uint256"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "feeToShorts",
         "type": "uint256"
       }
     ],
@@ -490,6 +561,18 @@ export const hashPerpAbi = [
         "internalType": "uint256",
         "name": "entryNotional",
         "type": "uint256"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "feeToLongs",
+        "type": "uint256"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "feeToShorts",
+        "type": "uint256"
       }
     ],
     "name": "PositionOpened",
@@ -516,6 +599,19 @@ export const hashPerpAbi = [
   },
   {
     "inputs": [],
+    "name": "EMA_SAMPLE_CAP_BLOCKS",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
     "name": "EMA_WINDOW_BLOCKS",
     "outputs": [
       {
@@ -530,6 +626,19 @@ export const hashPerpAbi = [
   {
     "inputs": [],
     "name": "ERA_LENGTH",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "FEE_RATIO",
     "outputs": [
       {
         "internalType": "uint256",
@@ -706,6 +815,11 @@ export const hashPerpAbi = [
       {
         "internalType": "uint256",
         "name": "positionId",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "minPaid",
         "type": "uint256"
       }
     ],
@@ -969,6 +1083,16 @@ export const hashPerpAbi = [
           },
           {
             "internalType": "uint256",
+            "name": "exitFee",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "notional",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
             "name": "maintenanceMargin",
             "type": "uint256"
           },
@@ -1014,6 +1138,11 @@ export const hashPerpAbi = [
           },
           {
             "internalType": "uint256",
+            "name": "emaSampleCapBlocks",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
             "name": "fundingIntervalBlocks",
             "type": "uint256"
           },
@@ -1050,6 +1179,16 @@ export const hashPerpAbi = [
           {
             "internalType": "uint256",
             "name": "minNotional",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "feeRatio",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "maxOpenInterest",
             "type": "uint256"
           }
         ],
@@ -1225,6 +1364,11 @@ export const hashPerpAbi = [
         "internalType": "uint256",
         "name": "maxIndex",
         "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "maxFee",
+        "type": "uint256"
       }
     ],
     "name": "openPosition",
@@ -1262,6 +1406,35 @@ export const hashPerpAbi = [
       }
     ],
     "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "bool",
+        "name": "isLong",
+        "type": "bool"
+      },
+      {
+        "internalType": "uint256",
+        "name": "size",
+        "type": "uint256"
+      }
+    ],
+    "name": "previewEntryFee",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "toLongs",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "toShorts",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
     "type": "function"
   },
   {
@@ -1355,6 +1528,16 @@ export const hashPerpAbi = [
           {
             "internalType": "uint256",
             "name": "closeValue",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "exitFee",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "notional",
             "type": "uint256"
           },
           {

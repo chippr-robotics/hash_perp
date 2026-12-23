@@ -11,7 +11,7 @@
 //   SHOTS_DIR  write screenshots here       (default: none)
 import { mkdirSync, readFileSync } from "node:fs";
 import { chromium } from "playwright";
-import { encodeFunctionData, parseAbi, parseEther } from "viem";
+import { decodeFunctionResult, encodeFunctionData, parseAbi, parseEther } from "viem";
 
 const APP_URL = process.env.APP_URL ?? "http://127.0.0.1:5173/";
 const RPC_URL = process.env.RPC_URL ?? "http://127.0.0.1:8545";
@@ -21,9 +21,10 @@ const deploymentFile = new URL("../src/contracts/deployments.local.json", import
 const PERP = JSON.parse(readFileSync(deploymentFile, "utf8"))["31337"].address;
 
 const abi = parseAbi([
-  "function openPosition(bool isLong, uint256 size, uint256 margin, uint256 minIndex, uint256 maxIndex) payable returns (uint256)",
+  "function openPosition(bool isLong, uint256 size, uint256 margin, uint256 minIndex, uint256 maxIndex, uint256 maxFee) payable returns (uint256)",
   "function setDifficulty(uint256 difficulty)",
   "function poke() returns (uint256)",
+  "function emaDifficulty() view returns (uint256)",
 ]);
 
 // deploy-local.js leaves the index at 2 coins per unit per day with this difficulty.
@@ -32,6 +33,8 @@ const BASE_DIFFICULTY = 216_000_000n;
 // accrual, so a correct limit exceeds the gas used by at least this much.
 const ACCRUAL_GAS_RESERVE = 150_000n;
 const EMA_WINDOW = 270;
+// One call moves the average by what this many blocks would have, however long the gap.
+const EMA_SAMPLE_CAP = 32;
 
 let rpcId = 0;
 async function rpc(method, params = []) {
@@ -53,12 +56,43 @@ async function sendAs(from, functionName, args, value = 0n) {
   if (receipt?.status !== "0x1") throw new Error(`${functionName} from ${from} reverted`);
 }
 
-/** Move the index: set the harness difficulty, mine past the averaging window, and accrue. */
+async function emaDifficulty() {
+  const data = await rpc("eth_call", [
+    { to: PERP, data: encodeFunctionData({ abi, functionName: "emaDifficulty" }) },
+    "latest",
+  ]);
+  return decodeFunctionResult({ abi, functionName: "emaDifficulty", data });
+}
+
+/**
+ * Move the index: set the harness difficulty and let the average settle on it. One call moves the
+ * average by what EMA_SAMPLE_CAP blocks would have, so that takes a couple of hundred calls that
+ * far apart, the blocks between them made in bulk. Rounding stops the average a few units short;
+ * one sample chosen for the purpose lands it exactly (the average moves by
+ * floor((ema - sample) * weight) two blocks after the sample is set). The last window is mined one
+ * block at a time: Hardhat keeps no queryable state for blocks made in bulk by hardhat_mine, and
+ * the chart reads the contract at past blocks.
+ */
 async function moveIndexTo(coinsPerUnit, from) {
   const difficulty = (BASE_DIFFICULTY * 2_000n) / BigInt(Math.round(coinsPerUnit * 1000));
+  const distance = (ema) => (ema > difficulty ? ema - difficulty : difficulty - ema);
   await sendAs(from, "setDifficulty", [difficulty]);
-  // One block at a time: Hardhat keeps no queryable state for blocks made in bulk by hardhat_mine,
-  // and the chart reads the contract at past blocks.
+  for (let calls = 0; distance(await emaDifficulty()) > 16n; calls++) {
+    if (calls > 2000) throw new Error("the moving average has not settled");
+    await rpc("hardhat_mine", [`0x${(EMA_SAMPLE_CAP - 1).toString(16)}`]);
+    await sendAs(from, "poke", []);
+  }
+  const ema = await emaDifficulty();
+  if (ema !== difficulty) {
+    const WAD = 10n ** 18n;
+    const base = WAD - WAD / BigInt(EMA_WINDOW);
+    const weight = WAD - (base * base) / WAD;
+    const reach = (distance(ema) * WAD + weight - 1n) / weight;
+    await sendAs(from, "setDifficulty", [ema > difficulty ? ema - reach : ema + reach]);
+    await sendAs(from, "poke", []);
+    await sendAs(from, "setDifficulty", [difficulty]);
+  }
+  if ((await emaDifficulty()) !== difficulty) throw new Error("the moving average did not land on the target");
   for (let i = 0; i <= EMA_WINDOW; i++) await rpc("evm_mine");
   await sendAs(from, "poke", []);
 }
@@ -198,6 +232,12 @@ async function main() {
     ok("deposits 100 into the margin balance");
 
     // Open a long of 5 units. Index 2, so notional 10; the ticket locks 150% of notional at the top of its 1% band, 15.15.
+    // The first position in an empty market has nobody to pay an entry fee to.
+    await waitForText(
+      page.getByText("Entry fee now").locator(".."),
+      /0\.000000/,
+      "entry fee quote for the first position",
+    );
     await page.getByRole("radio", { name: "Long hashprice" }).click();
     await page.getByLabel(/^Size/).fill("5");
     await page.getByRole("button", { name: "Open long" }).click();
@@ -208,34 +248,59 @@ async function main() {
     await waitForText(page.getByTestId("margin-balance"), /^84\.8500/, "margin balance after opening");
     ok("opens a long from the margin balance; it is unexposed while alone");
 
-    // The counterparty shorts 2 units over JSON-RPC: longs become the heavier side at 40%.
-    await sendAs(counterparty, "openPosition", [false, parseEther("2"), parseEther("6"), 0n, 2n ** 256n - 1n], parseEther("6"));
-    await waitForText(page.getByTestId("oi-summary"), /Longs are the heavier side and are scaled to 40\.0%/, "skew summary");
+    // The counterparty shorts 2 units over JSON-RPC: longs become the heavier side at 40%. It
+    // pays 0.5% of its notional of 4, all of it exposure the long did not have, to the long.
+    await sendAs(
+      counterparty,
+      "openPosition",
+      [false, parseEther("2"), parseEther("6"), 0n, 2n ** 256n - 1n, parseEther("0.02")],
+      parseEther("6.02"),
+    );
+    await waitForText(mine.getByTestId("pnl"), /^\+0\.0200/, "the entry fee received by the long");
+    await waitForText(
+      page.getByTestId("oi-summary"),
+      /Longs are the heavier side and are scaled to 40\.0%/,
+      "skew summary",
+    );
     await waitForText(mine, /Exposed\s*2 kH\/s/, "exposed size of the long");
-    ok("shows the heavier side scaled to the matched amount");
+    ok("shows the heavier side scaled to the matched amount, and the entry fee paid to it");
 
-    // Index 2 → 2.5: the long gains 0.5 on each of its 2 exposed units, less the funding it pays.
+    // A second long would only take a share of the first one's exposure, and its fee says so.
+    // Five more units would take half of the first long's two units of the match: 0.5% of 1 × 2.
+    await waitForText(
+      page.getByText("Entry fee now").locator(".."),
+      /0\.010000/,
+      "entry fee quote for joining the heavier side",
+    );
+    // Closing the long would take the short's whole match away: 0.5% of 2 × 2.
+    await waitForText(mine.getByTestId("exit-fee"), /exit fee of 0\.020000/, "exit fee of the matched long");
+    ok("quotes the entry fee from the contract");
+
+    // Index 2 → 2.5: the long gains 0.5 on each of its 2 exposed units and has the fee of 0.02,
+    // less the funding it paid as the heavier side while the average settled.
     await moveIndexTo(2.5, operator);
-    const pnl = await waitForText(mine.getByTestId("pnl"), /^\+0\.\d+/, "long profit after the index rises");
+    const pnl = await waitForText(mine.getByTestId("pnl"), /^\+(0\.9|1\.0)\d+/, "long profit after the index rises");
     ok(`marks profit to the index after difficulty falls (${pnl.replace(/\s+/g, " ")})`);
     await shot(page, "desk-connected-desktop");
 
-    // Margin in and out.
-    await mine.getByLabel("Margin amount").fill("1");
+    // Margin in and out. The requirement follows the index: 150% of 5 units at 2.5 is 18.75, and
+    // the long has gained on only 2 of them, so nothing can be removed until margin is added.
+    await waitForText(mine, /Removable now: 0\.0000/, "nothing removable after the index rose");
+    await mine.getByLabel("Margin amount").fill("3");
     await mine.getByRole("button", { name: "Add", exact: true }).click();
-    await confirmed(page, "Add 1.0000");
-    await waitForText(mine, /Margin\s*16\.1500/, "margin after adding");
-    await mine.getByLabel("Margin amount").fill("0.5");
+    await confirmed(page, "Add 3.0000");
+    await waitForText(mine, /Margin\s*18\.1500/, "margin after adding");
+    await mine.getByLabel("Margin amount").fill("0.25");
     await mine.getByRole("button", { name: "Remove", exact: true }).click();
-    await confirmed(page, "Remove 0.5000");
-    await waitForText(mine, /Margin\s*15\.6500/, "margin after removing");
-    ok("adds and removes margin");
+    await confirmed(page, "Remove 0.2500");
+    await waitForText(mine, /Margin\s*17\.9000/, "margin after removing");
+    ok("adds and removes margin against the requirement at the current index");
 
     const shortRow = page.locator('[data-testid^="row-"]', { hasText: "Short" });
     if (!(await shortRow.getByRole("button", { name: "Liquidate" }).isDisabled())) throw new Error("Liquidate should be disabled above maintenance");
     ok("keeps Liquidate disabled above maintenance");
 
-    // Index → 3.4: the short has lost about 2.8 on 2 units against a 1.4 cushion.
+    // Index → 3.4: the short has lost 2.8 on 2 units, leaving 3.2 against 85% of a notional of 6.8.
     await moveIndexTo(3.4, operator);
     const liquidate = shortRow.getByRole("button", { name: "Liquidate" });
     const deadline = Date.now() + 30_000;
@@ -271,7 +336,12 @@ async function main() {
     ok("fits a 375px viewport without horizontal overflow");
 
     await page.getByRole("button", { name: "How it works" }).click();
-    await page.getByText("openPosition(bool isLong, uint256 size, uint256 margin, uint256 minIndex, uint256 maxIndex) payable").waitFor();
+    await page
+      .getByText(
+        "openPosition(bool isLong, uint256 size, uint256 margin, uint256 minIndex, uint256 maxIndex, uint256 maxFee) payable",
+      )
+      .waitFor();
+    await page.getByText("closePosition(uint256 positionId, uint256 minPaid)").waitFor();
     await shot(page, "how-it-works-desktop");
     await page.getByRole("button", { name: "Desk" }).click();
     ok("renders the mechanism page with signatures read from the ABI");
