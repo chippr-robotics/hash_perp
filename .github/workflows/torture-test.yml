@@ -54,7 +54,7 @@ jobs:
           if-no-files-found: ignore
 
   invariants:
-    name: Randomised invariants (many seeds)
+    name: Randomised invariants and differential test (many seeds)
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -70,3 +70,28 @@ jobs:
           HASHPERP_INVARIANT_RUNS: ${{ inputs.invariant_runs || '150' }}
           HASHPERP_INVARIANT_STEPS: "400"
           HASHPERP_INVARIANT_SEED: ${{ github.run_number }}000
+      - name: Differential test against the model, from a seed that changes every run
+        run: npm run test:differential
+        env:
+          HASHPERP_DIFFERENTIAL_RUNS: ${{ inputs.invariant_runs || '150' }}
+          HASHPERP_DIFFERENTIAL_STEPS: "400"
+          HASHPERP_DIFFERENTIAL_SEED: ${{ github.run_number }}000
+
+  mutation:
+    name: Mutation testing (shard ${{ matrix.shard }} of 4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run compile
+      - name: Every mutant of the contracts must fail a test or be listed as accepted
+        run: node scripts/audit/mutation.js --shard ${{ matrix.shard }}/4

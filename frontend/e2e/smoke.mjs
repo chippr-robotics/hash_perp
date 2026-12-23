@@ -28,6 +28,9 @@ const abi = parseAbi([
 
 // deploy-local.js leaves the index at 2 coins per unit per day with this difficulty.
 const BASE_DIFFICULTY = 216_000_000n;
+// Mirrors ACCRUAL_GAS_RESERVE in src/lib/gas.ts. On this chain every estimate already includes
+// accrual, so a correct limit exceeds the gas used by at least this much.
+const ACCRUAL_GAS_RESERVE = 150_000n;
 const EMA_WINDOW = 270;
 
 let rpcId = 0;
@@ -87,6 +90,8 @@ function injectWallet({ rpcUrl, account }) {
       });
       const body = await response.json();
       if (body.error) throw Object.assign(new Error(body.error.message), { code: body.error.code, data: body.error.data });
+      // Let the test see what the page asked the wallet to send.
+      if (method === "eth_sendTransaction") await window.recordTransaction?.({ ...params[0], hash: body.result });
       return body.result;
     },
     on() {},
@@ -166,6 +171,8 @@ async function main() {
   const errors = [];
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: SHOTS_DIR ? 2 : 1 });
+    const sent = [];
+    await context.exposeFunction("recordTransaction", (tx) => void sent.push(tx));
     await context.addInitScript(injectWallet, { rpcUrl: RPC_URL, account: trader });
     const page = await context.newPage();
     page.on("pageerror", (error) => errors.push(error.message));
@@ -278,6 +285,18 @@ async function main() {
     await confirmed(page, "Withdraw");
     await waitForText(page.getByTestId("margin-balance"), /^0\.0000/, "margin balance after withdrawing");
     ok("closes the position and withdraws the full balance");
+
+    // Every transaction the page sent carried its own gas limit, with room for an accrual the
+    // node's estimate can miss when someone else used the contract in the latest block.
+    if (sent.length < 7) throw new Error(`expected the page to send at least 7 transactions, saw ${sent.length}`);
+    for (const tx of sent) {
+      if (!tx.gas) throw new Error(`transaction ${tx.hash} was sent without a gas limit`);
+      const receipt = await rpc("eth_getTransactionReceipt", [tx.hash]);
+      const limit = BigInt(tx.gas);
+      const used = BigInt(receipt.gasUsed);
+      if (limit < used + ACCRUAL_GAS_RESERVE) throw new Error(`transaction ${tx.hash}: limit ${limit} leaves less than the accrual reserve over the ${used} used`);
+    }
+    ok(`sends every transaction with a gas limit that leaves room for accrual (${sent.length} transactions)`);
 
     // An address with no code: the not-deployed state, with the trading panels gone.
     await page.goto(`${APP_URL}?address=0x000000000000000000000000000000000000dEaD`);

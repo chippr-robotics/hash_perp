@@ -32,8 +32,10 @@ touch sets the average to the current difficulty. Consensus limits how fast diff
 (about 0.05% per block up, under 5% per block down), which bounds what any one sample can do.
 
 **Era boundary.** The subsidy falls by a fifth at each boundary and the index falls with it in one
-block. The step is known years ahead. The contract does not smooth it away: a move everyone can see
-coming is priced by who is willing to stand on which side (section 3), not hedged.
+block. The step is known years ahead. The contract does not smooth it away: the intent was that a
+move everyone can see coming is priced by who is willing to stand on which side (section 3). In
+v0.1.0 it is not: capped funding cannot price a 20% step, and a short opened in the last block
+collects it. See [security.md](security.md#mechanism-findings), finding 3.
 
 ## 2. Counterparty: skew-scaled, pari-mutuel
 
@@ -80,7 +82,8 @@ Between two touches of the contract open interest cannot change, so the rate ove
 blocks is exact. The index used for those blocks is the one at the later touch.
 
 Funding is the only thing that pays the scarce side to show up. Ahead of an era boundary shorts
-crowd in, are scaled down and pay longs; how much they pay is the market's price for the step.
+crowd in, are scaled down and pay longs. The cap on the rate keeps that payment far below the step
+itself.
 
 ## 4. Margin and liquidation
 
@@ -95,7 +98,9 @@ Ratios are immutable constructor parameters measured against **entry notional**
 
 Margin above 100% of notional is deliberate. The index is a ratio with difficulty in the
 denominator: a fall in hashrate raises it without bound, so a short's loss is unbounded while a
-long's is capped at notional. `openPosition` takes a `[minIndex, maxIndex]` band; margin sized for
+long's is capped at its notional at the current index. That is its entry notional only for a
+position matched since it opened: one left unmatched while the index rose can lose several times
+its entry notional (security.md, finding 1). `openPosition` takes a `[minIndex, maxIndex]` band; margin sized for
 `maxIndex` is sufficient anywhere inside it.
 
 Anyone may call `liquidate` on a position whose equity is below maintenance. The position is settled
@@ -161,5 +166,5 @@ about 8 and 30 coin per kH/s per day through 2026, not to model anything. The de
 | Margin below notional                   | 150% / 115% of entry notional                                                      | A short's loss is unbounded                                              |
 | `openPosition(isLong, size, maxIndex)`  | `openPosition(isLong, size, margin, minIndex, maxIndex)`                           | Explicit margin; a band protects both sides and bounds the margin needed |
 | `addMargin(id)` payable only            | `addMargin(id, amount)` payable                                                    | Can draw on the margin balance                                           |
-| Liquidation penalty on remaining margin | Bounty as a share of entry notional, capped at payout                              | Independent of how late the liquidation is                               |
+| Liquidation penalty on remaining margin | Bounty as a share of entry notional, capped at payout                              | Does not shrink as the position decays, until its payout falls below it  |
 | —                                       | `poke`, `getMark`, `getMarket`, `getOpenPositions`, `previewPosition`, `getParams` | Keepers and the dapp need them                                           |

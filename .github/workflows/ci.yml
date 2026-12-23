@@ -47,16 +47,20 @@ jobs:
         run: |
           npm run sync:frontend
           git diff --exit-code -- frontend/src/contracts
-      - name: Unit, deployment and randomised invariant tests
+      - name: Unit, boundary, gas, deployment, invariant and differential tests
         run: npm test
         env:
           HASHPERP_INVARIANT_RUNS: "12"
           HASHPERP_INVARIANT_STEPS: "200"
+          HASHPERP_DIFFERENTIAL_RUNS: "12"
+          HASHPERP_DIFFERENTIAL_STEPS: "200"
       - name: Coverage gate
         run: npm run coverage
         env:
           HASHPERP_INVARIANT_RUNS: "2"
           HASHPERP_INVARIANT_STEPS: "60"
+          HASHPERP_DIFFERENTIAL_RUNS: "2"
+          HASHPERP_DIFFERENTIAL_STEPS: "100"
       - name: Gas report
         run: npx hardhat test test/HashPerp.test.js
         env:

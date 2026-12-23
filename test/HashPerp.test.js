@@ -152,11 +152,14 @@ describe("HashPerp", function () {
         removeMargin: [1n, 1n],
         liquidate: [1n],
       };
+      // The guard's own error, not a failure the call would have had anyway.
+      const guard = perp.interface.getError("ReentrancyGuardReentrantCall").selector;
       for (const [name, args] of Object.entries(calls)) {
         await actor.configure(perp.interface.encodeFunctionData(name, args), false);
         await actor.withdraw(1000n);
         expect(await actor.reentered(), name).to.equal(true);
         expect(await actor.reentrySucceeded(), name).to.equal(false);
+        expect(await actor.reentryResult(), name).to.equal(guard);
       }
       expect(await perp.marginBalance(await actor.getAddress())).to.equal(ETHER - 8000n);
       expect(await perp.openPositionCount()).to.equal(0);

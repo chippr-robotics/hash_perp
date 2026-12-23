@@ -46,17 +46,30 @@ the extent someone has taken the other side.
 Views: `getIndex`, `getMark`, `getFundingRate`, `getMarginBalance`, `getPosition`, `previewEquity`,
 `previewPosition`, `getOpenPositions`, `getMarket`, `getParams`.
 
+## Integrating
+
+- **Set your own gas limit.** Every state-changing call first brings the market forward to the
+  current block, and does that work once per block. A node estimates gas against the latest block,
+  so if someone else used the contract in that block the estimate leaves the accrual out and the
+  transaction, mined a block later, runs out of gas. Accrual costs about 45,000 gas in a running
+  market and up to about 130,000 when it initialises storage. Add a fixed reserve to every
+  estimate; the dapp sends `estimate × 1.2 + 150,000` (`frontend/src/lib/gas.ts`).
+- **Pass an index band.** `openPosition` settles at the index of the block that mines it. Size
+  margin for `maxIndex` and it cannot fail for margin inside the band.
+- **Views describe the latest block.** A transaction mined later accrues at least one more block.
+
 ## Repository
 
-| Path                                                          | Contents                                                            |
-| ------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `contracts/HashPerp.sol`, `contracts/libraries/Hashprice.sol` | The contract and the index arithmetic                               |
-| `contracts/test/`, `contracts/fuzz/`                          | Test doubles and the Medusa harness (never deployed)                |
-| `test/`                                                       | Hardhat tests: unit, real-opcode, deployment, randomised invariants |
-| `scripts/deploy/`                                             | CREATE2 deployment and its parameters per network                   |
-| `deployments/`                                                | Recorded deployments                                                |
-| `frontend/`                                                   | The dapp (React, Vite, wagmi, injected wallets only)                |
-| `.github/workflows/`                                          | CI, CodeQL, nightly torture test, Pages deployment                  |
+| Path                                                          | Contents                                                                                                                            |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `contracts/HashPerp.sol`, `contracts/libraries/Hashprice.sol` | The contract and the index arithmetic                                                                                               |
+| `contracts/test/`, `contracts/fuzz/`                          | Test doubles and the Medusa harness (never deployed)                                                                                |
+| `test/`                                                       | Hardhat tests: unit, boundary, gas, real-opcode, deployment, randomised invariants, and a differential test against `test/model.js` |
+| `scripts/deploy/`                                             | CREATE2 deployment and its parameters per network                                                                                   |
+| `scripts/audit/`                                              | Mutation testing                                                                                                                    |
+| `deployments/`                                                | Recorded deployments                                                                                                                |
+| `frontend/`                                                   | The dapp (React, Vite, wagmi, injected wallets only)                                                                                |
+| `.github/workflows/`                                          | CI, CodeQL, nightly torture test, Pages deployment                                                                                  |
 
 ## Develop
 
