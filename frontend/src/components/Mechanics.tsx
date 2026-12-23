@@ -5,7 +5,7 @@ import { hashPerpAbi } from "../contracts/hashPerpAbi";
 import type { AppData } from "../hooks/useAppData";
 import { formatBlocksDuration, formatCoin, formatCompact, formatIndex, formatPercent, formatSize } from "../lib/format";
 import { blockReward, era, nextEraBlock } from "../lib/hashprice";
-import { sideScale } from "../lib/perp";
+import { WAD, sideScale } from "../lib/perp";
 
 const WRITE_ORDER = ["deposit", "withdraw", "openPosition", "closePosition", "addMargin", "removeMargin", "liquidate", "poke"];
 const VIEW_ORDER = [
@@ -15,6 +15,7 @@ const VIEW_ORDER = [
   "getMarket",
   "getParams",
   "getMarginBalance",
+  "previewEntryFee",
   "getPosition",
   "previewEquity",
   "previewPosition",
@@ -53,9 +54,20 @@ export function Mechanics({ data }: { data: AppData }) {
   const initial = pct(params?.initialMarginRatio);
   const maintenance = pct(params?.maintenanceMarginRatio);
   const penalty = pct(params?.liquidationPenaltyRatio);
-  const cushion = params ? formatPercent(params.initialMarginRatio - params.maintenanceMarginRatio, 0) : undefined;
-  const interval = params ? `${params.fundingIntervalBlocks.toString()} blocks (${formatBlocksDuration(params.fundingIntervalBlocks, blockTimeMs)})` : "a fixed number of blocks";
-  const window = params ? `${params.emaWindowBlocks.toString()} blocks (${formatBlocksDuration(params.emaWindowBlocks, blockTimeMs)})` : "a fixed number of blocks";
+  const fee = pct(params?.feeRatio, 2);
+  // A fully exposed short opened at the minimum: equity falls and the requirement rises with the index.
+  const shortRoom = params
+    ? formatPercent(
+        ((params.initialMarginRatio - params.maintenanceMarginRatio) * WAD) / (WAD + params.maintenanceMarginRatio),
+        0,
+      )
+    : undefined;
+  const interval = params
+    ? `${params.fundingIntervalBlocks.toString()} blocks (${formatBlocksDuration(params.fundingIntervalBlocks, blockTimeMs)})`
+    : "a fixed number of blocks";
+  const window = params
+    ? `${params.emaWindowBlocks.toString()} blocks (${formatBlocksDuration(params.emaWindowBlocks, blockTimeMs)})`
+    : "a fixed number of blocks";
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -99,11 +111,16 @@ export function Mechanics({ data }: { data: AppData }) {
 
       <Card title="The index, from chain data only">
         <p className="text-sm text-muted">
-          A hash wins a block with probability 1/difficulty, so one hash per second earns 86,400 × reward / difficulty per day. The target
-          block time cancels out, so no block-time estimate is involved. The reward is the ECIP-1017 schedule: 5 coins, multiplied by 4/5
-          every {eraLength.toLocaleString("en-US")} blocks on this chain. Difficulty is smoothed: each time anyone touches the contract, a
-          moving average steps towards the current block's difficulty by (blocks elapsed / window), at most all the way. The window is{" "}
-          {window}.
+          A hash wins a block with probability 1/difficulty, so one hash per second earns 86,400 × reward / difficulty
+          per day. The target block time cancels out, so no block-time estimate is involved. The reward is the ECIP-1017
+          schedule: 5 coins, multiplied by 4/5 every {eraLength.toLocaleString("en-US")} blocks on this chain.
+          Difficulty is smoothed: each time anyone touches the contract, an exponential moving average closes 1 − (1 −
+          1/window)<sup>blocks elapsed</sup> of its gap to the current block's difficulty, which is what a sample in
+          every one of those blocks would have done. The window is {window}; touched in every block, the average closes
+          63% of a gap in one window. One block's difficulty says little about a long gap, so a single call stands for
+          at most {params ? params.emaSampleCapBlocks.toString() : "a fixed number of"} blocks however long the contract
+          went untouched: whoever ends a quiet stretch cannot hand the average to the block of their choosing, and the
+          average catches up over the calls that follow.
         </p>
         <pre className="mt-4 overflow-x-auto rounded-xl bg-bg p-4 font-mono text-xs leading-relaxed text-fg">{`index = 86400 × unit × reward(height) / emaDifficulty
 
@@ -159,26 +176,66 @@ payment = rate × exposed size × index     paid by the heavier side`}</pre>
           </p>
         </Card>
         <Card title="Margin">
-          <pre className="overflow-x-auto font-mono text-xs leading-relaxed text-fg">{`entry notional = size × index at entry
-equity         = margin + pnl + funding
-ratio          = equity / entry notional`}</pre>
+          <pre className="overflow-x-auto font-mono text-xs leading-relaxed text-fg">{`notional = size × index now
+equity   = margin + pnl + funding + fees received
+ratio    = equity / notional`}</pre>
           <p className="mt-3 text-sm text-muted">
-            Opening takes {initial} of entry notional. Both ratios are measured against the notional fixed at entry, on the full size,
-            so a moving index cannot shrink the denominator. Margin can be removed while equity stays at or above {initial}. A position
-            can be liquidated when equity falls below {maintenance}.
-            {cushion ? ` A fully exposed position opened at the minimum is liquidated after losing ${cushion} of its entry notional: a ${cushion} index fall for a long, a ${cushion} rise for a short. A partly exposed position needs a proportionally larger move.` : ""}
-            {params ? ` The smallest position is ${formatCoin(params.minNotional)} ${symbol} of notional.` : ""}
+            Opening takes {initial} of notional. Both ratios are measured against notional at the current index, on the
+            full size, so a position's requirement follows what it is worth now and not what it was worth when it
+            opened. Margin can be removed while equity stays at or above {initial}. A position can be liquidated when
+            equity falls below {maintenance}.
+            {shortRoom
+              ? ` A fully exposed short opened at the minimum is liquidated after the index rises about ${shortRoom}. A fully exposed long opened at the minimum cannot be liquidated by a falling index: its requirement falls with it. A long that is only partly exposed can be, by a rising index, because its requirement grows faster than its equity.`
+              : ""}
+            {params
+              ? ` The smallest position is ${formatCoin(params.minNotional)} ${symbol} of notional, and each side is limited to ${formatSize(params.maxOpenInterest)} ${unit}.`
+              : ""}
           </p>
         </Card>
       </section>
+
+      <Card title="Fees: paid for exposure, to whoever it is taken from">
+        <pre className="overflow-x-auto font-mono text-xs leading-relaxed text-fg">{`fee on exposure e = ${fee} × e × index + e × lead
+
+opening   to the other side:  e = what the order adds to the matched size
+          to your own side:   e = the share of the match the order takes from the positions already there
+closing   to the other side:  e = what the close removes from the matched size
+          to your own side:   e = the rest of your exposure, which passes to them
+
+lead      = how far this block's difficulty has already moved the index beyond its average,
+            in the direction that favours the order: up for a long opening or a short closing,
+            down for a short opening or a long closing. Otherwise zero.`}</pre>
+        <p className="mt-3 text-sm text-muted">
+          Whoever changes the match pays the positions it changes it for; the contract keeps nothing. The fee is charged
+          on exposure and not on size. An order that neither adds to the match nor takes from anybody is free, so the
+          first position in an empty market pays nothing, and so does a position that leaves without having been
+          matched. A counterparty that arrives is paid by the positions it serves on the way in and pays them on the way
+          out, so being there for a block earns nothing.
+        </p>
+        <p className="mt-3 text-sm text-muted">
+          The lead exists because the average lags. When difficulty has moved and the average has not caught up, part of
+          the index's next move is public. An order that would gain from that part by opening, or escape it by closing,
+          pays it up front to whoever would otherwise bear it. The lead measures this block's difficulty against the
+          average. It does not see where difficulty itself is heading: after hashrate moves, difficulty follows over
+          hours, and that is not charged. Both calls take a bound, maxFee for openPosition and minPaid for
+          closePosition, because the fee is set by the block that mines them.
+        </p>
+      </Card>
 
       <Card title="Liquidation">
         <ol className="grid list-decimal gap-2 pl-5 text-sm text-muted">
           <li>Anyone may call liquidate on a position whose equity is below its maintenance margin. The index and funding are brought up to the current block first.</li>
           <li>The position is closed at the current index and is paid its equity, floored at zero.</li>
           <li>
-            The caller receives a bounty of {penalty} of the position's entry notional, capped at what the position is paid. It is sized on
-            notional, not on remaining equity, so the incentive does not vanish as a position approaches zero. The rest goes to the owner.
+            The caller receives a bounty of {penalty} of the position's notional at the current index. It comes out of
+            what the position is paid; if the position has less than that left, the rest comes from its side's pot. A
+            position with nothing left is therefore still worth removing, and the cost of leaving it there falls on its
+            own side. What is left after the bounty pays the exit fee a close would have paid, so that being liquidated
+            is not a cheaper way out, and the remainder goes to the owner.
+          </li>
+          <li>
+            Bounties and proceeds are credited to margin balances inside the contract, never pushed to an address, so a
+            liquidation cannot be blocked by its recipient.
           </li>
           <li>Bounties and proceeds are credited to margin balances inside the contract, never pushed to an address, so a liquidation cannot be blocked by its recipient.</li>
         </ol>
@@ -219,10 +276,11 @@ ratio          = equity / entry notional`}</pre>
           {nextEra !== undefined && nextReward !== undefined && reward !== undefined
             ? ` On this chain the next step is at block ${nextEra.toLocaleString("en-US")}, from ${formatCoin(reward, 4)} to ${formatCoin(nextReward, 4)} ${symbol}${blockNumber !== undefined ? `, ${formatBlocksDuration(nextEra - blockNumber, blockTimeMs)} away` : ""}.`
             : ""}{" "}
-          The step is known years ahead, so it is not a risk to hedge but a move to price. The contract leaves it in the index. As the
-          boundary approaches, shorts become the crowded side: they are scaled down, they pay funding on what they have exposed, and the long
-          side is paid to stay. Skew and funding are how this market prices a move everyone can see coming. A long that ignores the
-          schedule still takes the step on its exposed size.
+          The step is known years ahead to the block, so it is not a risk anyone needs to hedge and not a move anyone
+          should be paid for. The contract does not settle it: profit and loss across the boundary are measured on the
+          change in difficulty alone, with the reward on both sides of the comparison taken at its new value. The index,
+          notional and margin requirements all step down; no {symbol} moves between longs and shorts because of it. A
+          miner's hedge therefore covers hashrate joining or leaving the network, and not the schedule.
         </p>
       </Card>
 
@@ -268,8 +326,10 @@ ratio          = equity / entry notional`}</pre>
         <h3 className="mt-4 text-xs uppercase tracking-wide text-muted">Views</h3>
         <pre className="mt-2 whitespace-pre-wrap break-words rounded-xl bg-bg p-4 font-mono text-xs leading-relaxed text-fg">{surface(VIEW_ORDER)}</pre>
         <p className="mt-3 text-sm text-muted">
-          Sizes have 18 decimals (1e18 is one {unit}). Ratios have 18 decimals (1e18 is 100%). For openPosition, the order is rejected
-          unless minIndex ≤ index ≤ maxIndex in the block that mines it, and margin sized for maxIndex is always enough inside that range.
+          Sizes have 18 decimals (1e18 is one {unit}). Ratios have 18 decimals (1e18 is 100%). For openPosition, the
+          order is rejected unless minIndex ≤ index ≤ maxIndex and the fee is at most maxFee in the block that mines it;
+          margin sized for maxIndex is always enough inside that range. closePosition is rejected if it would pay less
+          than minPaid.
         </p>
       </Card>
 
@@ -288,13 +348,14 @@ ratio          = equity / entry notional`}</pre>
             a counterparty closing reduces everyone's exposure on the other side.
           </li>
           <li>
-            <span className="text-fg">Mutualised losses.</span> If liquidators are slow and a position on your side goes under water, the
-            gap is charged to your side, you included.
+            <span className="text-fg">Mutualised losses.</span> If liquidators are slow and a position on your side goes
+            under water, the gap and the bounty for removing it are charged to your side, you included.
           </li>
           <li>
-            <span className="text-fg">Predictable moves.</span> Difficulty lags hashrate and the average lags difficulty, so the index's
-            next few hundred blocks are partly visible in block times. Funding and scaling charge the side that crowds into that; a
-            position left on the other side through it still pays.
+            <span className="text-fg">Predictable moves.</span> Difficulty lags hashrate and the average lags
+            difficulty, so the index's next few hundred blocks are partly visible. The entry fee charges an order for
+            the part the average has yet to show. It does not charge for what block times say about difficulty's own
+            next move, and a position can still leave, free, ahead of a move against it.
           </li>
           <li>
             <span className="text-fg">Testnet behaviour.</span> Mordor's hashrate is tiny and one machine can move its difficulty. This

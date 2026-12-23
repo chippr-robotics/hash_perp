@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { symbol } from "../config/chains";
 import type { AppData } from "../hooks/useAppData";
+import { useEntryFee } from "../hooks/useHashPerp";
 import { useTx } from "../hooks/useTx";
 import { formatBlocksDuration, formatCoin, formatIndex, formatPercent, formatSignedCoin, formatSize, parseAmount } from "../lib/format";
 import { WAD, effectiveSize, fundingPerInterval, liquidationMove, min, mulDivUp, notional, type LiquidationMove } from "../lib/perp";
@@ -9,11 +10,11 @@ import { Button, Card, Field, Row, cn } from "./ui";
 const SIZE_PRESETS = ["0.5", "1", "5", "25", "100"];
 /** The index may move this far, either way, between the preview and the block that mines the order. */
 const TOLERANCE_BPS = 100n;
+/** The entry fee may come in this much of notional above the quote before the order is rejected. */
+const FEE_ROOM_BPS = 25n;
 
 export function describeLiquidation(move: LiquidationMove): string {
   switch (move.kind) {
-    case "unexposed":
-      return "No exposure while unmatched";
     case "none":
       return "None above zero";
     case "now":
@@ -29,6 +30,8 @@ export function Ticket({ data }: { data: AppData }) {
   const [isLong, setIsLong] = useState(false);
   const [sizeText, setSizeText] = useState("1");
   const [multipleChoice, setMultipleChoice] = useState(0);
+  const parsedSize = parseAmount(sizeText);
+  const feeQuery = useEntryFee(isLong, parsedSize, data.live);
 
   if (!market || !params || minSize === undefined) {
     return (
@@ -43,16 +46,24 @@ export function Ticket({ data }: { data: AppData }) {
   const multiple = Math.min(maxMultiple, Math.max(minMultiple, multipleChoice));
 
   const index = market.index;
-  const size = parseAmount(sizeText);
+  const size = parsedSize;
   const minIndex = (index * (10_000n - TOLERANCE_BPS)) / 10_000n;
   const maxIndex = mulDivUp(index, 10_000n + TOLERANCE_BPS, 10_000n);
   const entryNotional = size === null ? 0n : notional(size, index);
   // Margin is sized against the top of the accepted range, so the order cannot fail for margin
   // wherever the index lands inside it.
   const margin = size === null ? 0n : mulDivUp(notional(size, maxIndex), BigInt(multiple) * (WAD / 100n), WAD);
+  // The fee is set in the block that mines the order: it follows the index and how far the
+  // average is behind difficulty. The order carries a limit a little above the quote, and what is
+  // not charged stays in the margin balance.
+  const fee = size === null ? 0n : feeQuery.data;
+  const maxFee =
+    fee === undefined || size === null ? 0n : fee + mulDivUp(notional(size, maxIndex), FEE_ROOM_BPS, 10_000n);
   const balance = data.marginBalance ?? 0n;
-  const fromBalance = min(margin, balance);
-  const fromWallet = margin - fromBalance;
+  const fromBalance = min(margin + maxFee, balance);
+  const fromWallet = margin + maxFee - fromBalance;
+  const sideOi = isLong ? market.longOpenInterest : market.shortOpenInterest;
+  const room = params.maxOpenInterest > sideOi ? params.maxOpenInterest - sideOi : 0n;
 
   const longAfter = market.longOpenInterest + (isLong && size ? size : 0n);
   const shortAfter = market.shortOpenInterest + (!isLong && size ? size : 0n);
@@ -63,8 +74,9 @@ export function Ticket({ data }: { data: AppData }) {
   const liquidation = liquidationMove({
     isLong,
     effectiveSize: effective,
+    size: size ?? 0n,
     equity: margin,
-    maintenanceMargin: (entryNotional * params.maintenanceMarginRatio) / WAD,
+    maintenanceRatio: params.maintenanceMarginRatio,
     index,
   });
 
@@ -78,9 +90,13 @@ export function Ticket({ data }: { data: AppData }) {
           ? `The smallest position is ${formatSize(minSize, 6)} ${unit}.`
           : entryNotional < params.minNotional
             ? `Notional must be at least ${formatCoin(params.minNotional)} ${symbol}.`
-            : data.walletBalance !== undefined && fromWallet > data.walletBalance
-              ? `You need ${formatCoin(fromWallet)} ${symbol} more than your margin balance, and your wallet holds less.`
-              : undefined);
+            : size > room
+              ? `The ${isLong ? "long" : "short"} side is limited to ${formatSize(params.maxOpenInterest)} ${unit}; ${formatSize(room)} ${unit} more can be opened.`
+              : fee === undefined
+                ? "Reading the entry fee…"
+                : data.walletBalance !== undefined && fromWallet > data.walletBalance
+                  ? `You need ${formatCoin(fromWallet)} ${symbol} more than your margin balance, and your wallet holds less.`
+                  : undefined);
 
   const note = isLong
     ? "A long receives the floating hashprice. It gains when the index rises: hashrate leaves the network, so difficulty falls."
@@ -90,7 +106,7 @@ export function Ticket({ data }: { data: AppData }) {
     if (problem || size === null) return;
     void send(`Open ${isLong ? "long" : "short"} ${formatSize(size)} ${unit}`, {
       functionName: "openPosition",
-      args: [isLong, size, margin, minIndex, maxIndex],
+      args: [isLong, size, margin, minIndex, maxIndex, maxFee],
       value: fromWallet,
     });
   }
@@ -162,6 +178,8 @@ export function Ticket({ data }: { data: AppData }) {
           <Row k="Entry index" v={formatIndex(index)} />
           <Row k="Entry notional" v={`${formatCoin(entryNotional)} ${symbol}`} />
           <Row k="Margin to lock" v={`${formatCoin(margin)} ${symbol}`} />
+          <Row k="Entry fee now" v={fee === undefined ? "—" : `${formatCoin(fee, 6)} ${symbol}`} />
+          <Row k="Fee limit" v={fee === undefined ? "—" : `${formatCoin(maxFee, 6)} ${symbol}`} />
           <Row k="From margin balance" v={`${formatCoin(fromBalance)} ${symbol}`} />
           <Row k="From wallet" v={`${formatCoin(fromWallet)} ${symbol}`} />
           <Row
@@ -177,8 +195,13 @@ export function Ticket({ data }: { data: AppData }) {
           />
         </dl>
         <p className="mt-2 text-xs text-muted">
-          Exposure and funding change as others open and close. A funding interval is {formatBlocksDuration(params.fundingIntervalBlocks, data.headers?.blockTimeMs || 13_000n)}. Your order is rejected if the index moves more than 1%
-          either way before it is mined.
+          The entry fee is paid to the positions your order takes exposure from or gives it to:{" "}
+          {formatPercent(params.feeRatio, 2)} of the notional of that exposure, plus any move in the index that this
+          block's difficulty already implies in your favour. An order that is not matched pays nothing. Closing is
+          charged the same way. The fee limit is sent with the order; what is not charged stays in your margin balance.
+          Exposure and funding change as others open and close. A funding interval is{" "}
+          {formatBlocksDuration(params.fundingIntervalBlocks, data.headers?.blockTimeMs || 13_000n)}. Your order is
+          rejected if the index moves more than 1% either way, or the fee rises above the limit, before it is mined.
         </p>
 
         {problem ? (

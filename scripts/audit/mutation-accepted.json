@@ -12,5 +12,9 @@
   "contracts/HashPerp.sol | return skew >= 0 ? index + premium : index - premium; | return skew > 0 ? index + premium : index - premium;": "A zero skew gives a zero premium, so index + 0 == index - 0.",
   "contracts/HashPerp.sol | delta >= 0 | delta > 0": "A zero accumulator delta gives zero profit and loss on both branches.",
   "contracts/HashPerp.sol | return equity <= 0 ? 0 : Math.min(uint256(equity), pot); | return equity < 0 ? 0 : Math.min(uint256(equity), pot);": "Zero equity gives min(0, pot) = 0, the same as the other branch.",
-  "contracts/HashPerp.sol | residual > 0 | residual >= 0": "Reached only with residual != 0."
+  "contracts/HashPerp.sol | residual > 0 | residual >= 0": "Reached only with residual != 0.",
+  "contracts/HashPerp.sol | if (bounty < penalty) bounty += _takeFromSide(positionId, isLong, penalty - bounty); | if (bounty <= penalty) bounty += _takeFromSide(positionId, isLong, penalty - bounty);": "When the bounty equals the penalty the mutant asks the side for zero, and _takeFromSide returns before it changes or emits anything.",
+  "contracts/HashPerp.sol | if (rising) return spot > index ? spot - index : 0; | if (rising) return spot >= index ? spot - index : 0;": "When spot equals the index the lead is 0 on both branches.",
+  "contracts/HashPerp.sol | return index > spot ? index - spot : 0; | return index >= spot ? index - spot : 0;": "When the index equals spot the lead is 0 on both branches.",
+  "contracts/HashPerp.sol | if (exposed > removed) toOwn = Math.mulDiv(exposed - removed, lead, WAD, Math.Rounding.Ceil); | if (exposed >= removed) toOwn = Math.mulDiv(exposed - removed, lead, WAD, Math.Rounding.Ceil);": "When the two are equal the fee is on zero exposure, which is 0."
 }

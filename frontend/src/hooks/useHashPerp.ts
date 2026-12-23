@@ -71,6 +71,30 @@ export function useMarket(enabled: boolean) {
   });
 }
 
+/**
+ * What opening `size` on a side would cost on top of margin in the latest block. The contract
+ * works it out from the index, this block's difficulty and which side is heavier, so it is asked
+ * rather than mirrored.
+ */
+export function useEntryFee(isLong: boolean, size: bigint | null, enabled: boolean) {
+  const client = usePublicClient({ chainId: chain.id });
+  return useQuery({
+    queryKey: [...STATE_KEY, "entry-fee", isLong, size?.toString()],
+    enabled: enabled && Boolean(client) && size !== null && size > 0n,
+    refetchInterval: POLL_MS,
+    placeholderData: (previous) => previous,
+    queryFn: async (): Promise<bigint> => {
+      const [toLongs, toShorts] = await client!.readContract({
+        abi: hashPerpAbi,
+        address: deployment.address as Address,
+        functionName: "previewEntryFee",
+        args: [isLong, size as bigint],
+      });
+      return toLongs + toShorts;
+    },
+  });
+}
+
 /** Every open position, read in pages. */
 export function usePositions(enabled: boolean) {
   const client = usePublicClient({ chainId: chain.id });

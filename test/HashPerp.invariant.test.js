@@ -1,12 +1,13 @@
 const { expect } = require("chai");
-const { ethers } = require("hardhat");
-const { setBalance } = require("@nomicfoundation/hardhat-network-helpers");
+const { ethers, network } = require("hardhat");
+const { setBalance, takeSnapshot } = require("@nomicfoundation/hardhat-network-helpers");
 const {
   WAD,
   UNIT,
   DEFAULT_DIFFICULTY,
   MAX_UINT,
   deployPerp,
+  open,
   initialMargin,
   paramsOf,
   balanceOf,
@@ -28,10 +29,12 @@ const FIRST_SEED = Number(process.env.HASHPERP_INVARIANT_SEED || 1);
 const EXPECTED_ERRORS = new Set([
   "InsufficientBalance",
   "InsufficientMargin",
+  "FeeAboveMaximum",
   "IndexOutOfRange",
   "IndexUnavailable",
   "NotionalTooSmall",
   "NotLiquidatable",
+  "OpenInterestCap",
   "SidePotTooSmall",
   "SizeTooSmall",
   "ZeroAmount",
@@ -48,14 +51,19 @@ function mulberry32(seed) {
 }
 
 /** Parameter sets: the conservative deployment shape and a leveraged one that produces bad debt. */
-function paramsFor(seed, rand) {
+function paramsFor(seed, rand, block) {
   const pick = (list) => list[Math.floor(rand() * list.length)];
   const leveraged = seed % 2 === 0;
   return {
+    // Every third seed crosses an era boundary part way through.
+    ...(seed % 3 === 0 ? { eraLength: block + 400n } : {}),
+    feeRatio: pick([0n, WAD / 100n, WAD / 10n]),
+    maxOpenInterest: pick([10n ** 30n, 10n ** 30n, 500n * UNIT]),
     emaWindowBlocks: pick([1n, 10n, 270n]),
+    emaSampleCapBlocks: pick([1n, 4n, 32n, 2n ** 32n]),
     fundingIntervalBlocks: pick([1n, 20n, 270n]),
     initialMarginRatio: leveraged ? WAD / 5n : (WAD * 150n) / 100n,
-    maintenanceMarginRatio: leveraged ? WAD / 10n : (WAD * 115n) / 100n,
+    maintenanceMarginRatio: leveraged ? WAD / 10n : (WAD * 85n) / 100n,
     liquidationPenaltyRatio: leveraged ? WAD / 50n : WAD / 20n,
     premiumScale: pick([0n, WAD / 10n, WAD / 2n]),
     fundingK: pick([0n, WAD / 8n, 2n * WAD]),
@@ -78,7 +86,7 @@ describe("HashPerp invariants (randomised)", function () {
 
       const signers = (await ethers.getSigners()).slice(0, 6);
       for (const s of signers) await setBalance(s.address, 10n ** 27n);
-      const perp = await deployPerp(paramsFor(seed, rand));
+      const perp = await deployPerp(paramsFor(seed, rand, BigInt(await ethers.provider.getBlockNumber())));
       const p = await paramsOf(perp);
       const address = await perp.getAddress();
       let difficulty = DEFAULT_DIFFICULTY;
@@ -128,8 +136,15 @@ describe("HashPerp invariants (randomised)", function () {
           const margin = (required * BigInt(98 + int(300))) / 100n;
           // Occasionally a band that the next block may or may not fall inside.
           const [min, max] = rand() < 0.1 ? [index, index] : [0n, MAX_UINT];
+          // Usually with the quoted fee and some room on top; sometimes with neither, which fails
+          // unless the balance has it or the fee came in at the quote.
+          const [toLongs, toShorts] = await perp.previewEntryFee(isLong, size);
+          const quote = toLongs + toShorts;
+          const generous = rand() < 0.9;
+          const value = margin + (generous ? quote * 2n : 0n);
+          const maxFee = generous ? MAX_UINT : quote;
           await attempt("open", () =>
-            perp.connect(who).openPosition(isLong, size, margin, min, max, { value: margin }),
+            perp.connect(who).openPosition(isLong, size, margin, min, max, maxFee, { value }),
           );
         },
         async close() {
@@ -137,7 +152,7 @@ describe("HashPerp invariants (randomised)", function () {
           if (open.length === 0) return;
           const view = pick(open);
           const owner = signers.find((s) => s.address === view.position.owner);
-          await attempt("close", () => perp.connect(owner).closePosition(view.id));
+          await attempt("close", () => perp.connect(owner).closePosition(view.id, 0));
         },
         async addMargin() {
           const open = await openPositions();
@@ -231,7 +246,13 @@ describe("HashPerp invariants (randomised)", function () {
           // 4. No position can be paid more than its side holds, and never a negative amount.
           expect(v.closeValue, `${where}: closeValue above pot`).to.be.lte(pot);
           expect(v.closeValue, `${where}: closeValue above equity`).to.be.lte(v.equity > 0n ? v.equity : 0n);
+          expect(v.exitFee, `${where}: exit fee above closeValue`).to.be.lte(v.closeValue);
+          if (v.effectiveSize === 0n) expect(v.exitFee, `${where}: exit fee without exposure`).to.equal(0n);
           expect(v.effectiveSize, `${where}: effective size above size`).to.be.lte(v.position.size);
+          // 6. Margin is measured at the index now, and the view agrees with itself.
+          expect(v.notional, `${where}: notional`).to.equal((v.position.size * market.index) / WAD);
+          expect(v.maintenanceMargin, `${where}: maintenance`).to.equal((v.notional * p.maintenanceMarginRatio) / WAD);
+          expect(v.liquidatable, `${where}: liquidatable`).to.equal(v.equity < v.maintenanceMargin);
         });
         expect(sum.long.size, `${where}: long open interest`).to.equal(market.longOpenInterest);
         expect(sum.short.size, `${where}: short open interest`).to.equal(market.shortOpenInterest);
@@ -257,7 +278,7 @@ describe("HashPerp invariants (randomised)", function () {
       await (await perp.poke()).wait();
       for (const view of await openPositions()) {
         const owner = signers.find((s) => s.address === view.position.owner);
-        await (await perp.connect(owner).closePosition(view.id)).wait();
+        await (await perp.connect(owner).closePosition(view.id, 0)).wait();
       }
       expect(await perp.openPositionCount()).to.equal(0);
       for (const s of signers) {
@@ -278,6 +299,119 @@ describe("HashPerp invariants (randomised)", function () {
       }
       // The run must actually have traded and liquidated, or it proved nothing.
       expect(counts.open || 0, `seed ${seed}: no position was opened`).to.be.gt(5);
+    });
+  }
+});
+
+// Fees are paid for exposure, to whoever gives it up or takes it on. So nothing an account does
+// inside one block, where nothing is carried, can leave it better off: whatever it opens and
+// closes, in whatever order, beside whatever it already holds, it ends the block with no more
+// than if it had done nothing.
+describe("HashPerp: nothing to gain inside a block (randomised)", function () {
+  this.timeout(600_000);
+  const COUNT = RUNS * 2;
+  let losses = 0;
+  let leads = 0;
+
+  after(function () {
+    // The runs must have paid fees and met a lead, or they showed nothing.
+    if (COUNT < 12) return;
+    expect(losses, "runs in which the account paid a fee").to.be.gt(COUNT / 2);
+    expect(leads, "runs with a lead in the block").to.be.gt(COUNT / 2);
+  });
+
+  for (let run = 0; run < COUNT; run++) {
+    const seed = FIRST_SEED + run;
+    it(`leaves an account no better off for what it does in one block (seed ${seed})`, async function () {
+      const rand = mulberry32(seed * 7919);
+      const int = (n) => Math.floor(rand() * n);
+      const pick = (list) => list[int(list.length)];
+      const sized = (lo, hi) => (UNIT * BigInt(Math.floor((lo + rand() * (hi - lo)) * 1e6))) / 1_000_000n;
+
+      const signers = (await ethers.getSigners()).slice(0, 7);
+      for (const s of signers) await setBalance(s.address, 10n ** 27n);
+      const [attacker, keeper, ...others] = signers;
+      const perp = await deployPerp({
+        feeRatio: pick([WAD / 200n, WAD / 100n, WAD / 20n]),
+        emaWindowBlocks: pick([20n, 270n]),
+        emaSampleCapBlocks: pick([1n, 8n, 2n ** 32n]),
+        fundingIntervalBlocks: pick([20n, 6600n]),
+        fundingK: pick([0n, WAD / 8n]),
+      });
+
+      // A market of other people's positions, the account's own among them, and a difficulty
+      // that has left the average behind in one direction or the other.
+      const held = [];
+      const positions = 3 + int(5);
+      for (let i = 0; i < positions; i++) {
+        const own = rand() < 0.3;
+        const index = await perp.getIndex();
+        const size = sized(0.05, 5);
+        const margin = ((size * index) / WAD) * 4n;
+        const opened = await open(perp, own ? attacker : pick(others), rand() < 0.5, size, { margin });
+        if (own) held.push(opened.id);
+        if (rand() < 0.3) await perp.setDifficulty((DEFAULT_DIFFICULTY * BigInt(70 + int(70))) / 100n);
+      }
+      for (let i = int(4); i > 0; i--) await (await perp.connect(keeper).poke()).wait();
+      const moved = (DEFAULT_DIFFICULTY * BigInt(60 + int(90))) / 100n;
+      await perp.setDifficulty(moved);
+      await (await perp.connect(attacker).deposit({ value: 10n ** 24n })).wait();
+
+      const wealth = async () => {
+        let total = await perp.marginBalance(attacker.address);
+        for (const v of await perp.getOpenPositions(0, 1000)) {
+          if (v.position.owner === attacker.address && v.equity > 0n) total += v.equity;
+        }
+        return total;
+      };
+      const inOneBlock = async (sends) => {
+        await network.provider.send("evm_setAutomine", [false]);
+        const txs = [];
+        try {
+          for (const send of sends) txs.push(await send());
+        } finally {
+          await network.provider.send("evm_setAutomine", [true]);
+        }
+        await network.provider.send("evm_mine", []);
+        for (const tx of txs) {
+          const receipt = await ethers.provider.getTransactionReceipt(tx.hash);
+          expect(receipt.status, `seed ${seed}: a transaction of the block failed`).to.equal(1);
+        }
+      };
+      const GAS = { gasLimit: 1_500_000n };
+      const touch = () => perp.connect(keeper).poke(GAS);
+
+      // The block with nothing in it but the keeper's call.
+      const snapshot = await takeSnapshot();
+      await inOneBlock([touch]);
+      const idle = await wealth();
+      const market = await perp.getMarket();
+      if (market.emaDifficulty !== moved) leads++;
+      await snapshot.restore();
+
+      // The same block with the account's calls behind the keeper's.
+      let nextId = await perp.nextPositionId();
+      const closable = [...held];
+      const sends = [touch];
+      const actions = 2 + int(5);
+      for (let i = 0; i < actions; i++) {
+        if (closable.length > 0 && rand() < 0.45) {
+          const id = closable.splice(int(closable.length), 1)[0];
+          sends.push(() => perp.connect(attacker).closePosition(id, 0, GAS));
+        } else {
+          const size = sized(0.05, 8);
+          const margin = (size * market.index * 4n) / WAD;
+          const isLong = rand() < 0.5;
+          sends.push(() => perp.connect(attacker).openPosition(isLong, size, margin, 0, MAX_UINT, MAX_UINT, GAS));
+          closable.push(nextId++);
+        }
+      }
+      await inOneBlock(sends);
+      const busy = await wealth();
+
+      // A wei or two of rounding a position, in the pots' favour and not always in the account's.
+      expect(busy, `seed ${seed}: the account gained ${busy - idle} wei inside a block`).to.be.lte(idle + 20n);
+      if (busy < idle - 1000n) losses++;
     });
   }
 });

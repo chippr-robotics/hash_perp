@@ -23,8 +23,8 @@ export type TxEntry = {
 export type TxCall =
   | { functionName: "deposit"; args: readonly []; value: bigint }
   | { functionName: "withdraw"; args: readonly [bigint] }
-  | { functionName: "openPosition"; args: readonly [boolean, bigint, bigint, bigint, bigint]; value: bigint }
-  | { functionName: "closePosition"; args: readonly [bigint] }
+  | { functionName: "openPosition"; args: readonly [boolean, bigint, bigint, bigint, bigint, bigint]; value: bigint }
+  | { functionName: "closePosition"; args: readonly [bigint, bigint] }
   | { functionName: "addMargin"; args: readonly [bigint, bigint]; value: bigint }
   | { functionName: "removeMargin"; args: readonly [bigint, bigint] }
   | { functionName: "liquidate"; args: readonly [bigint] }

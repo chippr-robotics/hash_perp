@@ -12,14 +12,20 @@ const BASE_PARAMS = Object.freeze({
   eraLength: 5_000_000n,
   unitHashrate: 10n ** 9n,
   emaWindowBlocks: 1n,
+  // No cap on what one sample stands for by default, so that a test can let the average settle
+  // with one call.
+  emaSampleCapBlocks: 2n ** 32n,
   fundingIntervalBlocks: 100n,
   initialMarginRatio: (WAD * 150n) / 100n,
-  maintenanceMarginRatio: (WAD * 115n) / 100n,
+  maintenanceMarginRatio: (WAD * 85n) / 100n,
   liquidationPenaltyRatio: (WAD * 5n) / 100n,
   premiumScale: WAD / 10n,
   fundingK: WAD / 8n,
   fundingCap: WAD / 100n,
   minNotional: 10n ** 15n,
+  // No fee by default, so that tests of everything else see round numbers.
+  feeRatio: 0n,
+  maxOpenInterest: 10n ** 30n,
 });
 
 function params(overrides = {}) {
@@ -80,16 +86,63 @@ function initialMargin(size, index, p) {
   return mulDivUp(notionalOf(size, index), p.initialMarginRatio, WAD);
 }
 
-/** Opens a position with exactly `multiple` (in WAD) times its notional as margin, paid in msg.value. */
+/** Equity below this is liquidatable. Rounded down twice, as the contract does. */
+function maintenanceMargin(size, index, p) {
+  return (((size * index) / WAD) * p.maintenanceMarginRatio) / WAD;
+}
+
+function penaltyOf(size, index, p) {
+  return (((size * index) / WAD) * p.liquidationPenaltyRatio) / WAD;
+}
+
+/** The flat part of the fee on `size` units of exposure at `index`. */
+function entryFee(size, index, p) {
+  return mulDivUp(notionalOf(size, index), p.feeRatio, WAD);
+}
+
+/** (1 - 1/window)^n at 18 decimals, as the contract computes it. */
+function decay(n, window) {
+  let base = WAD - WAD / window;
+  let result = WAD;
+  while (n !== 0n && result !== 0n) {
+    if (n & 1n) result = (result * base) / WAD;
+    base = (base * base) / WAD;
+    n >>= 1n;
+  }
+  return result;
+}
+
+/** The average after `elapsed` blocks at `difficulty`. */
+function nextEma(ema, difficulty, elapsed, window) {
+  if (difficulty === 0n) return ema;
+  const weight = WAD - decay(elapsed, window);
+  return difficulty >= ema ? ema + ((difficulty - ema) * weight) / WAD : ema - ((ema - difficulty) * weight) / WAD;
+}
+
+/** Opens a position, paying its margin and its entry fee in msg.value. */
 async function open(perp, signer, isLong, size, { margin } = {}) {
   // The transaction is mined one block ahead, so price the margin generously and let the
   // remainder stay in the margin balance.
   const index = await perp.getIndex();
-  const locked = margin ?? initialMargin(size, index, await paramsOf(perp)) + 10n ** 12n;
-  const tx = await perp.connect(signer).openPosition(isLong, size, locked, 0n, MAX_UINT, { value: locked });
+  const p = await paramsOf(perp);
+  const locked = margin ?? initialMargin(size, index, p) + 10n ** 12n;
+  // The fee is quoted a block early and can move with the average, so allow a little more. What
+  // is not charged stays in the margin balance.
+  const [toLongs, toShorts] = await perp.previewEntryFee(isLong, size);
+  const value = locked + ((toLongs + toShorts) * 51n) / 50n;
+  const tx = await perp.connect(signer).openPosition(isLong, size, locked, 0n, MAX_UINT, MAX_UINT, { value });
   const receipt = await tx.wait();
   const event = receipt.logs.map((l) => perp.interface.parseLog(l)).find((l) => l && l.name === "PositionOpened");
-  return { id: event.args.id, margin: locked, index: event.args.index, notional: event.args.entryNotional, receipt };
+  return {
+    id: event.args.id,
+    margin: locked,
+    index: event.args.index,
+    notional: event.args.entryNotional,
+    fee: event.args.feeToLongs + event.args.feeToShorts,
+    feeToLongs: event.args.feeToLongs,
+    feeToShorts: event.args.feeToShorts,
+    receipt,
+  };
 }
 
 async function paramsOf(perp) {
@@ -98,6 +151,7 @@ async function paramsOf(perp) {
     eraLength: p.eraLength,
     unitHashrate: p.unitHashrate,
     emaWindowBlocks: p.emaWindowBlocks,
+    emaSampleCapBlocks: p.emaSampleCapBlocks,
     fundingIntervalBlocks: p.fundingIntervalBlocks,
     initialMarginRatio: p.initialMarginRatio,
     maintenanceMarginRatio: p.maintenanceMarginRatio,
@@ -106,6 +160,8 @@ async function paramsOf(perp) {
     fundingK: p.fundingK,
     fundingCap: p.fundingCap,
     minNotional: p.minNotional,
+    feeRatio: p.feeRatio,
+    maxOpenInterest: p.maxOpenInterest,
   };
 }
 
@@ -131,6 +187,11 @@ module.exports = {
   fundingOwed,
   notionalOf,
   initialMargin,
+  maintenanceMargin,
+  penaltyOf,
+  entryFee,
+  decay,
+  nextEma,
   open,
   paramsOf,
   balanceOf,

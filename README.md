@@ -8,23 +8,35 @@ One immutable contract. No owner, no upgrade path, no oracle, no pool, no token.
 computed from two things the EVM already knows: the block height and the block difficulty.
 
 > **Status: testnet research code, unaudited.** The dapp targets the Mordor testnet. Do not use it
-> with funds that matter.
+> with funds that matter. Two adversarial reviews found no way to take or strand funds, and left
+> mechanism findings open, the largest of which lets a trader who reads block times trade ahead of
+> the index. They are listed in [docs/security.md](docs/security.md#reviews).
 
 - Dapp: <https://chippr-robotics.github.io/hash_perp/>
-- Mordor deployment: [`0x57dcA20C28c07184184904E8F94241d285ada396`](https://etc-mordor.blockscout.com/address/0x57dcA20C28c07184184904E8F94241d285ada396#code) (unit: 1 kH/s)
+- Mordor deployment: v0.2.0 is not deployed yet; the dapp shows that state until it is. v0.1.0 was at
+  [`0x57dcA20C28c07184184904E8F94241d285ada396`](https://etc-mordor.blockscout.com/address/0x57dcA20C28c07184184904E8F94241d285ada396#code)
+  ([record](deployments/archive/mordor-v0.1.0.json)); its rules differ, see [docs/security.md](docs/security.md#reviews).
 - Mechanism: [docs/mechanism.md](docs/mechanism.md)
 - Deployment: [docs/deployment.md](docs/deployment.md)
 - Audit pipeline and invariants: [docs/security.md](docs/security.md)
 
-## How it works, in five lines
+## How it works, in six lines
 
 ```
 index   = 86400 × unitHashrate × blockReward(height) / emaDifficulty     coin per unit per day
 matched = min(longOI, shortOI)            only matched size carries exposure; the heavier side is scaled
 skew    = (L − S) / (L + S)               mark = index × (1 + premiumScale × skew)
 rate    = clamp(K × premium, ±cap)        heavier side pays rate × exposed size × index per interval
-equity  = margin + exposed size × Δindex ± funding      liquidatable below 115% of entry notional
+fee     = 0.5% × e × index + e × lead     on the exposure e a trade adds, takes or removes, in and out,
+                                          paid to the positions it is taken from or given to
+equity  = margin + exposed size × Δindex ± funding + fees received
+                                          liquidatable below 85% of notional at the current index
 ```
+
+`Δindex` is measured at a constant block reward, so the 20% step at an era boundary moves nothing
+between the sides. `lead` is how far this block's difficulty has already moved the index beyond its
+average, in the direction that favours the trade: towards an entrant, or against a position that is
+leaving. A trade that changes nobody's exposure pays nothing.
 
 Longs and shorts face each other through two side pots. Every index move and every funding payment
 is a transfer from one pot to the other, capped at what the paying pot holds, so the contract can
@@ -33,18 +45,18 @@ the extent someone has taken the other side.
 
 ## Contract surface
 
-| Call                                                             | Effect                                                                   |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `deposit()` payable, or a plain transfer                         | Credits the sender's margin balance                                      |
-| `withdraw(amount)`                                               | Pays out free margin balance                                             |
-| `openPosition(isLong, size, margin, minIndex, maxIndex)` payable | Opens at the current index if it is inside the band                      |
-| `closePosition(id)`                                              | Settles to the margin balance                                            |
-| `addMargin(id, amount)` payable, `removeMargin(id, amount)`      | Moves margin; removal must leave the initial margin                      |
-| `liquidate(id)`                                                  | Anyone; closes a position below maintenance and pays the caller a bounty |
-| `poke()`                                                         | Anyone; brings the index and funding forward to the current block        |
+| Call                                                                     | Effect                                                                              |
+| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| `deposit()` payable, or a plain transfer                                 | Credits the sender's margin balance                                                 |
+| `withdraw(amount)`                                                       | Pays out free margin balance                                                        |
+| `openPosition(isLong, size, margin, minIndex, maxIndex, maxFee)` payable | Opens at the current index if it is inside the band and the fee is within the limit |
+| `closePosition(id, minPaid)`                                             | Settles to the margin balance less the exit fee, or reverts below `minPaid`         |
+| `addMargin(id, amount)` payable, `removeMargin(id, amount)`              | Moves margin; removal must leave the initial margin                                 |
+| `liquidate(id)`                                                          | Anyone; closes a position below maintenance and pays the caller a bounty            |
+| `poke()`                                                                 | Anyone; brings the index and funding forward to the current block                   |
 
-Views: `getIndex`, `getMark`, `getFundingRate`, `getMarginBalance`, `getPosition`, `previewEquity`,
-`previewPosition`, `getOpenPositions`, `getMarket`, `getParams`.
+Views: `getIndex`, `getMark`, `getFundingRate`, `getMarginBalance`, `previewEntryFee`, `getPosition`,
+`previewEquity`, `previewPosition`, `getOpenPositions`, `getMarket`, `getParams`.
 
 ## Integrating
 
@@ -56,6 +68,16 @@ Views: `getIndex`, `getMark`, `getFundingRate`, `getMarginBalance`, `getPosition
   estimate; the dapp sends `estimate × 1.2 + 150,000` (`frontend/src/lib/gas.ts`).
 - **Pass an index band.** `openPosition` settles at the index of the block that mines it. Size
   margin for `maxIndex` and it cannot fail for margin inside the band.
+- **Bound the fee and the payout.** Fees are set by the block that mines the call. Quote the entry
+  fee with `previewEntryFee`, pass a `maxFee` a little above the quote, and send or hold the margin
+  plus that limit; what is not charged stays in the margin balance. For a close, `previewPosition`
+  gives `closeValue` and `exitFee`; pass a `minPaid` a little below `closeValue − exitFee`. What a
+  close pays depends on the index, the difficulty, the match and the side's pot in that block.
+- **Poke.** One call moves the average by at most `emaSampleCapBlocks` (32) blocks' worth. A
+  keeper that calls `poke()` at least that often keeps the index current; a market left untouched
+  has a stale index, and trades against it pay the lead.
+- **Margin follows the index.** Maintenance is 85% of `size × index` now, not at entry. A position
+  that is not fully matched can fall below it as the index rises; watch `previewPosition`.
 - **Views describe the latest block.** A transaction mined later accrues at least one more block.
 
 ## Repository
