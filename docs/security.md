@@ -141,11 +141,54 @@ short, for a notice of 6,600 blocks:
 - Whoever executes a due request can pick the block. Picking the best of the next 100 with
   hindsight is worth 0.52% of notional on average, the best of 8 is worth 0.11%.
 
-These are a model's figures. They have not been checked against the chain's own headers: block
-times on ETC are not exactly Poisson, and hashrate moves in ways the model only samples. The same
-statistics from mainnet and Mordor headers have been asked for and are not in this document yet.
-`test/HashPerp.review.test.js` replays the attack the notice answers through the contract itself,
-at ETC's parameters, on the rule's expected path.
+These are a model's figures. `test/HashPerp.review.test.js` replays the attack the notice answers
+through the contract itself, at ETC's parameters, on the rule's expected path.
+
+### Against the chain
+
+The same statistics were taken from 200,001 consecutive headers of each chain, about 31 days,
+ending 23 December 2026 (ETC blocks 25,783,750 to 25,983,750; Mordor 17,452,265 to 17,652,265).
+
+**ETC: the rule is modelled correctly, and hashrate moves more than the model's noise.** The
+equilibrium block time is 13.5 s (model 13.45 s). Difficulty never moved by less than −44/2048
+or more than +2/2048 in a block, and no block took 900 s (the longest gap was 411 s). The
+standard deviation of difficulty's move over W blocks:
+
+| W blocks                  | 1     | 8     | 32    | 100   | 270   | 1,000 | 1,640 | 3,300 | 6,600 |
+| ------------------------- | ----- | ----- | ----- | ----- | ----- | ----- | ----- | ----- | ----- |
+| Model, no hashrate change | 0.07% | 0.20% | 0.41% | 0.72% | 1.14% | 1.97% | 2.29% | 2.60% | 2.62% |
+| ETC headers               | 0.07% | 0.21% | 0.45% | 0.86% | 1.59% | 3.55% | 4.33% | 4.82% | 3.64% |
+
+Up to 32 blocks the two agree, which is the rule and its noise. Beyond that the chain carries
+real changes of hashrate, about twice the model's noise at a thousand blocks and more. Over a
+notice of 6,600 blocks the index moved by between −12% and +16% in the month (99% of moves within
+−9% and +11%), against a rise of 35% that takes a short at the minimum to its maintenance margin
+and 100% to close-out.
+
+**What a notice leaves.** The correlation between difficulty's move over the last 1,640 blocks
+and its move over the 6,600 blocks that begin a notice later is −0.09. A month holds about
+thirty independent windows of that length, so this is not distinguishable from nothing, and it is
+not evidence of nothing either.
+
+**Open: a daily cycle.** The chain's figure is larger at 3,300 blocks than at 6,600, which a
+series without a cycle does not do. It reads as hashrate rising and falling over the day, worth
+roughly 2% of difficulty either way. If so it is known more than a notice ahead, the notice
+does nothing about it, and a position opened at the low of the index and closed a day and a half
+later at the high collects it from whoever is matched against it (the limitation below on events
+public more than a notice ahead). The measurements that would size it (difficulty by hour of the
+day, and the gain of a position by the hour it opens) have been asked for. Until they are in,
+treat the ETC parameters as a draft.
+
+**The limit.** At the last block of the sample difficulty was 2.09e15 and the reward 1.6384, so
+one GH/s earned 0.0678 coin a day and network hashrate was about 155 TH/s. The draft limit of
+10,000 units a side is 6.5% of that hashrate, 678 coin of notional, 414 block rewards.
+
+**Mordor is not ETC.** In the same month Mordor's difficulty fell by a factor of 200 and rose by
+a factor of 81 inside 6,600 blocks, 46 blocks took more than 900 s, and the rule's largest fall
+of 99/2048 occurred 46 times: what one mining machine joining and leaving the network does.
+Every line a position has can be crossed there in minutes by whoever controls such a machine. A
+market on Mordor tests that the contract works. It says nothing about prices or about anyone's
+safety.
 
 ## Trust assumptions
 
@@ -160,8 +203,9 @@ at ETC's parameters, on the rule's expected path.
   second case. Nothing in the contract prevents this. What bounds it is `maxOpenInterest`: the
   attack pays only on a notional above roughly 1,500 block rewards if the paused hashrate earns
   nothing meanwhile, and proportionally less if it can earn elsewhere. A side's limit, in block
-  rewards, is `86400 × unitHashrate × maxOpenInterest / difficulty`; the draft limit for ETC is of
-  the order of a few hundred at recent difficulty (not checked against the chain here). The limit
+  rewards, is `86400 × unitHashrate × maxOpenInterest / difficulty`; the draft limit for ETC was
+  414 block rewards at block 25,983,750, where the gain from an 8.2% move is at most 56 coin
+  against about 200 coin of revenue given up. The limit
   has to be set with this in mind and kept well below the break-even. A block producer can also
   move its own block's difficulty by one or two 2048ths through the timestamp, 0.05% to 0.1% of
   the index, and orders the transactions in its block. With thin network hashrate (Mordor) all of
@@ -275,8 +319,10 @@ are not evidence that the mechanism is safe to put money behind, and they do not
 someone who did not write it. Before a deployment that holds funds of value:
 
 1. **An independent audit.** Everything here was written and checked by the same author.
-2. **The model checked against the chain.** The notice is sized on a model of the difficulty
-   rule. The same statistics from mainnet headers should confirm it or resize the notice.
+2. **The daily cycle measured.** A month of headers confirms the model of the rule and shows
+   more hashrate movement than the model has, including what looks like a daily cycle (see the
+   assumptions above). Its size decides whether funding and the skew are enough to price it. A
+   longer sample is also needed before the correlation a notice leaves can be called zero.
 3. **A capped launch.** The contract has no owner and no pause. `maxOpenInterest` bounds each
    side's open interest for the life of a deployment; the draft value for ETC is a placeholder to
    be set against what a first deployment should be allowed to hold. Raising it is a new
