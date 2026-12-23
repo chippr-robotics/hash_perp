@@ -167,10 +167,12 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix frontend
-      - name: Audit what ships to the browser
-        run: npm audit --omit=dev --audit-level=high --prefix frontend
+      - name: Audit the dapp's dependencies, build tools included
+        run: npm audit --audit-level=high --prefix frontend
+      # Needs the repository's dependency graph (Settings > Advanced Security). Once that is on,
+      # set the repository variable DEPENDENCY_REVIEW to "true" to make this a gate.
       - name: Review dependency changes
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && vars.DEPENDENCY_REVIEW == 'true'
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high

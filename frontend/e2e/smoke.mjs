@@ -139,6 +139,17 @@ async function waitForText(locator, pattern, what) {
   }
 }
 
+/** Wait until the element shows text other than `before`. */
+async function waitForChange(locator, before, what) {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const text = (await locator.first().innerText().catch(() => "")) ?? "";
+    if (text !== "" && text !== before) return text;
+    if (Date.now() > deadline) throw new Error(`${what}: still "${before}"`);
+    await locator.page().waitForTimeout(300);
+  }
+}
+
 async function shot(page, name) {
   if (!SHOTS_DIR) return;
   mkdirSync(SHOTS_DIR, { recursive: true });
@@ -230,7 +241,7 @@ async function main() {
     await liquidate.click();
     await confirmed(page, "Liquidate #2");
     await shortRow.waitFor({ state: "detached", timeout: 30_000 });
-    const after = await waitForText(page.getByTestId("margin-balance"), new RegExp(`^(?!${before.replace(/[.]/g, "\\.")})\\d`), "margin balance after the bounty");
+    const after = await waitForChange(page.getByTestId("margin-balance"), before, "margin balance after the bounty");
     if (parseFloat(after) <= parseFloat(before)) throw new Error(`no bounty credited: ${before} → ${after}`);
     ok(`liquidates the short and is credited the bounty (${before} → ${after})`);
 

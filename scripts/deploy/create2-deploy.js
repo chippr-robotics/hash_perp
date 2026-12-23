@@ -119,10 +119,20 @@ async function main() {
   return record(p, params, paramsName, receipt);
 }
 
+/** The parsed file, or undefined if it does not exist. */
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 function record(p, params, paramsName, receipt) {
   const { network, config } = hre;
   const file = path.join(root, "deployments", `${network.name}.json`);
-  const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  const previous = readJson(file) ?? {};
   const sameAddress = previous.address === p.address;
   const compiler = config.solidity.compilers[0];
   const deployment = {

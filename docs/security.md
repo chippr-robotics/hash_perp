@@ -8,25 +8,35 @@ the contract assumes, and what it knowingly does not protect against.
 Every pull request and every push to `main` runs the following. Each gate fails the build; none is
 advisory.
 
-| Gate                                   | Tool                                               | Fails on                                                    |
-| -------------------------------------- | -------------------------------------------------- | ----------------------------------------------------------- |
-| Solidity lint                          | solhint                                            | any warning                                                 |
-| Script lint, formatting                | eslint, prettier                                   | any finding                                                 |
-| Unit, real-opcode and deployment tests | Hardhat                                            | any failure                                                 |
-| Randomised stateful invariants         | Hardhat, 12 seeds × 200 actions                    | any violated invariant                                      |
-| Coverage                               | solidity-coverage                                  | below 100% lines, statements, functions; below 98% branches |
-| Static analysis                        | Slither 0.11.6                                     | any finding, informational included                         |
-| Stateful fuzzing                       | Medusa 1.5.1, 150,000 calls                        | any failed property or assertion                            |
-| Contract size                          | EIP-170 check                                      | runtime bytecode over 24,576 bytes                          |
-| Generated ABI                          | diff                                               | frontend ABI out of date                                    |
-| Frontend                               | eslint, tsc, vitest, production build              | any failure                                                 |
-| End to end                             | Playwright against a local chain                   | any failed step                                             |
-| Secrets                                | gitleaks, full history                             | any finding                                                 |
-| Dependencies                           | `npm audit` on shipped packages, dependency review | high severity                                               |
-| JavaScript and TypeScript analysis     | CodeQL, security-extended                          | any alert (reported to code scanning)                       |
+| Gate                                   | Tool                                             | Fails on                                                    |
+| -------------------------------------- | ------------------------------------------------ | ----------------------------------------------------------- |
+| Solidity lint                          | solhint                                          | any warning                                                 |
+| Script lint, formatting                | eslint, prettier                                 | any finding                                                 |
+| Unit, real-opcode and deployment tests | Hardhat                                          | any failure                                                 |
+| Randomised stateful invariants         | Hardhat, 12 seeds × 200 actions                  | any violated invariant                                      |
+| Coverage                               | solidity-coverage                                | below 100% lines, statements, functions; below 98% branches |
+| Static analysis                        | Slither 0.11.6                                   | any finding, informational included                         |
+| Stateful fuzzing                       | Medusa 1.5.1, 150,000 calls                      | any failed property or assertion                            |
+| Contract size                          | EIP-170 check                                    | runtime bytecode over 24,576 bytes                          |
+| Generated ABI                          | diff                                             | frontend ABI out of date                                    |
+| Frontend                               | eslint, tsc, vitest, production build            | any failure                                                 |
+| End to end                             | Playwright against a local chain                 | any failed step                                             |
+| Secrets                                | gitleaks, full history                           | any finding                                                 |
+| Dependencies                           | `npm audit` on the dapp's whole tree             | high severity                                               |
+| Dependency changes                     | dependency review (off until enabled, see below) | high severity introduced by a pull request                  |
+| JavaScript and TypeScript analysis     | CodeQL, security-extended                        | any alert (reported to code scanning)                       |
 
 A nightly workflow (`torture-test.yml`) runs a five-million-call Medusa campaign and 150 invariant
 seeds of 400 actions from a seed that changes every night.
+
+Two things the pipeline does not gate, and why:
+
+- **Dependency review** needs GitHub's dependency graph, which is a repository setting. Turn the
+  graph on under Settings → Advanced Security, then set the repository variable
+  `DEPENDENCY_REVIEW` to `true`; the step is skipped until then.
+- **`npm audit` on the contract tooling.** Hardhat 2's toolchain carries known advisories in
+  development-only transitive packages (`tmp` through `solc`, `ws` through ethers v5). None of it
+  is deployed or shipped to a browser. The dapp's tree, which is, audits clean and is gated.
 
 Tools are pinned: npm packages by exact version and lockfile, actions by commit, downloaded
 binaries by SHA-256.
