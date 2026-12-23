@@ -33,6 +33,7 @@ contract HashPerpFuzz {
     uint256 internal constant ACTORS = 4;
     uint256 internal constant MIN_DIFFICULTY = 1e9;
     uint256 internal constant MAX_DIFFICULTY = 1e22;
+    uint256 internal constant BOUNTY = 1e15;
 
     HashPerpHarness public immutable PERP;
     FuzzActor[ACTORS] internal _actors;
@@ -45,8 +46,8 @@ contract HashPerpFuzz {
             HashPerp.Params({
                 eraLength: 5_000_000,
                 unitHashrate: 1e9,
-                emaWindowBlocks: 20,
-                emaSampleCapBlocks: 5,
+                // Well under the fuzzer's largest gap between blocks, so that requests fall due.
+                noticeBlocks: 40,
                 fundingIntervalBlocks: 50,
                 initialMarginRatio: 0.2e18,
                 maintenanceMarginRatio: 0.1e18,
@@ -55,8 +56,8 @@ contract HashPerpFuzz {
                 fundingK: 0.5e18,
                 fundingCap: 0.05e18,
                 minNotional: 1e12,
-                feeRatio: 0.005e18,
-                maxOpenInterest: 1e30
+                maxOpenInterest: 1e30,
+                executionBounty: BOUNTY
             })
         );
         for (uint256 i = 0; i < ACTORS; ++i) {
@@ -92,52 +93,105 @@ contract HashPerpFuzz {
         assert(PERP.marginBalance(address(actor)) == balance - value);
     }
 
-    function open(uint8 actorSeed, bool isLong, uint256 notionalSeed, uint256 marginSeed) external {
+    function request(uint8 actorSeed, bool isLong, uint256 notionalSeed, uint256 marginSeed) external {
         uint256 index = PERP.getIndex();
         if (index == 0) return;
         uint256 size = (_bound(notionalSeed, 0.001 ether, 50 ether) * WAD) / index;
         if (size < PERP.MIN_SIZE()) return;
         // 100% to 500% of the initial requirement, plus a wei for rounding.
-        uint256 required = (((size * index) / WAD + 1) * PERP.INITIAL_MARGIN_RATIO()) / WAD + 1;
-        uint256 margin = (required * _bound(marginSeed, 100, 500)) / 100;
-        uint256 count = PERP.openPositionCount();
-        bool ok = _open(_actor(actorSeed), isLong, size, margin);
-        // The index cannot move between the view above and the call: both run in this block. A
-        // fully margined open inside the caps must succeed.
-        assert(ok);
-        assert(PERP.openPositionCount() == count + 1);
+        uint256 margin = (((size * index) / WAD + 1) * PERP.INITIAL_MARGIN_RATIO()) / WAD + 1;
+        margin = (margin * _bound(marginSeed, 100, 500)) / 100;
+        _request(_actor(actorSeed), isLong, size, margin);
     }
 
-    function _open(FuzzActor actor, bool isLong, uint256 size, uint256 margin) internal returns (bool ok) {
-        // The fee quoted in this block is the fee charged in this block.
-        (uint256 toLongs, uint256 toShorts) = PERP.previewEntryFee(isLong, size);
-        uint256 fee = toLongs + toShorts;
-        uint256 before = PERP.marginBalance(address(actor));
-        (ok, ) = actor.forward{value: margin + fee}(
-            abi.encodeCall(HashPerp.openPosition, (isLong, size, margin, 0, type(uint256).max, fee)),
-            margin + fee
+    function _request(FuzzActor actor, bool isLong, uint256 size, uint256 margin) internal {
+        uint256 id = PERP.nextPositionId();
+        uint256 pendingBefore = PERP.pendingMargin();
+        uint256 due = PERP.dueRequests();
+        uint256 executed = due < PERP.REQUESTS_PER_CALL() ? due : PERP.REQUESTS_PER_CALL();
+        // What the queue should hold and the actor should at least have afterwards.
+        uint256 queued = PERP.queuedRequests() - executed + 1;
+        uint256 balance = PERP.marginBalance(address(actor)) + executed * BOUNTY;
+        (bool ok, ) = actor.forward{value: margin + BOUNTY}(
+            abi.encodeCall(HashPerp.requestOpen, (isLong, size, margin)),
+            margin + BOUNTY
         );
-        if (ok) assert(PERP.marginBalance(address(actor)) == before);
+        // The index cannot move between the caller's view and the call: both run in this block.
+        // A fully margined request inside the caps must succeed.
+        assert(ok);
+        HashPerp.Position memory p = PERP.getPosition(id);
+        assert(!p.active && p.owner == address(actor) && p.size == size && p.margin == margin);
+        assert(p.activeFromBlock == block.number + PERP.NOTICE_BLOCKS());
+        // The call executed what was due, up to its limit, and was paid for it. A close among
+        // them may have paid the actor as well.
+        assert(PERP.queuedRequests() == queued);
+        assert(PERP.marginBalance(address(actor)) >= balance);
+        // Nothing but the request added to the margin that is waiting.
+        assert(PERP.pendingMargin() <= pendingBefore + margin);
     }
 
-    function close(uint256 positionSeed) external {
+    function requestClose(uint256 positionSeed, bool flush) external {
+        // With the queue emptied first, the outcome is known exactly. Without, the call executes
+        // up to two requests on its way, as it would on a chain.
+        if (flush) PERP.poke(type(uint256).max);
         (bool found, HashPerp.PositionView memory v) = _pick(positionSeed);
         if (!found) return;
-        uint256 before = PERP.marginBalance(v.position.owner);
-        (bool ok, bytes memory result) = FuzzActor(payable(v.position.owner)).forward(
-            abi.encodeCall(HashPerp.closePosition, (v.id, v.closeValue - v.exitFee)),
-            0
+        uint256 queuedBefore = PERP.queuedRequests();
+        (bool ok, ) = FuzzActor(payable(v.position.owner)).forward{value: BOUNTY}(
+            abi.encodeCall(HashPerp.requestClose, (v.id)),
+            BOUNTY
         );
-        // An owner can always close, whatever the position is worth, and is paid the previewed
-        // value less the previewed fee.
-        assert(ok);
-        uint256 paid = abi.decode(result, (uint256));
-        assert(v.exitFee <= v.closeValue);
-        assert(paid == v.closeValue - v.exitFee);
-        assert(PERP.marginBalance(v.position.owner) == before + paid);
+        if (flush) {
+            // An owner can always ask to close an active position, once.
+            assert(ok == (v.position.active && v.position.closeFromBlock == 0));
+            if (ok) assert(PERP.queuedRequests() == queuedBefore + 1);
+        }
+        if (ok) {
+            HashPerp.Position memory p = PERP.getPosition(v.id);
+            // Still there, still exposed, and due a notice from now.
+            assert(p.active && p.closeFromBlock == block.number + PERP.NOTICE_BLOCKS());
+        }
+    }
+
+    /// @dev Executes the oldest request, if it is due, and checks what it did.
+    function executeNext() external {
+        if (PERP.dueRequests() == 0) return;
+        HashPerp.Request memory r = PERP.getRequests(0, 1)[0];
+        uint256 keeperBefore = PERP.marginBalance(address(this));
+        if (!r.isClose) {
+            HashPerp.PositionView memory v = PERP.previewPosition(r.positionId);
+            HashPerp.MarketView memory m = PERP.getMarket();
+            PERP.poke(1);
+            HashPerp.PositionView memory opened = PERP.previewPosition(r.positionId);
+            // Active with its margin, no more and no less, and the side has grown by its size.
+            assert(opened.position.active && opened.equity == int256(uint256(v.position.margin)));
+            HashPerp.MarketView memory after_ = PERP.getMarket();
+            assert(after_.pendingMargin == m.pendingMargin - v.position.margin);
+            if (v.position.isLong) {
+                assert(after_.longOpenInterest == m.longOpenInterest + v.position.size);
+                assert(after_.longPot == m.longPot + v.position.margin);
+            } else {
+                assert(after_.shortOpenInterest == m.shortOpenInterest + v.position.size);
+                assert(after_.shortPot == m.shortPot + v.position.margin);
+            }
+        } else {
+            // A position liquidated while its close waited is gone; the request is cleared.
+            try PERP.previewPosition(r.positionId) returns (HashPerp.PositionView memory v) {
+                uint256 ownerBefore = PERP.marginBalance(v.position.owner);
+                uint256 count = PERP.positionCount();
+                PERP.poke(1);
+                // The owner is paid the value previewed in this block, and the position is gone.
+                assert(PERP.marginBalance(v.position.owner) == ownerBefore + v.closeValue);
+                assert(PERP.positionCount() == count - 1);
+            } catch {
+                PERP.poke(1);
+            }
+        }
+        assert(PERP.marginBalance(address(this)) == keeperBefore + BOUNTY);
     }
 
     function addMargin(uint256 positionSeed, uint96 amount) external {
+        PERP.poke(type(uint256).max);
         (bool found, HashPerp.PositionView memory v) = _pick(positionSeed);
         if (!found) return;
         uint256 value = _bound(amount, 1, 100 ether);
@@ -145,11 +199,13 @@ contract HashPerpFuzz {
             abi.encodeCall(HashPerp.addMargin, (v.id, value)),
             value
         );
+        // Margin can be added to any position, active or waiting.
         assert(ok);
         assert(PERP.previewEquity(v.id) == v.equity + int256(value));
     }
 
     function removeMargin(uint256 positionSeed, uint256 amount) external {
+        PERP.poke(type(uint256).max);
         (bool found, HashPerp.PositionView memory v) = _pick(positionSeed);
         if (!found) return;
         uint256 value = _bound(amount, 1, uint256(v.position.margin));
@@ -158,30 +214,33 @@ contract HashPerpFuzz {
             0
         );
         if (ok) {
-            // Whatever is taken out leaves the position at or above the initial requirement.
+            // Only from an active position, and whatever is taken out leaves it at or above the
+            // initial requirement.
+            assert(v.position.active);
             int256 required = int256((v.notional * PERP.INITIAL_MARGIN_RATIO()) / WAD);
             assert(PERP.previewEquity(v.id) >= required);
         }
     }
 
     function liquidate(uint8 actorSeed, uint256 positionSeed) external {
+        PERP.poke(type(uint256).max);
         (bool found, HashPerp.PositionView memory v) = _pick(positionSeed);
         if (!found) return;
         FuzzActor keeper = _actor(actorSeed);
         uint256 ownerBefore = PERP.marginBalance(v.position.owner);
         uint256 keeperBefore = PERP.marginBalance(address(keeper));
         (bool ok, bytes memory result) = keeper.forward(abi.encodeCall(HashPerp.liquidate, (v.id)), 0);
-        // Liquidation succeeds exactly when the view says the position is liquidatable.
+        // Liquidation succeeds exactly when the view says the position is liquidatable, which it
+        // never says of a position that is waiting.
         assert(ok == v.liquidatable);
         if (!ok) return;
+        assert(v.position.active);
         uint256 bounty = abi.decode(result, (uint256));
         // The bounty is the penalty where the position or its side's pot can pay it, and never
-        // more. The position pays first, then the exit fee a close would pay as far as there is
-        // anything left; its owner keeps the rest.
+        // more. The position pays first and its owner keeps the rest.
         uint256 penalty = (v.notional * PERP.LIQUIDATION_PENALTY_RATIO()) / WAD;
         uint256 fromPosition = v.closeValue < penalty ? v.closeValue : penalty;
         uint256 returned = v.closeValue - fromPosition;
-        returned -= v.exitFee < returned ? v.exitFee : returned;
         assert(bounty <= penalty);
         assert(bounty >= fromPosition);
         if (v.position.owner == address(keeper)) {
@@ -190,6 +249,15 @@ contract HashPerpFuzz {
             assert(PERP.marginBalance(address(keeper)) == keeperBefore + bounty);
             assert(PERP.marginBalance(v.position.owner) == ownerBefore + returned);
         }
+    }
+
+    /// @dev Liquidates without emptying the queue first, as a keeper on a chain would.
+    function liquidateBehindQueue(uint8 actorSeed, uint256 positionSeed) external {
+        (bool found, HashPerp.PositionView memory v) = _pick(positionSeed);
+        if (!found) return;
+        (bool ok, ) = _actor(actorSeed).forward(abi.encodeCall(HashPerp.liquidate, (v.id)), 0);
+        // Requests executed on the way can close the position, never make a healthy one fail.
+        if (ok) assert(v.position.active);
     }
 
     /// @dev Moves difficulty by a factor between 0.5x and 2x, with an occasional 10x shock.
@@ -202,19 +270,27 @@ contract HashPerpFuzz {
         PERP.setDifficulty(next);
     }
 
-    function poke() external {
-        PERP.poke();
+    function poke(uint8 max) external {
+        uint256 due = PERP.dueRequests();
+        uint256 before = PERP.marginBalance(address(this));
+        (, uint256 executed) = PERP.poke(max);
+        // As many as were due, up to what the caller allowed, each paid for.
+        assert(executed == (due < max ? due : max));
+        assert(PERP.marginBalance(address(this)) == before + executed * BOUNTY);
     }
 
     // ---------------------------------------------------------------------------------------------
     // Properties
     // ---------------------------------------------------------------------------------------------
 
-    /// @notice Every wei the market holds is a margin balance or sits in a pot.
+    /// @notice Every wei the market holds is a margin balance, sits in a pot, is the margin of a
+    ///         position that is waiting, or is the bounty of a request that is waiting.
     function property_balance_equals_liabilities() external view returns (bool) {
         HashPerp.Side memory long = PERP.longSide();
         HashPerp.Side memory short = PERP.shortSide();
-        return address(PERP).balance == PERP.totalMarginBalance() + long.pot + short.pot;
+        return
+            address(PERP).balance ==
+            PERP.totalMarginBalance() + long.pot + short.pot + PERP.pendingMargin() + PERP.queuedRequests() * BOUNTY;
     }
 
     /// @notice Accrual only moves wei between the two pots.
@@ -232,42 +308,83 @@ contract HashPerpFuzz {
         return sum == PERP.totalMarginBalance();
     }
 
-    /// @notice Open interest is the sum of position sizes, a side's positions are together worth
-    ///         no more than its pot, and no position can be paid more than the pot or its equity.
+    /// @notice Open interest is the sum of the sizes of the active positions and what is waiting
+    ///         the sum of the rest, a side's positions are together worth no more than its pot,
+    ///         and no position can be paid more than the pot or its equity.
     function property_pots_cover_positions() external view returns (bool) {
         HashPerp.MarketView memory m = PERP.getMarket();
-        HashPerp.PositionView[] memory views = PERP.getOpenPositions(0, type(uint256).max);
-        if (views.length != m.openPositionCount) return false;
+        HashPerp.PositionView[] memory views = PERP.getPositions(0, type(uint256).max);
+        if (views.length != m.positionCount) return false;
 
-        uint256 longSize;
-        uint256 shortSize;
+        uint256[4] memory size; // long, short, long waiting, short waiting
         int256 longEquity;
         int256 shortEquity;
+        uint256 waitingMargin;
         for (uint256 i = 0; i < views.length; ++i) {
             HashPerp.PositionView memory v = views[i];
             if (v.position.listIndex != i) return false;
+            if (!v.position.active) {
+                // Worth its margin, exposed to nothing, not to be liquidated.
+                if (v.equity != int256(uint256(v.position.margin)) || v.effectiveSize != 0 || v.liquidatable) {
+                    return false;
+                }
+                size[v.position.isLong ? 2 : 3] += v.position.size;
+                waitingMargin += v.position.margin;
+                continue;
+            }
             uint256 pot = v.position.isLong ? m.longPot : m.shortPot;
             if (v.closeValue > pot) return false;
             if (v.equity <= 0 ? v.closeValue != 0 : v.closeValue > uint256(v.equity)) return false;
             if (v.effectiveSize > v.position.size) return false;
             if (v.position.isLong) {
-                longSize += v.position.size;
+                size[0] += v.position.size;
                 longEquity += v.equity;
             } else {
-                shortSize += v.position.size;
+                size[1] += v.position.size;
                 shortEquity += v.equity;
             }
         }
         return
-            longSize == m.longOpenInterest &&
-            shortSize == m.shortOpenInterest &&
+            size[0] == m.longOpenInterest &&
+            size[1] == m.shortOpenInterest &&
+            size[2] == m.longPending &&
+            size[3] == m.shortPending &&
+            waitingMargin == m.pendingMargin &&
             longEquity <= int256(m.longPot) &&
             shortEquity <= int256(m.shortPot);
     }
 
-    /// @notice The market can always be brought forward. A revert here would freeze every position.
+    /// @notice The queue is in the order its requests fall due, those that are due are counted,
+    ///         and each position that is waiting has exactly one request to make it active.
+    function property_queue_is_ordered() external view returns (bool) {
+        HashPerp.Request[] memory queue = PERP.getRequests(0, type(uint256).max);
+        if (queue.length != PERP.queuedRequests()) return false;
+        uint256 due;
+        uint256 opening;
+        for (uint256 i = 0; i < queue.length; ++i) {
+            if (i != 0 && queue[i].executableFromBlock < queue[i - 1].executableFromBlock) return false;
+            if (queue[i].executableFromBlock > block.number + PERP.NOTICE_BLOCKS()) return false;
+            if (queue[i].executableFromBlock <= block.number) ++due;
+            if (!queue[i].isClose) {
+                ++opening;
+                HashPerp.Position memory p = PERP.getPosition(queue[i].positionId);
+                if (p.active || p.activeFromBlock != queue[i].executableFromBlock) return false;
+            }
+        }
+        if (due != PERP.dueRequests()) return false;
+
+        uint256 waiting;
+        HashPerp.PositionView[] memory views = PERP.getPositions(0, type(uint256).max);
+        for (uint256 i = 0; i < views.length; ++i) {
+            if (!views[i].position.active) ++waiting;
+        }
+        return waiting == opening;
+    }
+
+    /// @notice The market can always be brought forward and its whole queue executed. A revert
+    ///         here would freeze every position.
     function property_poke_never_reverts() external returns (bool) {
-        try PERP.poke() {
+        try PERP.poke(type(uint256).max) {
             return true;
         } catch {
             return false;
@@ -297,9 +414,9 @@ contract HashPerpFuzz {
     }
 
     function _pick(uint256 seed) internal view returns (bool found, HashPerp.PositionView memory v) {
-        uint256 count = PERP.openPositionCount();
+        uint256 count = PERP.positionCount();
         if (count == 0) return (false, v);
-        return (true, PERP.getOpenPositions(seed % count, 1)[0]);
+        return (true, PERP.getPositions(seed % count, 1)[0]);
     }
 
     function _bound(uint256 value, uint256 low, uint256 high) internal pure returns (uint256) {

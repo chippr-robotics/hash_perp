@@ -12,9 +12,13 @@ import {Hashprice} from "./libraries/Hashprice.sol";
 ///
 /// @dev Mechanism (see docs/mechanism.md for the derivations):
 ///
-///  Index. `index = 86400 * unitHashrate * blockReward(height) / emaDifficulty`, in wei per unit of
-///  hashrate per day. `blockReward` is the ECIP-1017 schedule. `emaDifficulty` is an exponential
-///  moving average of the DIFFICULTY opcode, sampled whenever the contract is touched.
+///  Index. `index = 86400 * unitHashrate * blockReward(height) / difficulty`, in wei per unit of
+///  hashrate per day: what a unit of hashrate earns at this block's difficulty. `blockReward` is
+///  the ECIP-1017 schedule and `difficulty` is the DIFFICULTY opcode of the block that reads it.
+///  ETC's difficulty rule moves difficulty by whole 2048ths from one block to the next: up by
+///  at most two, and down by one for every nine seconds the block is late, at most 99 after
+///  fifteen minutes without a block. The block's own value therefore needs no smoothing and is
+///  never out of date.
 ///
 ///  Settlement follows difficulty only. At an era boundary the reward, and with it the index,
 ///  falls by a fifth in one block. That step is known years ahead, so it is left out of profit
@@ -25,19 +29,20 @@ import {Hashprice} from "./libraries/Hashprice.sol";
 ///  scaled down pro rata. Every index move is therefore a transfer from one pot to the other and
 ///  the contract cannot owe more than it holds.
 ///
+///  Notice. Nothing is opened or closed at the index of the block that asks. Difficulty follows
+///  hashrate over hours, so the direction of the index is partly public before it moves, and a
+///  trade at the current index would be a trade on that. A position is requested, and becomes
+///  active `noticeBlocks` later at the index of that time; a close is requested, and happens
+///  `noticeBlocks` later at the index of that time. Requests are binding and are executed first
+///  in, first out, by whoever touches the contract once they are due, for a bounty the requester
+///  paid. The requester does not choose the block; whoever executes first does, and the bounty
+///  is there so that somebody executes as soon as a request is due.
+///
 ///  Funding. The synthetic mark is `index * (1 + premiumScale * skew)`, `skew = (L - S) / (L + S)`.
 ///  The heavier side pays `rate * effectiveSize * index` per funding interval and the lighter side
 ///  receives it: like profit and loss, funding accrues on the matched size only, so nobody pays
-///  for exposure they do not have. Skew is what prices a scarce counterparty.
-///
-///  Fees. Whoever changes the match pays those it changes it for, on the exposure concerned and
-///  not on nominal size. An entry pays the other side for the exposure it adds to the match and
-///  its own side for the share of the match it takes from the positions already there. An exit
-///  pays the other side for the exposure it removes and its own side for the exposure it leaves
-///  them with: what it was paid for taking on. Each pays a flat fraction of that notional,
-///  and the lead: the average lags difficulty, so the direction of the index is partly known in
-///  advance, and whoever would gain from that move by entering, or escape it by leaving, pays it,
-///  measured from this block's difficulty. The contract keeps nothing.
+///  for exposure they do not have. Skew is what prices a scarce counterparty. There is no other
+///  fee between positions, and the contract keeps nothing.
 ///
 ///  Solvency. A pot can never go negative: a transfer out of a pot is capped at the pot, and a
 ///  position leaving a side is paid at most what the side holds. A position that leaves with
@@ -60,12 +65,8 @@ contract HashPerp is ReentrancyGuard {
         uint256 eraLength;
         /// Hashes per second in one contract unit: 1e9 for GH/s, 1e6 for MH/s.
         uint256 unitHashrate;
-        /// Smoothing window of the difficulty moving average, in blocks.
-        uint256 emaWindowBlocks;
-        /// Most blocks one sample of difficulty can stand for. A sample is evidence about its
-        /// own block: after a longer gap the average is left behind rather than handed to the
-        /// caller's block.
-        uint256 emaSampleCapBlocks;
+        /// Blocks between a request to open or close and the earliest block it is executed in.
+        uint256 noticeBlocks;
         /// Length of one funding interval, in blocks.
         uint256 fundingIntervalBlocks;
         /// Equity required to open, and to remain after removing margin, as a fraction of notional.
@@ -83,17 +84,19 @@ contract HashPerp is ReentrancyGuard {
         uint256 fundingCap;
         /// Smallest entry notional of a position, in wei.
         uint256 minNotional;
-        /// Flat part of the fee, as a fraction of the notional of the exposure an entry adds or
-        /// takes and an exit removes. At most 10%.
-        uint256 feeRatio;
-        /// Largest open interest per side, in size units (18 decimals).
+        /// Largest open interest per side, in size units (18 decimals), counting positions that
+        /// are waiting out their notice.
         uint256 maxOpenInterest;
+        /// Wei a request pays to whoever executes it.
+        uint256 executionBounty;
     }
 
     /// @dev One side of the market.
     struct Side {
-        /// Sum of the sizes of the side's open positions.
+        /// Sum of the sizes of the side's active positions.
         uint256 openInterest;
+        /// Sum of the sizes of the positions requested for the side and not yet active.
+        uint256 pending;
         /// Wei held for the side: its positions' margin plus what it has won, less what it has lost.
         uint256 pot;
         /// Cumulative profit and loss per unit of size, scaled by ACC_PRECISION. Signed.
@@ -103,18 +106,30 @@ contract HashPerp is ReentrancyGuard {
     struct Position {
         address owner;
         bool isLong;
-        /// Block the position was opened in.
-        uint64 openedAtBlock;
-        /// Index into the open position list.
+        /// False while the position waits out its notice. It is then on no side: it has no
+        /// exposure, pays and receives nothing, and cannot be liquidated.
+        bool active;
+        /// Index into the position list.
         uint64 listIndex;
         /// Size in units of hashrate, 18 decimals (1e18 = one unit).
         uint128 size;
         /// Margin posted by the owner, in wei. Profit and loss are not folded into this.
         uint128 margin;
-        /// The side accumulator when the position was opened.
+        /// The side accumulator when the position became active.
         int256 entryAcc;
-        /// `size * index` at entry, in wei. A record: margin ratios use the current index.
-        uint256 entryNotional;
+        /// First block the position can be made active in.
+        uint64 activeFromBlock;
+        /// First block the position can be closed in. Zero while no close has been requested.
+        uint64 closeFromBlock;
+    }
+
+    /// @dev A request waiting for its notice to run out. Requests are executed in the order made.
+    struct Request {
+        uint64 positionId;
+        /// First block the request can be executed in.
+        uint64 executableFromBlock;
+        /// False: make the position active. True: close it.
+        bool isClose;
     }
 
     /// @notice A position with the values that depend on the current block.
@@ -123,12 +138,9 @@ contract HashPerp is ReentrancyGuard {
         Position position;
         /// Margin plus accrued profit, loss and funding, as of this block. May be negative.
         int256 equity;
-        /// What the position is worth to its owner before any exit fee: equity, floored at zero
-        /// and capped at the side's pot.
+        /// What the position would be paid if it were closed in this block: equity, floored at
+        /// zero and capped at the side's pot. For a position not yet active, its margin.
         uint256 closeValue;
-        /// What `closePosition` would take from `closeValue` in this block and pay to the
-        /// positions that remain. A liquidation takes the bounty first and the fee from the rest.
-        uint256 exitFee;
         /// `size * index` as of this block, in wei.
         uint256 notional;
         /// Equity below this is liquidatable.
@@ -147,22 +159,32 @@ contract HashPerp is ReentrancyGuard {
         int256 fundingRate;
         /// (longOI - shortOI) / (longOI + shortOI), 18 decimals.
         int256 skew;
-        uint256 spotDifficulty;
-        uint256 emaDifficulty;
+        /// The difficulty the index is computed from: this block's.
+        uint256 difficulty;
         uint256 blockReward;
         uint256 longOpenInterest;
         uint256 shortOpenInterest;
+        /// Size requested for each side and not yet active.
+        uint256 longPending;
+        uint256 shortPending;
         uint256 longPot;
         uint256 shortPot;
+        /// Margin of the positions that are not yet active.
+        uint256 pendingMargin;
         uint256 totalMarginBalance;
-        uint256 openPositionCount;
+        uint256 positionCount;
+        /// Requests not yet executed, how many of them are due as of this block, and the first
+        /// block the oldest of them can be executed in (zero when there is none).
+        uint256 queuedRequests;
+        uint256 dueRequests;
+        uint256 nextExecutableFromBlock;
         uint256 lastAccrualBlock;
     }
 
     /// @dev Result of bringing the market forward to the current block.
     struct Accrual {
         uint256 index;
-        uint256 emaDifficulty;
+        uint256 difficulty;
         int256 longAcc;
         int256 shortAcc;
         uint256 longPot;
@@ -189,8 +211,7 @@ contract HashPerp is ReentrancyGuard {
 
     uint256 public immutable ERA_LENGTH;
     uint256 public immutable UNIT_HASHRATE;
-    uint256 public immutable EMA_WINDOW_BLOCKS;
-    uint256 public immutable EMA_SAMPLE_CAP_BLOCKS;
+    uint256 public immutable NOTICE_BLOCKS;
     uint256 public immutable FUNDING_INTERVAL_BLOCKS;
     uint256 public immutable INITIAL_MARGIN_RATIO;
     uint256 public immutable MAINTENANCE_MARGIN_RATIO;
@@ -199,9 +220,14 @@ contract HashPerp is ReentrancyGuard {
     uint256 public immutable FUNDING_K;
     uint256 public immutable FUNDING_CAP;
     uint256 public immutable MIN_NOTIONAL;
-    uint256 public immutable FEE_RATIO;
-    /// @notice Largest open interest per side.
+    /// @notice Largest open interest per side, positions waiting out their notice included.
     uint256 public immutable MAX_OPEN_INTEREST;
+    /// @notice Wei a request pays to whoever executes it.
+    uint256 public immutable EXECUTION_BOUNTY;
+
+    /// @notice Requests any call that touches the market executes before it acts, when they are
+    ///         due. `poke` executes as many as its caller asks for.
+    uint256 public constant REQUESTS_PER_CALL = 2;
 
     // ---------------------------------------------------------------------------------------------
     // Storage
@@ -216,12 +242,18 @@ contract HashPerp is ReentrancyGuard {
     Side internal _short;
 
     mapping(uint256 id => Position position) internal _positions;
-    uint256[] internal _openIds;
+    uint256[] internal _ids;
     /// @notice Id the next position will get. Ids start at 1 and are never reused.
     uint256 public nextPositionId = 1;
 
-    /// @notice Moving average of difficulty as of `lastAccrualBlock`.
-    uint256 public emaDifficulty;
+    Request[] internal _requests;
+    /// @notice Position of the oldest request not yet executed in the list of all requests made.
+    uint256 public nextRequest;
+    /// @notice Margin of the positions that are not yet active, in wei.
+    uint256 public pendingMargin;
+
+    /// @notice Difficulty as of `lastAccrualBlock`.
+    uint256 public lastDifficulty;
     /// @notice Index as of `lastAccrualBlock`.
     uint256 public lastIndex;
     /// @notice Last block the market was brought forward in.
@@ -235,31 +267,23 @@ contract HashPerp is ReentrancyGuard {
     ///         a close, margin taken out of a position, or a liquidation bounty.
     event Credited(address indexed account, uint256 amount);
     event Withdrawn(address indexed account, uint256 amount);
-    /// @param feeToLongs Wei of entry fee paid to the long positions already open.
-    /// @param feeToShorts Wei of entry fee paid to the short positions already open.
-    event PositionOpened(
+    /// @notice A position was requested. It becomes active when the request is executed, in
+    ///         `activeFromBlock` or later.
+    event PositionRequested(
         uint256 indexed id,
         address indexed owner,
         bool isLong,
         uint256 size,
         uint256 margin,
-        uint256 index,
-        uint256 entryNotional,
-        uint256 feeToLongs,
-        uint256 feeToShorts
+        uint256 activeFromBlock
     );
-    /// @param paid Wei credited to the owner, after the exit fee.
-    /// @param feeToLongs Wei of exit fee paid to the long positions that remain.
-    /// @param feeToShorts Wei of exit fee paid to the short positions that remain.
-    event PositionClosed(
-        uint256 indexed id,
-        address indexed owner,
-        int256 equity,
-        uint256 paid,
-        uint256 index,
-        uint256 feeToLongs,
-        uint256 feeToShorts
-    );
+    /// @notice A requested position became active at `index`.
+    event PositionOpened(uint256 indexed id, address indexed owner, bool isLong, uint256 size, uint256 index);
+    /// @notice A close was requested. It happens when the request is executed, in `closeFromBlock`
+    ///         or later.
+    event CloseRequested(uint256 indexed id, address indexed owner, uint256 closeFromBlock);
+    /// @param paid Wei credited to the owner.
+    event PositionClosed(uint256 indexed id, address indexed owner, int256 equity, uint256 paid, uint256 index);
     event PositionLiquidated(
         uint256 indexed id,
         address indexed owner,
@@ -267,15 +291,15 @@ contract HashPerp is ReentrancyGuard {
         int256 equity,
         uint256 bounty,
         uint256 returned,
-        uint256 index,
-        uint256 feeToLongs,
-        uint256 feeToShorts
+        uint256 index
     );
+    /// @notice `executor` executed a request and was credited the bounty.
+    event RequestExecuted(uint256 indexed id, bool isClose, address indexed executor);
     event MarginAdded(uint256 indexed id, uint256 amount);
     event MarginRemoved(uint256 indexed id, uint256 amount);
     /// @param netToLongs Wei moved between the pots. Positive: shorts paid longs.
     /// @param capped The losing pot could not cover the full amount.
-    event Accrued(uint256 indexed blockNumber, uint256 index, uint256 emaDifficulty, int256 netToLongs, bool capped);
+    event Accrued(uint256 indexed blockNumber, uint256 index, uint256 difficulty, int256 netToLongs, bool capped);
     /// @param amount Wei spread over the positions that remain on the side. Negative: a loss the
     ///        leaving position could not cover, or the part of a liquidation bounty it could not
     ///        pay. Positive: equity the leaving position was not paid.
@@ -291,7 +315,6 @@ contract HashPerp is ReentrancyGuard {
     error InsufficientBalance(uint256 available, uint256 required);
     error TransferFailed();
     error IndexUnavailable();
-    error IndexOutOfRange(uint256 index, uint256 minIndex, uint256 maxIndex);
     error SizeTooSmall();
     error NotionalTooSmall(uint256 notional, uint256 minimum);
     error OpenInterestCap();
@@ -300,8 +323,8 @@ contract HashPerp is ReentrancyGuard {
     error NotPositionOwner();
     error NotLiquidatable(int256 equity, uint256 maintenanceMargin);
     error SidePotTooSmall(uint256 pot, uint256 required);
-    error PaidBelowMinimum(uint256 paid, uint256 minimum);
-    error FeeAboveMaximum(uint256 fee, uint256 maximum);
+    error NotActive(uint256 id);
+    error CloseAlreadyRequested(uint256 id);
 
     // ---------------------------------------------------------------------------------------------
     // Construction
@@ -314,9 +337,8 @@ contract HashPerp is ReentrancyGuard {
             p.eraLength == 0 ||
             p.unitHashrate == 0 ||
             p.unitHashrate > 1e18 ||
-            p.emaWindowBlocks == 0 ||
-            p.emaWindowBlocks > 1e6 ||
-            p.emaSampleCapBlocks == 0 ||
+            p.noticeBlocks == 0 ||
+            p.noticeBlocks > 1e6 ||
             p.fundingIntervalBlocks == 0 ||
             p.fundingIntervalBlocks > 1e6 ||
             p.maintenanceMarginRatio == 0 ||
@@ -327,15 +349,14 @@ contract HashPerp is ReentrancyGuard {
             p.premiumScale >= WAD ||
             p.fundingK > 1000 * WAD ||
             p.fundingCap > WAD ||
-            p.feeRatio > WAD / 10 ||
             p.maxOpenInterest < MIN_SIZE ||
-            p.maxOpenInterest > OPEN_INTEREST_BOUND
+            p.maxOpenInterest > OPEN_INTEREST_BOUND ||
+            p.executionBounty > 1 ether
         ) revert InvalidParams();
 
         ERA_LENGTH = p.eraLength;
         UNIT_HASHRATE = p.unitHashrate;
-        EMA_WINDOW_BLOCKS = p.emaWindowBlocks;
-        EMA_SAMPLE_CAP_BLOCKS = p.emaSampleCapBlocks;
+        NOTICE_BLOCKS = p.noticeBlocks;
         FUNDING_INTERVAL_BLOCKS = p.fundingIntervalBlocks;
         INITIAL_MARGIN_RATIO = p.initialMarginRatio;
         MAINTENANCE_MARGIN_RATIO = p.maintenanceMarginRatio;
@@ -344,15 +365,15 @@ contract HashPerp is ReentrancyGuard {
         FUNDING_K = p.fundingK;
         FUNDING_CAP = p.fundingCap;
         MIN_NOTIONAL = p.minNotional;
-        FEE_RATIO = p.feeRatio;
         MAX_OPEN_INTEREST = p.maxOpenInterest;
+        EXECUTION_BOUNTY = p.executionBounty;
 
         // On a proof-of-stake chain the DIFFICULTY opcode returns a random 256-bit value and the
         // index would be meaningless. Refuse to deploy there.
         uint256 difficulty = _difficulty();
         if (difficulty == 0 || difficulty > type(uint128).max) revert NotProofOfWork();
 
-        emaDifficulty = difficulty;
+        lastDifficulty = difficulty;
         lastAccrualBlock = block.number;
         uint256 index = Hashprice.index(Hashprice.blockReward(block.number, p.eraLength), difficulty, p.unitHashrate);
         // An era length or a unit that puts the index at zero here would leave a market nobody
@@ -370,11 +391,14 @@ contract HashPerp is ReentrancyGuard {
     // State-changing functions
     // ---------------------------------------------------------------------------------------------
 
-    /// @notice Brings the index and funding forward to this block. Anyone may call it; every other
-    ///         state-changing function does the same before it acts.
+    /// @notice Brings the index and funding forward to this block and executes up to
+    ///         `maxRequests` requests that are due, oldest first. Anyone may call it, and the
+    ///         caller is credited the bounty of each request it executes.
     /// @return index The index as of this block.
-    function poke() external nonReentrant returns (uint256 index) {
-        return _accrue();
+    /// @return executed Requests executed.
+    function poke(uint256 maxRequests) external nonReentrant returns (uint256 index, uint256 executed) {
+        index = _accrue();
+        executed = _advance(index, maxRequests);
     }
 
     /// @notice Adds `msg.value` to the caller's withdrawable balance.
@@ -395,106 +419,109 @@ contract HashPerp is ReentrancyGuard {
         if (!ok) revert TransferFailed();
     }
 
-    /// @notice Opens a position at the current index, funded from the caller's balance. Any
-    ///         `msg.value` is credited to that balance first. The entry fee is taken from the
-    ///         balance on top of `margin`.
+    /// @notice Requests a position. It becomes active `NOTICE_BLOCKS` from now, at the index of
+    ///         the block that executes the request, whatever that index is: the request cannot be
+    ///         withdrawn. `margin` and the execution bounty are taken from the caller's balance;
+    ///         any `msg.value` is credited to that balance first.
     /// @param isLong True to receive the index, false to pay it.
     /// @param size Hashrate units, 18 decimals.
-    /// @param margin Wei to lock. At least `INITIAL_MARGIN_RATIO` of `size * index`; margin sized
-    ///        for `maxIndex` is enough wherever the index lands in the accepted range.
-    /// @param minIndex Reverts if the index is below this. 0 for no lower bound.
-    /// @param maxIndex Reverts if the index is above this. `type(uint256).max` for no upper bound.
-    /// @param maxFee Reverts if the entry fee is above this. The fee depends on the index, on
-    ///        this block's difficulty and on which side is heavier when the call is mined; see
-    ///        `previewEntryFee`. Pass that quote with a small tolerance: an entry that accepts any
-    ///        fee can be put behind another in its block and made to pay the lead it was owed.
-    /// @return id The new position's id.
-    function openPosition(
-        bool isLong,
-        uint256 size,
-        uint256 margin,
-        uint256 minIndex,
-        uint256 maxIndex,
-        uint256 maxFee
-    ) external payable nonReentrant returns (uint256 id) {
+    /// @param margin Wei to lock. At least `INITIAL_MARGIN_RATIO` of `size * index` at the index
+    ///        now. The index will have moved by the time the position is active, and a position
+    ///        that is then below its maintenance margin can be liquidated at once.
+    /// @return id The position's id.
+    function requestOpen(bool isLong, uint256 size, uint256 margin) external payable nonReentrant returns (uint256 id) {
         _credit(msg.sender, msg.value);
         uint256 index = _accrue();
+        _advance(index, REQUESTS_PER_CALL);
 
         if (index == 0) revert IndexUnavailable();
-        if (index < minIndex || index > maxIndex) revert IndexOutOfRange(index, minIndex, maxIndex);
         if (size < MIN_SIZE) revert SizeTooSmall();
 
         Side storage side = isLong ? _long : _short;
-        if (side.openInterest + size > MAX_OPEN_INTEREST) revert OpenInterestCap();
+        if (side.openInterest + side.pending + size > MAX_OPEN_INTEREST) revert OpenInterestCap();
 
         uint256 notional = Math.mulDiv(size, index, WAD, Math.Rounding.Ceil);
         if (notional < MIN_NOTIONAL) revert NotionalTooSmall(notional, MIN_NOTIONAL);
         uint256 required = Math.mulDiv(notional, INITIAL_MARGIN_RATIO, WAD, Math.Rounding.Ceil);
         if (margin < required) revert InsufficientMargin(margin, required);
 
-        (uint256 feeToLongs, uint256 feeToShorts) = _chargeEntry(isLong, size, index, margin, maxFee);
-        side.openInterest += size;
-        side.pot += margin;
+        _debit(msg.sender, margin + EXECUTION_BOUNTY);
+        side.pending += size;
+        pendingMargin += margin;
 
         id = nextPositionId++;
+        uint256 activeFromBlock = block.number + NOTICE_BLOCKS;
         _positions[id] = Position({
             owner: msg.sender,
             isLong: isLong,
-            openedAtBlock: uint64(block.number),
-            listIndex: uint64(_openIds.length),
+            active: false,
+            listIndex: uint64(_ids.length),
             size: size.toUint128(),
             margin: margin.toUint128(),
-            entryAcc: side.acc,
-            entryNotional: notional
+            entryAcc: 0,
+            activeFromBlock: uint64(activeFromBlock),
+            closeFromBlock: 0
         });
-        _openIds.push(id);
+        _ids.push(id);
+        _requests.push(Request({positionId: uint64(id), executableFromBlock: uint64(activeFromBlock), isClose: false}));
 
-        emit PositionOpened(id, msg.sender, isLong, size, margin, index, notional, feeToLongs, feeToShorts);
+        emit PositionRequested(id, msg.sender, isLong, size, margin, activeFromBlock);
     }
 
-    /// @notice Closes the caller's position at the current index and credits what it is worth to
-    ///         the caller's balance.
-    /// @param minPaid Reverts if the position would be paid less than this, after the exit fee.
-    ///        What a position is paid depends on the index and the difficulty of the block that
-    ///        mines the call, on what its side's pot holds and on how much of it is matched; see
-    ///        `previewPosition`. 0 for no bound.
-    /// @return paid Wei credited.
-    function closePosition(uint256 positionId, uint256 minPaid) external nonReentrant returns (uint256 paid) {
+    /// @notice Requests the close of the caller's active position. It is closed `NOTICE_BLOCKS`
+    ///         from now, at the index of the block that executes the request, and what it is then
+    ///         worth is credited to the caller's balance. The request cannot be withdrawn, and the
+    ///         position keeps its exposure until then. The execution bounty is taken from the
+    ///         caller's balance; any `msg.value` is credited to that balance first.
+    function requestClose(uint256 positionId) external payable nonReentrant {
+        _credit(msg.sender, msg.value);
         uint256 index = _accrue();
+        _advance(index, REQUESTS_PER_CALL);
+
         Position storage p = _position(positionId);
-        address owner = p.owner;
-        if (owner != msg.sender) revert NotPositionOwner();
+        if (p.owner != msg.sender) revert NotPositionOwner();
+        if (!p.active) revert NotActive(positionId);
+        if (p.closeFromBlock != 0) revert CloseAlreadyRequested(positionId);
 
-        Exit memory x = _exit(positionId, p, index, 0);
-        paid = x.paid;
-        if (paid < minPaid) revert PaidBelowMinimum(paid, minPaid);
+        _debit(msg.sender, EXECUTION_BOUNTY);
+        uint256 closeFromBlock = block.number + NOTICE_BLOCKS;
+        p.closeFromBlock = uint64(closeFromBlock);
+        _requests.push(
+            Request({positionId: uint64(positionId), executableFromBlock: uint64(closeFromBlock), isClose: true})
+        );
 
-        _credit(owner, paid);
-        emit PositionClosed(positionId, owner, x.equity, paid, index, x.feeToLongs, x.feeToShorts);
+        emit CloseRequested(positionId, msg.sender, closeFromBlock);
     }
 
-    /// @notice Moves `amount` from the caller's balance into a position's margin. Any `msg.value`
-    ///         is credited to that balance first.
+    /// @notice Moves `amount` from the caller's balance into a position's margin, active or not.
+    ///         Any `msg.value` is credited to that balance first.
     function addMargin(uint256 positionId, uint256 amount) external payable nonReentrant {
         _credit(msg.sender, msg.value);
         if (amount == 0) revert ZeroAmount();
-        _accrue();
+        uint256 index = _accrue();
+        _advance(index, REQUESTS_PER_CALL);
         Position storage p = _position(positionId);
         if (p.owner != msg.sender) revert NotPositionOwner();
 
         _debit(msg.sender, amount);
         p.margin = (uint256(p.margin) + amount).toUint128();
-        (p.isLong ? _long : _short).pot += amount;
+        if (p.active) {
+            (p.isLong ? _long : _short).pot += amount;
+        } else {
+            pendingMargin += amount;
+        }
         emit MarginAdded(positionId, amount);
     }
 
-    /// @notice Moves `amount` of a position's margin back to the caller's balance. The position
-    ///         must still meet the initial margin ratio at the current index afterwards.
+    /// @notice Moves `amount` of an active position's margin back to the caller's balance. The
+    ///         position must still meet the initial margin ratio at the current index afterwards.
     function removeMargin(uint256 positionId, uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
         uint256 index = _accrue();
+        _advance(index, REQUESTS_PER_CALL);
         Position storage p = _position(positionId);
         if (p.owner != msg.sender) revert NotPositionOwner();
+        if (!p.active) revert NotActive(positionId);
         if (amount > p.margin) revert InsufficientBalance(p.margin, amount);
 
         Side storage side = p.isLong ? _long : _short;
@@ -512,15 +539,17 @@ contract HashPerp is ReentrancyGuard {
         emit MarginRemoved(positionId, amount);
     }
 
-    /// @notice Closes a position whose equity is below its maintenance margin. Anyone may call it.
-    ///         The caller is credited the bounty. What the position is worth beyond the bounty
-    ///         pays the exit fee, as a close would, and the rest goes to its owner. What the
-    ///         position cannot pay of the bounty comes from its side's pot, so that a position
-    ///         with nothing left is still worth removing.
+    /// @notice Closes an active position whose equity is below its maintenance margin, at once.
+    ///         Anyone may call it. The caller is credited the bounty; the rest of what the
+    ///         position is worth goes to its owner. What the position cannot pay of the bounty
+    ///         comes from its side's pot, so that a position with nothing left is still worth
+    ///         removing.
     /// @return bounty Wei credited to the caller.
     function liquidate(uint256 positionId) external nonReentrant returns (uint256 bounty) {
         uint256 index = _accrue();
+        _advance(index, REQUESTS_PER_CALL);
         Position storage p = _position(positionId);
+        if (!p.active) revert NotActive(positionId);
         address owner = p.owner;
         bool isLong = p.isLong;
 
@@ -533,24 +562,14 @@ contract HashPerp is ReentrancyGuard {
             penalty = Math.mulDiv(notional, LIQUIDATION_PENALTY_RATIO, WAD);
         }
 
-        // The fee a close would pay is charged as well, from what the bounty leaves.
-        Exit memory x = _exit(positionId, p, index, penalty);
-        bounty = x.bounty;
+        (int256 equity, uint256 paid) = _settle(positionId, p);
+        bounty = Math.min(paid, penalty);
+        uint256 returned = paid - bounty;
         if (bounty < penalty) bounty += _takeFromSide(positionId, isLong, penalty - bounty);
 
         _credit(msg.sender, bounty);
-        _credit(owner, x.paid);
-        emit PositionLiquidated(
-            positionId,
-            owner,
-            msg.sender,
-            x.equity,
-            bounty,
-            x.paid,
-            index,
-            x.feeToLongs,
-            x.feeToShorts
-        );
+        _credit(owner, returned);
+        emit PositionLiquidated(positionId, owner, msg.sender, equity, bounty, returned, index);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -582,18 +601,10 @@ contract HashPerp is ReentrancyGuard {
         return _position(positionId);
     }
 
-    /// @notice What opening `size` on a side would cost in this block, on top of margin, by the
-    ///         side whose positions would receive it. The fee is the sum. A call mined later can
-    ///         be charged more or less; bound it with `maxFee`.
-    function previewEntryFee(bool isLong, uint256 size) external view returns (uint256 toLongs, uint256 toShorts) {
-        return _entryFee(isLong, size, _computeAccrual().index);
-    }
-
     /// @notice Margin plus accrued profit, loss and funding as of this block. May be negative.
     function previewEquity(uint256 positionId) external view returns (int256) {
-        Position storage p = _position(positionId);
-        Accrual memory a = _computeAccrual();
-        return _equity(p, p.isLong ? a.longAcc : a.shortAcc);
+        _position(positionId);
+        return _view(positionId, _computeAccrual()).equity;
     }
 
     /// @notice A position with its equity, close value and liquidation status as of this block.
@@ -602,20 +613,56 @@ contract HashPerp is ReentrancyGuard {
         return _view(positionId, _computeAccrual());
     }
 
-    /// @notice Number of open positions.
-    function openPositionCount() external view returns (uint256) {
-        return _openIds.length;
+    /// @notice Number of positions, active or waiting out their notice.
+    function positionCount() external view returns (uint256) {
+        return _ids.length;
     }
 
-    /// @notice A page of open positions, in list order. The order changes when positions close.
-    function getOpenPositions(uint256 offset, uint256 limit) external view returns (PositionView[] memory page) {
-        uint256 total = _openIds.length;
+    /// @notice A page of positions, in list order. The order changes when positions close.
+    function getPositions(uint256 offset, uint256 limit) external view returns (PositionView[] memory page) {
+        uint256 total = _ids.length;
         if (offset >= total) return new PositionView[](0);
         uint256 count = Math.min(limit, total - offset);
         Accrual memory a = _computeAccrual();
         page = new PositionView[](count);
         for (uint256 i = 0; i < count; ++i) {
-            page[i] = _view(_openIds[offset + i], a);
+            page[i] = _view(_ids[offset + i], a);
+        }
+    }
+
+    /// @notice Number of requests not yet executed.
+    function queuedRequests() public view returns (uint256) {
+        return _requests.length - nextRequest;
+    }
+
+    /// @notice Number of queued requests that are due as of this block: what `poke` would execute
+    ///         and be paid for. A transaction is mined in a later block and may find more.
+    function dueRequests() public view returns (uint256) {
+        uint256 first = nextRequest;
+        uint256 low = first;
+        uint256 high = _requests.length;
+        // Requests fall due in the order they were made, so those that are due come first.
+        while (low < high) {
+            uint256 mid = (low + high) / 2;
+            if (_requests[mid].executableFromBlock <= block.number) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return low - first;
+    }
+
+    /// @notice A page of the requests not yet executed, oldest first. A request whose
+    ///         `executableFromBlock` is not above the current block is due: `poke` executes it.
+    function getRequests(uint256 offset, uint256 limit) external view returns (Request[] memory page) {
+        uint256 total = queuedRequests();
+        if (offset >= total) return new Request[](0);
+        uint256 count = Math.min(limit, total - offset);
+        uint256 first = nextRequest + offset;
+        page = new Request[](count);
+        for (uint256 i = 0; i < count; ++i) {
+            page[i] = _requests[first + i];
         }
     }
 
@@ -629,15 +676,20 @@ contract HashPerp is ReentrancyGuard {
         m.mark = _mark(a.index);
         m.fundingRate = _fundingRate(longOi, shortOi);
         m.skew = _skew(longOi, shortOi);
-        m.spotDifficulty = _difficulty();
-        m.emaDifficulty = a.emaDifficulty;
+        m.difficulty = a.difficulty;
         m.blockReward = Hashprice.blockReward(block.number, ERA_LENGTH);
         m.longOpenInterest = longOi;
         m.shortOpenInterest = shortOi;
+        m.longPending = _long.pending;
+        m.shortPending = _short.pending;
         m.longPot = a.longPot;
         m.shortPot = a.shortPot;
+        m.pendingMargin = pendingMargin;
         m.totalMarginBalance = totalMarginBalance;
-        m.openPositionCount = _openIds.length;
+        m.positionCount = _ids.length;
+        m.queuedRequests = queuedRequests();
+        m.dueRequests = dueRequests();
+        if (m.queuedRequests != 0) m.nextExecutableFromBlock = _requests[nextRequest].executableFromBlock;
         m.lastAccrualBlock = lastAccrualBlock;
     }
 
@@ -647,8 +699,7 @@ contract HashPerp is ReentrancyGuard {
             Params({
                 eraLength: ERA_LENGTH,
                 unitHashrate: UNIT_HASHRATE,
-                emaWindowBlocks: EMA_WINDOW_BLOCKS,
-                emaSampleCapBlocks: EMA_SAMPLE_CAP_BLOCKS,
+                noticeBlocks: NOTICE_BLOCKS,
                 fundingIntervalBlocks: FUNDING_INTERVAL_BLOCKS,
                 initialMarginRatio: INITIAL_MARGIN_RATIO,
                 maintenanceMarginRatio: MAINTENANCE_MARGIN_RATIO,
@@ -657,8 +708,8 @@ contract HashPerp is ReentrancyGuard {
                 fundingK: FUNDING_K,
                 fundingCap: FUNDING_CAP,
                 minNotional: MIN_NOTIONAL,
-                feeRatio: FEE_RATIO,
-                maxOpenInterest: MAX_OPEN_INTEREST
+                maxOpenInterest: MAX_OPEN_INTEREST,
+                executionBounty: EXECUTION_BOUNTY
             });
     }
 
@@ -677,7 +728,7 @@ contract HashPerp is ReentrancyGuard {
         if (block.number == lastAccrualBlock) return lastIndex;
 
         Accrual memory a = _computeAccrual();
-        emaDifficulty = a.emaDifficulty;
+        lastDifficulty = a.difficulty;
         lastIndex = a.index;
         lastAccrualBlock = block.number;
         if (a.netToLongs != 0) {
@@ -686,7 +737,7 @@ contract HashPerp is ReentrancyGuard {
             _short.acc = a.shortAcc;
             _short.pot = a.shortPot;
         }
-        emit Accrued(block.number, a.index, a.emaDifficulty, a.netToLongs, a.capped);
+        emit Accrued(block.number, a.index, a.difficulty, a.netToLongs, a.capped);
         return a.index;
     }
 
@@ -698,17 +749,19 @@ contract HashPerp is ReentrancyGuard {
         a.longPot = _long.pot;
         a.shortPot = _short.pot;
 
+        uint256 previous = lastDifficulty;
+        a.difficulty = previous;
         uint256 elapsed = block.number - lastAccrualBlock;
         if (elapsed == 0) {
             a.index = lastIndex;
-            a.emaDifficulty = emaDifficulty;
             return a;
         }
 
         uint256 reward = Hashprice.blockReward(block.number, ERA_LENGTH);
-        uint256 previousEma = emaDifficulty;
-        a.emaDifficulty = _nextEma(previousEma, elapsed);
-        a.index = Hashprice.index(reward, a.emaDifficulty, UNIT_HASHRATE);
+        // A block with no difficulty to read leaves the index where it was.
+        uint256 current = _difficulty();
+        if (current != 0) a.difficulty = current;
+        a.index = Hashprice.index(reward, a.difficulty, UNIT_HASHRATE);
 
         uint256 longOi = _long.openInterest;
         uint256 shortOi = _short.openInterest;
@@ -718,18 +771,20 @@ contract HashPerp is ReentrancyGuard {
         // Profit and loss on the matched size. Positive: longs gain. The earlier index is taken at
         // this block's reward, so that a change of era between the two moves nothing: within an
         // era this is `lastIndex`.
-        uint256 prev = Hashprice.index(reward, previousEma, UNIT_HASHRATE);
+        uint256 prev = Hashprice.index(reward, previous, UNIT_HASHRATE);
         int256 owed =
             a.index >= prev
                 ? int256(Math.mulDiv(matched, a.index - prev, WAD))
                 : -int256(Math.mulDiv(matched, prev - a.index, WAD));
 
-        // Funding on the matched size. A positive rate means longs are heavier and pay.
+        // Funding on the matched size, for the blocks since the last accrual, at the index they
+        // began with: the caller of this block does not choose it. A positive rate means longs
+        // are heavier and pay.
         int256 rate = _fundingRate(longOi, shortOi);
         if (rate > 0) {
-            owed -= int256(_funding(matched, uint256(rate), elapsed, a.index));
+            owed -= int256(_funding(matched, uint256(rate), elapsed, prev));
         } else if (rate < 0) {
-            owed += int256(_funding(matched, uint256(-rate), elapsed, a.index));
+            owed += int256(_funding(matched, uint256(-rate), elapsed, prev));
         }
         if (owed == 0) return a;
 
@@ -759,34 +814,57 @@ contract HashPerp is ReentrancyGuard {
         }
     }
 
-    /// @dev Moves the average towards the current difficulty by `1 - (1 - 1/W)^n`: what `n`
-    ///      samples of this block's difficulty, one per block, would have done. `n` is the blocks
-    ///      since the last sample, capped: this block's difficulty says little about a long gap,
-    ///      so it is not allowed to stand for one, and whoever ends a gap cannot hand the average
-    ///      to the block of their choosing.
-    function _nextEma(uint256 ema, uint256 elapsed) internal view returns (uint256) {
-        uint256 current = _difficulty();
-        if (current == 0) return ema;
-        uint256 weight = WAD - _decay(Math.min(elapsed, EMA_SAMPLE_CAP_BLOCKS));
-        return
-            current >= ema
-                ? ema + Math.mulDiv(current - ema, weight, WAD)
-                : ema - Math.mulDiv(ema - current, weight, WAD);
+    /// @dev Executes up to `max` requests that are due, oldest first, at `index`, and credits the
+    ///      caller their bounties. Nothing here can revert: a request that could not be executed
+    ///      would hold up every request behind it.
+    function _advance(uint256 index, uint256 max) internal returns (uint256 executed) {
+        uint256 next = nextRequest;
+        uint256 end = _requests.length;
+        while (executed < max && next < end) {
+            Request memory r = _requests[next];
+            if (r.executableFromBlock > block.number) break;
+            delete _requests[next];
+            ++next;
+            ++executed;
+            if (r.isClose) {
+                _close(r.positionId, index);
+            } else {
+                _activate(r.positionId, index);
+            }
+            emit RequestExecuted(r.positionId, r.isClose, msg.sender);
+        }
+        if (executed == 0) return 0;
+        nextRequest = next;
+        _credit(msg.sender, executed * EXECUTION_BOUNTY);
     }
 
-    /// @dev `(1 - 1/W)^n` at 18 decimals, by repeated squaring. Each product is of two values no
-    ///      greater than `WAD` and is rescaled before the next: that is what a fixed-point power
-    ///      is. The result is within a few thousand parts in 1e18 of the exact value.
-    function _decay(uint256 n) internal view returns (uint256 result) {
-        uint256 base = WAD - WAD / EMA_WINDOW_BLOCKS;
-        result = WAD;
-        while (n != 0 && result != 0) {
-            // slither-disable-next-line divide-before-multiply
-            if (n & 1 != 0) result = (result * base) / WAD;
-            // slither-disable-next-line divide-before-multiply
-            base = (base * base) / WAD;
-            n >>= 1;
-        }
+    /// @dev Puts a requested position on its side. From here it has exposure.
+    function _activate(uint256 positionId, uint256 index) internal {
+        Position storage p = _positions[positionId];
+        Side storage side = p.isLong ? _long : _short;
+        uint256 size = p.size;
+        uint256 margin = p.margin;
+
+        side.pending -= size;
+        side.openInterest += size;
+        side.pot += margin;
+        pendingMargin -= margin;
+        p.entryAcc = side.acc;
+        p.active = true;
+
+        emit PositionOpened(positionId, p.owner, p.isLong, size, index);
+    }
+
+    /// @dev Closes a position whose notice has run out and credits its owner. A position that
+    ///      was liquidated while it waited is gone already.
+    function _close(uint256 positionId, uint256 index) internal {
+        Position storage p = _positions[positionId];
+        address owner = p.owner;
+        if (owner == address(0)) return;
+
+        (int256 equity, uint256 paid) = _settle(positionId, p);
+        _credit(owner, paid);
+        emit PositionClosed(positionId, owner, equity, paid, index);
     }
 
     /// @dev `rate * matched * index * elapsed / interval`, in wei.
@@ -829,147 +907,6 @@ contract HashPerp is ReentrancyGuard {
         if (p.owner == address(0)) revert UnknownPosition(positionId);
     }
 
-    /// @dev How far this block's difficulty has already moved the index beyond its average, in
-    ///      one direction: the rise still to come when `rising`, the fall still to come when not.
-    ///      Zero in the other direction, and zero when the block has no difficulty to read.
-    function _lead(bool rising, uint256 index) internal view returns (uint256) {
-        uint256 current = _difficulty();
-        if (current == 0) return 0;
-        uint256 spot = Hashprice.index(Hashprice.blockReward(block.number, ERA_LENGTH), current, UNIT_HASHRATE);
-        if (rising) return spot > index ? spot - index : 0;
-        return index > spot ? index - spot : 0;
-    }
-
-    /// @dev The fee on `exposure` units of matched size: the flat fraction of its notional, and
-    ///      the lead on it, each rounded up.
-    function _feeOn(uint256 exposure, uint256 index, uint256 lead) internal view returns (uint256) {
-        return
-            Math.mulDiv(Math.mulDiv(exposure, index, WAD, Math.Rounding.Ceil), FEE_RATIO, WAD, Math.Rounding.Ceil) +
-            Math.mulDiv(exposure, lead, WAD, Math.Rounding.Ceil);
-    }
-
-    /// @dev The fee to open `size` at `index` in this block, by the side whose positions receive
-    ///      it. The fee is charged on exposure, not on size:
-    ///
-    ///      - what the entry adds to the matched size is exposure the other side did not have,
-    ///        taken on by an entrant who chose the moment. Its fee goes to the other side;
-    ///      - what the positions already on the entrant's side lose of their share of the match
-    ///        is exposure taken from them. Its fee goes to them.
-    ///
-    ///      An entry that neither adds to the match nor takes from anybody is free: there is
-    ///      nobody it is at the expense of. A long pays the lead when the index is about to rise,
-    ///      a short when it is about to fall.
-    function _entryFee(
-        bool isLong,
-        uint256 size,
-        uint256 index
-    ) internal view returns (uint256 toLongs, uint256 toShorts) {
-        uint256 own = (isLong ? _long : _short).openInterest;
-        uint256 opposite = (isLong ? _short : _long).openInterest;
-        uint256 matchedBefore = Math.min(own, opposite);
-        uint256 matchedAfter = Math.min(own + size, opposite);
-        uint256 given = matchedAfter - matchedBefore;
-        // The positions already there held all of the match and keep `own / (own + size)` of it.
-        uint256 taken = own == 0 ? 0 : matchedBefore - Math.mulDiv(matchedAfter, own, own + size);
-
-        uint256 lead = _lead(isLong, index);
-        uint256 toOpposite = _feeOn(given, index, lead);
-        uint256 toOwn = _feeOn(taken, index, lead);
-        (toLongs, toShorts) = isLong ? (toOwn, toOpposite) : (toOpposite, toOwn);
-    }
-
-    /// @dev The fee for a position of `size` to leave at `index` in this block, before it is
-    ///      capped at what the position is paid. The mirror of the entry fee:
-    ///
-    ///      - what the exit removes from the matched size is exposure the other side loses, at a
-    ///        moment the leaver chose. Its fee goes to the other side;
-    ///      - the rest of the leaver's exposure passes to the positions that stay on its side.
-    ///        Its fee goes to them. A position was paid for the exposure it took on and cannot
-    ///        hand it to its neighbours and keep the payment.
-    ///
-    ///      The lead here is the move the leaver is escaping: a long pays it when the index is
-    ///      about to fall, a short when it is about to rise. A position with no exposure leaves
-    ///      free.
-    function _exitFee(
-        bool isLong,
-        uint256 size,
-        uint256 index
-    ) internal view returns (uint256 toOpposite, uint256 toOwn) {
-        uint256 own = (isLong ? _long : _short).openInterest;
-        uint256 opposite = (isLong ? _short : _long).openInterest;
-        uint256 matched = Math.min(own, opposite);
-        uint256 removed = matched - Math.min(own - size, opposite);
-        uint256 exposed = Math.mulDiv(size, matched, own);
-
-        uint256 lead = _lead(!isLong, index);
-        toOpposite = _feeOn(removed, index, lead);
-        // `exposed` is never below `removed`; the comparison guards the subtraction.
-        if (exposed > removed) toOwn = _feeOn(exposed - removed, index, lead);
-    }
-
-    /// @dev What leaving did for a position.
-    struct Exit {
-        /// Its equity when it left. May be negative.
-        int256 equity;
-        /// What was set aside before the fee: a liquidation bounty, as far as the position could pay.
-        uint256 bounty;
-        /// What is left for the owner, after the bounty and the fee.
-        uint256 paid;
-        uint256 feeToLongs;
-        uint256 feeToShorts;
-    }
-
-    /// @dev Removes a position from its side and pays the exit fee to the positions that remain.
-    ///      `bounty` comes out of what the position is paid first, the fee out of the rest: the
-    ///      fee cannot exceed what is there.
-    function _exit(
-        uint256 positionId,
-        Position storage p,
-        uint256 index,
-        uint256 bounty
-    ) internal returns (Exit memory x) {
-        bool isLong = p.isLong;
-        (uint256 feeToOpposite, uint256 feeToOwn) = _exitFee(isLong, p.size, index);
-        uint256 left;
-        (x.equity, left) = _settle(positionId, p);
-
-        x.bounty = Math.min(bounty, left);
-        left -= x.bounty;
-        feeToOpposite = Math.min(feeToOpposite, left);
-        left -= feeToOpposite;
-        feeToOwn = Math.min(feeToOwn, left);
-        x.paid = left - feeToOwn;
-
-        _payFee(isLong ? _short : _long, feeToOpposite);
-        _payFee(isLong ? _long : _short, feeToOwn);
-        (x.feeToLongs, x.feeToShorts) = isLong ? (feeToOwn, feeToOpposite) : (feeToOpposite, feeToOwn);
-    }
-
-    /// @dev Takes `margin` and the entry fee from the caller's balance and pays the fee out. Call
-    ///      before the new position is added to its side.
-    function _chargeEntry(
-        bool isLong,
-        uint256 size,
-        uint256 index,
-        uint256 margin,
-        uint256 maxFee
-    ) internal returns (uint256 toLongs, uint256 toShorts) {
-        (toLongs, toShorts) = _entryFee(isLong, size, index);
-        uint256 fee = toLongs + toShorts;
-        if (fee > maxFee) revert FeeAboveMaximum(fee, maxFee);
-        _debit(msg.sender, margin + fee);
-        _payFee(_long, toLongs);
-        _payFee(_short, toShorts);
-    }
-
-    /// @dev Shares `amount` among a side's positions by size. Rounded down: the positions are
-    ///      credited no more than was paid.
-    function _payFee(Side storage side, uint256 amount) internal {
-        if (amount == 0) return;
-        side.pot += amount;
-        side.acc += int256(Math.mulDiv(amount, ACC_PRECISION, side.openInterest));
-    }
-
     /// @dev Margin plus accrued profit and loss, rounded against the position.
     function _equity(Position storage p, int256 acc) internal view returns (int256) {
         int256 delta = acc - p.entryAcc;
@@ -1009,14 +946,14 @@ contract HashPerp is ReentrancyGuard {
             emit Mutualised(positionId, isLong, residual);
         }
 
-        // Swap-remove from the open list.
+        // Swap-remove from the position list.
         uint256 slot = p.listIndex;
-        uint256 lastId = _openIds[_openIds.length - 1];
+        uint256 lastId = _ids[_ids.length - 1];
         if (lastId != positionId) {
-            _openIds[slot] = lastId;
+            _ids[slot] = lastId;
             _positions[lastId].listIndex = uint64(slot);
         }
-        _openIds.pop();
+        _ids.pop();
         delete _positions[positionId];
     }
 
@@ -1037,21 +974,24 @@ contract HashPerp is ReentrancyGuard {
 
     function _view(uint256 positionId, Accrual memory a) internal view returns (PositionView memory v) {
         Position storage p = _positions[positionId];
+        v.id = positionId;
+        v.position = p;
+        v.notional = Math.mulDiv(p.size, a.index, WAD);
+        v.maintenanceMargin = Math.mulDiv(v.notional, MAINTENANCE_MARGIN_RATIO, WAD);
+        if (!p.active) {
+            // Not yet on a side: worth its margin, exposed to nothing.
+            v.equity = int256(uint256(p.margin));
+            v.closeValue = p.margin;
+            return v;
+        }
+
         bool isLong = p.isLong;
         uint256 longOi = _long.openInterest;
         uint256 shortOi = _short.openInterest;
-        uint256 sideOi = isLong ? longOi : shortOi;
-
-        v.id = positionId;
-        v.position = p;
         v.equity = _equity(p, isLong ? a.longAcc : a.shortAcc);
         v.closeValue = _closeValue(v.equity, isLong ? a.longPot : a.shortPot);
-        (uint256 feeToOpposite, uint256 feeToOwn) = _exitFee(isLong, p.size, a.index);
-        v.exitFee = Math.min(v.closeValue, feeToOpposite + feeToOwn);
-        v.notional = Math.mulDiv(p.size, a.index, WAD);
-        v.maintenanceMargin = Math.mulDiv(v.notional, MAINTENANCE_MARGIN_RATIO, WAD);
-        // The position is open, so its side's open interest is at least its size.
-        v.effectiveSize = Math.mulDiv(p.size, Math.min(longOi, shortOi), sideOi);
+        // The position is active, so its side's open interest is at least its size.
+        v.effectiveSize = Math.mulDiv(p.size, Math.min(longOi, shortOi), isLong ? longOi : shortOi);
         v.liquidatable = v.equity < int256(v.maintenanceMargin);
     }
 

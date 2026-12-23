@@ -1,7 +1,7 @@
 const { expect } = require("chai");
 const { ethers, network } = require("hardhat");
 const { mine, setBalance } = require("@nomicfoundation/hardhat-network-helpers");
-const { WAD, UNIT, DEFAULT_DIFFICULTY, MAX_UINT, deployPerp, paramsOf } = require("./helpers");
+const { WAD, UNIT, DEFAULT_DIFFICULTY, deployPerp, paramsOf } = require("./helpers");
 const { Model, ModelRevert } = require("./model");
 
 // Differential test. Random actions run against the contract and against the independent model in
@@ -30,22 +30,21 @@ function mulberry32(seed) {
 const isLeveraged = (seed) => seed % 2 === 1;
 
 /**
- * Odd seeds: a leveraged shape that produces bad debt. Even seeds: the deployment shape, or a
- * one-block average. Every third seed crosses an era boundary part way through, and the fee and
- * the open-interest limit vary with the seed.
+ * Odd seeds: a leveraged shape that produces bad debt. Even seeds: the deployment shape. Every
+ * third seed crosses an era boundary part way through, and the notice, the bounty and the
+ * open-interest limit vary with the seed.
  */
 function paramsFor(seed, block) {
   const common = {
-    feeRatio: [0n, WAD / 100n, WAD / 20n][seed % 3],
-    // What one sample of difficulty may stand for: a block or two, a few, or any gap at all.
-    emaSampleCapBlocks: [2n ** 32n, 2n, 8n, 1n][seed % 4],
+    // A notice of one block, a few, and more than most gaps between actions.
+    noticeBlocks: [1n, 3n, 12n, 40n][seed % 4],
+    executionBounty: [10n ** 15n, 0n, 10n ** 13n][seed % 3],
     maxOpenInterest: seed % 5 === 0 ? 6n * UNIT : 10n ** 30n,
     ...(seed % 3 === 0 ? { eraLength: block + 90n } : {}),
   };
   if (isLeveraged(seed)) {
     return {
       ...common,
-      emaWindowBlocks: seed % 4 === 1 ? 1n : 5n,
       fundingIntervalBlocks: 10n,
       initialMarginRatio: WAD / 5n,
       maintenanceMarginRatio: WAD / 10n,
@@ -56,8 +55,8 @@ function paramsFor(seed, block) {
     };
   }
   return seed % 4 === 0
-    ? { ...common, emaWindowBlocks: 1n, fundingIntervalBlocks: 100n, minNotional: 10n ** 12n }
-    : { ...common, emaWindowBlocks: 270n, fundingIntervalBlocks: 270n };
+    ? { ...common, fundingIntervalBlocks: 100n, minNotional: 10n ** 12n }
+    : { ...common, fundingIntervalBlocks: 270n };
 }
 
 describe("HashPerp against the model (differential)", function () {
@@ -68,10 +67,9 @@ describe("HashPerp against the model (differential)", function () {
     surpluses: 0,
     liquidations: 0,
     topUps: 0,
-    fees: 0,
-    splitFees: 0,
-    exitFees: 0,
-    exitFeesToOwn: 0,
+    activations: 0,
+    closes: 0,
+    staleCloses: 0,
     eras: 0,
     bursts: 0,
     burstReverts: 0,
@@ -85,10 +83,9 @@ describe("HashPerp against the model (differential)", function () {
       expect(totals.shortfalls, "mutualised shortfalls").to.be.gt(0);
       expect(totals.capped, "capped transfers").to.be.gt(0);
       expect(totals.topUps, "bounties topped up from a pot").to.be.gt(0);
-      expect(totals.fees, "entry fees").to.be.gt(20);
-      expect(totals.splitFees, "entry fees split between the sides").to.be.gt(0);
-      expect(totals.exitFees, "exit fees").to.be.gt(20);
-      expect(totals.exitFeesToOwn, "exit fees paid to the leaver's own side").to.be.gt(0);
+      expect(totals.activations, "positions made active").to.be.gt(50);
+      expect(totals.closes, "closes executed").to.be.gt(20);
+      expect(totals.staleCloses, "closes of positions liquidated while they waited").to.be.gt(0);
       expect(totals.bursts, "blocks with several actions").to.be.gt(50);
       expect(totals.burstReverts, "reverts inside such a block").to.be.gt(5);
       expect(totals.eras, "runs that crossed an era boundary").to.be.gt(0);
@@ -168,44 +165,71 @@ describe("HashPerp against the model (differential)", function () {
         const now = model.clone();
         now.accrue(block, difficulty);
 
-        const [ema, lastIndex, lastBlock, total, nextId, long, short, market, balance, views, balances] =
-          await Promise.all([
-            perp.emaDifficulty(),
-            perp.lastIndex(),
-            perp.lastAccrualBlock(),
-            perp.totalMarginBalance(),
-            perp.nextPositionId(),
-            perp.longSide(),
-            perp.shortSide(),
-            perp.getMarket(),
-            ethers.provider.getBalance(address),
-            perp.getOpenPositions(0, 10_000),
-            Promise.all(actors.map((a) => perp.marginBalance(a.address))),
-          ]);
+        const [
+          stored,
+          lastIndex,
+          lastBlock,
+          total,
+          nextId,
+          nextRequest,
+          pendingMargin,
+          long,
+          short,
+          market,
+          balance,
+          views,
+          requests,
+          balances,
+        ] = await Promise.all([
+          perp.lastDifficulty(),
+          perp.lastIndex(),
+          perp.lastAccrualBlock(),
+          perp.totalMarginBalance(),
+          perp.nextPositionId(),
+          perp.nextRequest(),
+          perp.pendingMargin(),
+          perp.longSide(),
+          perp.shortSide(),
+          perp.getMarket(),
+          ethers.provider.getBalance(address),
+          perp.getPositions(0, 10_000),
+          perp.getRequests(0, 10_000),
+          Promise.all(actors.map((a) => perp.marginBalance(a.address))),
+        ]);
 
         // Stored state.
-        expect(ema, `${where}: ema`).to.equal(model.ema);
+        expect(stored, `${where}: difficulty`).to.equal(model.difficulty);
         expect(lastIndex, `${where}: lastIndex`).to.equal(model.lastIndex);
         expect(lastBlock, `${where}: lastAccrualBlock`).to.equal(model.lastBlock);
         expect(total, `${where}: totalMarginBalance`).to.equal(model.total);
         expect(nextId, `${where}: nextPositionId`).to.equal(model.nextId);
+        expect(nextRequest, `${where}: nextRequest`).to.equal(model.executed);
+        expect(pendingMargin, `${where}: pendingMargin`).to.equal(model.pendingMargin);
         for (const [name, side, expected] of [
           ["long", long, model.long],
           ["short", short, model.short],
         ]) {
           expect(side.openInterest, `${where}: ${name} open interest`).to.equal(expected.oi);
+          expect(side.pending, `${where}: ${name} pending`).to.equal(expected.pending);
           expect(side.pot, `${where}: ${name} pot`).to.equal(expected.pot);
           expect(side.acc, `${where}: ${name} accumulator`).to.equal(expected.acc);
         }
         actors.forEach((a, i) => {
           expect(balances[i], `${where}: margin balance ${i}`).to.equal(model.balances.get(a.address) ?? 0n);
         });
-        expect(balance, `${where}: contract balance`).to.equal(model.total + model.long.pot + model.short.pot);
+        // Everything the contract holds is owed to somebody, and the reverse.
+        expect(balance, `${where}: contract balance`).to.equal(model.liabilities());
+
+        // The queue, oldest first.
+        expect(
+          requests.map((r) => [r.positionId, r.executableFromBlock, r.isClose]),
+          `${where}: queued requests`,
+        ).to.deep.equal(model.requests.map((r) => [r.id, r.from, r.isClose]));
 
         // Views, as of the latest block.
         expect(market.blockNumber, `${where}: view block`).to.equal(block);
         expect(market.index, `${where}: view index`).to.equal(now.lastIndex);
-        expect(market.emaDifficulty, `${where}: view ema`).to.equal(now.ema);
+        expect(market.difficulty, `${where}: view difficulty`).to.equal(now.difficulty);
         expect(market.mark, `${where}: view mark`).to.equal(now.mark());
         expect(market.fundingRate, `${where}: view funding rate`).to.equal(now.fundingRate());
         expect(market.skew, `${where}: view skew`).to.equal(now.skew());
@@ -213,38 +237,37 @@ describe("HashPerp against the model (differential)", function () {
         expect(market.shortPot, `${where}: view short pot`).to.equal(now.short.pot);
         expect(market.longOpenInterest, `${where}: view long open interest`).to.equal(now.long.oi);
         expect(market.shortOpenInterest, `${where}: view short open interest`).to.equal(now.short.oi);
-        expect(market.openPositionCount, `${where}: view position count`).to.equal(BigInt(now.openIds.length));
-
-        // The fee quote, for a size on each side.
-        for (const isLong of [true, false]) {
-          const quote = await perp.previewEntryFee(isLong, UNIT / 3n);
-          const expected = now.entryFee(isLong, UNIT / 3n, difficulty);
-          expect(quote.toLongs, `${where}: fee quoted to longs`).to.equal(expected.toLongs);
-          expect(quote.toShorts, `${where}: fee quoted to shorts`).to.equal(expected.toShorts);
-        }
+        expect(market.longPending, `${where}: view long pending`).to.equal(now.long.pending);
+        expect(market.shortPending, `${where}: view short pending`).to.equal(now.short.pending);
+        expect(market.pendingMargin, `${where}: view pending margin`).to.equal(now.pendingMargin);
+        expect(market.positionCount, `${where}: view position count`).to.equal(BigInt(now.ids.length));
+        expect(market.queuedRequests, `${where}: view queue length`).to.equal(BigInt(now.requests.length));
+        expect(market.dueRequests, `${where}: view requests due`).to.equal(now.due(block));
+        expect(market.nextExecutableFromBlock, `${where}: view next due block`).to.equal(now.requests[0]?.from ?? 0n);
 
         // Positions, in the contract's enumeration order.
         expect(
           views.map((v) => v.id),
-          `${where}: open position ids`,
-        ).to.deep.equal(model.openIds);
-        for (const v of views) {
-          const stored = model.positions.get(v.id);
+          `${where}: position ids`,
+        ).to.deep.equal(model.ids);
+        for (const [slot, v] of views.entries()) {
           const pos = now.positions.get(v.id);
           const tag = `${where}: position ${v.id}`;
-          expect(v.position.owner, `${tag} owner`).to.equal(stored.owner);
-          expect(v.position.isLong, `${tag} side`).to.equal(stored.isLong);
-          expect(v.position.size, `${tag} size`).to.equal(stored.size);
-          expect(v.position.margin, `${tag} margin`).to.equal(stored.margin);
-          expect(v.position.entryAcc, `${tag} entry accumulator`).to.equal(stored.entryAcc);
-          expect(v.position.entryNotional, `${tag} entry notional`).to.equal(stored.entryNotional);
+          expect(v.position.owner, `${tag} owner`).to.equal(pos.owner);
+          expect(v.position.isLong, `${tag} side`).to.equal(pos.isLong);
+          expect(v.position.active, `${tag} active`).to.equal(pos.active);
+          expect(v.position.listIndex, `${tag} list index`).to.equal(BigInt(slot));
+          expect(v.position.size, `${tag} size`).to.equal(pos.size);
+          expect(v.position.margin, `${tag} margin`).to.equal(pos.margin);
+          expect(v.position.entryAcc, `${tag} entry accumulator`).to.equal(pos.entryAcc);
+          expect(v.position.activeFromBlock, `${tag} active from`).to.equal(pos.activeFrom);
+          expect(v.position.closeFromBlock, `${tag} close from`).to.equal(pos.closeFrom);
           expect(v.equity, `${tag} equity`).to.equal(now.equity(pos));
           expect(v.notional, `${tag} notional`).to.equal(now.notional(pos));
           expect(v.closeValue, `${tag} close value`).to.equal(now.closeValue(pos));
-          expect(v.exitFee, `${tag} exit fee`).to.equal(now.exitFeeCharged(pos, difficulty));
           expect(v.maintenanceMargin, `${tag} maintenance`).to.equal(now.maintenance(pos));
           expect(v.effectiveSize, `${tag} effective size`).to.equal(now.effectiveSize(pos));
-          expect(v.liquidatable, `${tag} liquidatable`).to.equal(now.equity(pos) < now.maintenance(pos));
+          expect(v.liquidatable, `${tag} liquidatable`).to.equal(now.liquidatable(pos));
         }
       }
 
@@ -256,8 +279,8 @@ describe("HashPerp against the model (differential)", function () {
       }
 
       const randomId = () => {
-        if (model.openIds.length === 0 || rand() < 0.05) return model.nextId + 3n; // sometimes unknown
-        return pick(model.openIds);
+        if (model.ids.length === 0 || rand() < 0.05) return model.nextId + 3n; // sometimes unknown
+        return pick(model.ids);
       };
 
       /** One random action. Inside a burst only the contract's own actions are drawn. */
@@ -275,60 +298,39 @@ describe("HashPerp against the model (differential)", function () {
           // Below, at and above the requirement.
           const margin =
             rand() < 0.1 ? required - 1n : rand() < 0.2 ? required : scaled(required, 1, isLeveraged(seed) ? 1.3 : 3);
-          // The fee is due on top of the margin: sometimes sent, sometimes left to the balance.
-          const quote = model.clone();
-          quote.accrue((await latest()) + 1n, difficulty);
-          const { fee } = quote.entryFee(isLong, size, difficulty);
+          // The bounty is due on top of the margin: sometimes sent, sometimes left to the balance.
           const funding = rand();
-          const value = funding < 0.6 ? margin + fee : funding < 0.8 ? margin : 0n;
-          // At, just under and well above what the model says the fee will be.
-          const cap = rand();
-          const maxFee = cap < 0.1 && fee > 0n ? fee - 1n : cap < 0.4 ? fee : MAX_UINT;
-          const band = rand();
-          const [lo, hi] =
-            band < 0.1
-              ? [index, index]
-              : band < 0.15
-                ? [index + 1n, MAX_UINT]
-                : band < 0.2
-                  ? [0n, index - 1n]
-                  : [0n, MAX_UINT];
+          const value = funding < 0.6 ? margin + p.executionBounty : funding < 0.8 ? margin : 0n;
           await both(
-            "open",
-            (m, ctx) => m.open(ctx, me, isLong, size, margin, lo, hi, maxFee, value),
-            (o) => perp.connect(who).openPosition(isLong, size, margin, lo, hi, maxFee, { value, ...o }),
+            "requestOpen",
+            (m, ctx) => m.requestOpen(ctx, me, isLong, size, margin, value),
+            (o) => perp.connect(who).requestOpen(isLong, size, margin, { value, ...o }),
           );
-        } else if (roll < 0.32) {
+        } else if (roll < 0.27) {
+          // Anyone asks to close any position, known or not.
           const id = randomId();
+          const value = rand() < 0.5 ? p.executionBounty : 0n;
           await both(
-            "close",
-            (m, ctx) => m.close(ctx, me, id),
-            (o = {}) => perp.connect(who).closePosition(id, 0, o),
+            "requestClose",
+            (m, ctx) => m.requestClose(ctx, me, id, value),
+            (o) => perp.connect(who).requestClose(id, { value, ...o }),
           );
         } else if (roll < 0.4) {
-          // The owner closes, so positions do not only pile up.
-          if (model.openIds.length === 0) return;
-          const id = pick(model.openIds);
+          // The owner asks to close, so positions do not only pile up.
+          if (model.ids.length === 0) return;
+          const id = pick(model.ids);
           const owner = actors.find((a) => a.address === model.positions.get(id).owner);
-          // With a minimum at, above or well below what the model says the close will pay.
-          const peek = model.clone();
-          peek.accrue((await latest()) + 1n, difficulty);
-          const leaving = peek.positions.get(id);
-          const worth = peek.closeValue(leaving) - peek.exitFeeCharged(leaving, difficulty);
-          const bound = rand();
-          const minPaid = bound < 0.15 ? worth + 1n : bound < 0.5 ? worth : 0n;
+          const value = rand() < 0.7 ? p.executionBounty : 0n;
           await both(
-            "close",
-            (m, ctx) => m.close(ctx, owner.address, id, minPaid),
-            (o = {}) => perp.connect(owner).closePosition(id, minPaid, o),
+            "requestClose",
+            (m, ctx) => m.requestClose(ctx, owner.address, id, value),
+            (o) => perp.connect(owner).requestClose(id, { value, ...o }),
           );
         } else if (roll < 0.5) {
-          // Usually aim at a position the model says is liquidatable, if there is one.
+          // Usually aim at a position the model says will be liquidatable, if there is one.
           const peek = model.clone();
-          peek.accrue((await latest()) + 1n, difficulty);
-          const weak = peek.openIds.filter(
-            (i) => peek.equity(peek.positions.get(i)) < peek.maintenance(peek.positions.get(i)),
-          );
+          peek.touch({ block: (await latest()) + 1n, difficulty }, me);
+          const weak = peek.ids.filter((i) => peek.liquidatable(peek.positions.get(i)));
           const id = weak.length > 0 && rand() < 0.7 ? pick(weak) : randomId();
           await both(
             "liquidate",
@@ -371,10 +373,12 @@ describe("HashPerp against the model (differential)", function () {
             (o = {}) => perp.connect(who).withdraw(amount, o),
           );
         } else if (roll < 0.82) {
+          // None, a few, or more than the queue can hold.
+          const max = pick([0n, 1n, 1n, 3n, 50n]);
           await both(
             "poke",
-            (m, ctx) => m.poke(ctx),
-            (o = {}) => perp.connect(who).poke(o),
+            (m, ctx) => m.poke(ctx, me, max),
+            (o = {}) => perp.connect(who).poke(max, o),
           );
         } else if (roll < 0.93) {
           // Mostly moderate moves; now and then a violent one, to reach liquidations and bad debt.
@@ -428,8 +432,8 @@ describe("HashPerp against the model (differential)", function () {
         console.log(`      seed ${seed}:`, JSON.stringify(counts), JSON.stringify(model.stats));
       }
       // The run has to have exercised the mechanism, not only bounced off its guards.
-      expect(counts.open || 0, "positions opened").to.be.gt(5);
-      expect((counts.close || 0) + (counts.liquidate || 0), "positions closed or liquidated").to.be.gt(2);
+      expect(model.stats.activations, "positions made active").to.be.gt(5);
+      expect(model.stats.closes + model.stats.liquidations, "positions closed or liquidated").to.be.gt(2);
     });
   }
 });

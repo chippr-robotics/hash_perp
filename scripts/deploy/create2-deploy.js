@@ -8,7 +8,7 @@
 //   DEPLOYER_PRIVATE_KEY  account that pays for the deployment (read by hardhat.config.js)
 //   HASHPERP_PARAMS       parameter file name under scripts/deploy/params (default: the network name,
 //                         or "mordor" on the in-process network)
-//   CREATE2_SALT          32-byte hex, or any text to be hashed (default: "chippr.hash-perp.v0.2.0")
+//   CREATE2_SALT          32-byte hex, or any text to be hashed (default: "chippr.hash-perp.v0.3.0")
 //   CREATE2_FACTORY       factory address (default: Arachnid's deterministic deployment proxy)
 //   DEPLOY_FACTORY=1      deploy a copy of that proxy first when the chain has none at CREATE2_FACTORY.
 //                         The copy's address depends on the deployer, so the HashPerp address will too.

@@ -13,6 +13,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A server left over from an earlier run would answer in place of the one started here, and the
+# test would run against whatever it holds.
+require_free() {
+  if (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; then
+    echo "port $1 is in use; stop what is listening there first" >&2
+    exit 1
+  fi
+}
+
 wait_for() {
   local url="$1" name="$2"
   for _ in $(seq 1 60); do
@@ -26,8 +35,13 @@ wait_for() {
   return 1
 }
 
+require_free "$RPC_PORT"
+require_free "$APP_PORT"
+
 npx hardhat compile
-npx hardhat node --port "$RPC_PORT" >"$LOG_DIR/node.log" 2>&1 &
+# The servers are started from node_modules/.bin, not through npx: npx does not pass a signal on to
+# the process it starts, and the server would outlive this script.
+./node_modules/.bin/hardhat node --port "$RPC_PORT" >"$LOG_DIR/node.log" 2>&1 &
 pids+=($!)
 wait_for "http://127.0.0.1:$RPC_PORT" "Hardhat node"
 
@@ -36,7 +50,7 @@ npx hardhat run --no-compile scripts/dev/deploy-local.js --network localhost
 (
   cd frontend
   VITE_CHAIN=local VITE_RPC_URL="http://127.0.0.1:$RPC_PORT" npm run build
-  npx vite preview --host 127.0.0.1 --port "$APP_PORT" --strictPort >"$LOG_DIR/preview.log" 2>&1 &
+  ./node_modules/.bin/vite preview --host 127.0.0.1 --port "$APP_PORT" --strictPort >"$LOG_DIR/preview.log" 2>&1 &
   echo $! >"$LOG_DIR/preview.pid"
 )
 pids+=("$(cat "$LOG_DIR/preview.pid")")

@@ -14,23 +14,38 @@ npm ci
 npx hardhat run scripts/deploy/create2-deploy.js
 ```
 
-Without `--network` this prints the factory, salt, init code hash and the address HashPerp will
-have. It sends nothing. Options, all environment variables:
+Without `--network` this prints the parameters, the factory, the salt, the init code hash and the
+address HashPerp will have. It sends nothing. Options, all environment variables:
 
 | Variable                        | Default                                      |                                                                   |
 | ------------------------------- | -------------------------------------------- | ----------------------------------------------------------------- |
 | `HASHPERP_PARAMS`               | the network name, else `mordor`              | File in `scripts/deploy/params/`, or a path                       |
-| `CREATE2_SALT`                  | `chippr.hash-perp.v0.2.0`                    | A label (hashed) or a 32-byte hex salt                            |
+| `CREATE2_SALT`                  | `chippr.hash-perp.v0.3.0`                    | A label (hashed) or a 32-byte hex salt                            |
 | `CREATE2_FACTORY`               | `0x4e59b44847b379578588920cA78FbF26c0B4956C` | Deterministic deployment proxy                                    |
 | `DEPLOY_FACTORY`                | unset                                        | `1` deploys a copy of the proxy if none exists (see below)        |
 | `DRY_RUN`                       | unset                                        | `1` runs every check against the network and stops before sending |
 | `MORDOR_RPC_URL`, `ETC_RPC_URL` | public endpoints                             |                                                                   |
 | `DEPLOYER_PRIVATE_KEY`          | —                                            | Export it in your shell only. Nothing here reads a `.env` file    |
 
+The parameters are in `scripts/deploy/params/mordor.json` and `etc.json`; what each one means and
+why it has its value is in [mechanism.md](mechanism.md#8-parameters). The two that are new in
+v0.3.0:
+
+| Parameter         | Mordor     | ETC (draft) |                                                                    |
+| ----------------- | ---------- | ----------- | ------------------------------------------------------------------ |
+| `noticeBlocks`    | 300        | 6,600       | Blocks between a request and the first block it can be executed in |
+| `executionBounty` | 0.002 coin | 0.002 coin  | Paid by each request to whoever executes it                        |
+
+`emaWindowBlocks`, `emaSampleCapBlocks` and `feeRatio` no longer exist. Mordor's notice of 300
+blocks is a setting for a functional test: it is far too short to do what the notice is for, and a
+deployment meant to hold value must not copy it.
+
 The script refuses a parameter file that the constructor would accept but that makes a market
-nobody should use (an average window under 16 blocks, a sample cap above a quarter of the window, a
-dust floor under 0.01 coin, a penalty above a quarter of maintenance, initial margin below
-notional). See `checkParams` in `scripts/deploy/create2.js`.
+nobody should use: a notice under 100 blocks, a dust floor under 0.01 coin, a penalty above a
+quarter of maintenance or below 0.1%, initial margin below notional, maintenance below 1%, a
+funding interval under 100 blocks, a funding cap above 10% per interval, no execution bounty, or
+an execution bounty above a tenth of the dust floor. See `checkParams` in
+`scripts/deploy/create2.js`.
 
 ## 2. Check against the chain
 
@@ -72,25 +87,53 @@ Commit `deployments/mordor.json` and `frontend/src/contracts/deployments.json` a
 The Pages workflow rebuilds the dapp, which reads the address from that file. To try a contract
 before recording it, open the dapp with `?address=0x…`.
 
-## 6. Keep it touched
+## 6. Keep the queue moving
 
-The index is sampled when the contract is called, and one call moves the average by at most
-`emaSampleCapBlocks` (32) blocks' worth. Call `poke()` at least every 32 blocks, about seven
-minutes, from any account: the average is then what sampling every block would give. A slower
-cadence is safe for the contract's funds and costs its users: the index falls behind difficulty,
-a position that closes is settled at the stale index and leaves the rest of its gain with the
-other side, and an account that touches the contract only in blocks that suit it gains a small
-edge over one that does not. Liquidations need a caller too: watch
-`previewPosition(id).liquidatable`. A liquidation sent behind somebody's close in the same block
-can revert with `NotLiquidatable`: the exit fee that close paid may have lifted the position back
-over its maintenance margin.
+The index needs no upkeep. It is computed from the difficulty of the block that reads it, so there
+is nothing to sample and no call that keeps it fresh. What needs a caller is the queue of requests
+and, as before, liquidations. Both pay.
+
+**Requests.** A request to open or close can be executed from `noticeBlocks` after it was made, and
+it is executed at the index of the block that executes it. Until someone does, the requester alone
+decides when, and can wait for a block it likes better (mechanism.md, section 4). A keeper that
+executes each request in the block it falls due takes that choice away, and is paid
+`executionBounty` for each one:
+
+1. Read `dueRequests()`, the number of requests that can be executed in the current block.
+   `getMarket()` returns the same figure with `queuedRequests` and `nextExecutableFromBlock`, the
+   block the oldest request falls due in. `getRequests(offset, limit)` lists the queue, oldest
+   first.
+2. Call `poke(n)` with `n` at least that number. It executes up to `n` due requests, oldest first,
+   and returns the index and the number executed. Asking for more than are due costs nothing extra.
+3. The bounties are credited to the caller's margin balance. Take them out with `withdraw`.
+
+Executing a request costs about 50,000 gas after refunds, so 0.002 coin covers it at a gas price of
+up to about 40 gwei. Set the gas limit yourself: allow for the accrual and for every request the
+call can execute, including ones that fall due between the estimate and the block that mines the
+transaction (see [Integrating](../README.md#integrating)). Every other call that touches the market
+executes up to two due requests on its way and collects their bounties, so in a busy market the
+queue moves without a keeper and `poke` often finds nothing to do.
+
+**Liquidations.** Watch `previewPosition(id).liquidatable`, or page through `getPositions`. A
+position that is waiting out its notice cannot be liquidated; one whose close has been requested
+can be, until the close is executed. `liquidate` executes up to two due requests before it looks at
+its target. If the target's own close is one of them the call reverts with `UnknownPosition`: the
+position is leaving by its close, and `poke` executes that for the execution bounty instead.
+
+A slow keeper is safe for the contract's funds. What it costs is the requester's choice of block
+described above, and positions that stay under water longer than they should, whose shortfall is
+charged to their own side.
 
 ## Releases
 
 | Version | Mordor                                                                                             | Salt label                |
 | ------- | -------------------------------------------------------------------------------------------------- | ------------------------- |
 | v0.1.0  | `0x57dcA20C28c07184184904E8F94241d285ada396` ([record](../deployments/archive/mordor-v0.1.0.json)) | `chippr.hash-perp.v0.1.0` |
-| v0.2.0  | not deployed yet                                                                                   | `chippr.hash-perp.v0.2.0` |
+| v0.2.0  | was not deployed                                                                                   | `chippr.hash-perp.v0.2.0` |
+| v0.3.0  | not deployed yet                                                                                   | `chippr.hash-perp.v0.3.0` |
+
+v0.2.0 was superseded by v0.3.0 before it was deployed: its reviews left findings open that needed
+a change of mechanism ([security.md](security.md)).
 
 A release is a new contract at a new address; nothing migrates. Before recording a new deployment,
 close the positions in the old one and withdraw, because the dapp follows `deployments/<network>.json`
@@ -101,4 +144,4 @@ anyone who calls it directly.
 
 Any edit to the contract, the compiler settings or the parameters changes the init code hash and
 therefore the address. Bump the salt label for a new release so that addresses do not collide in
-discussion: `CREATE2_SALT=chippr.hash-perp.v0.3.0`.
+discussion: `CREATE2_SALT=chippr.hash-perp.v0.4.0`.

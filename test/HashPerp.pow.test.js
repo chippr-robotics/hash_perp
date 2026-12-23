@@ -39,7 +39,7 @@ describe("HashPerp on the DIFFICULTY opcode", function () {
     await setDifficulty(largest);
     // With the largest unit the index is still above zero there.
     const perp = await (await ethers.getContractFactory("HashPerp")).deploy(params({ unitHashrate: 10n ** 18n }));
-    expect(await perp.emaDifficulty()).to.equal(largest);
+    expect(await perp.lastDifficulty()).to.equal(largest);
     const at = BigInt(await ethers.provider.getBlockNumber());
     const index = hashprice(blockReward(at, 5_000_000n), largest, 10n ** 18n);
     expect(index).to.be.gt(0n);
@@ -75,72 +75,64 @@ describe("HashPerp on the DIFFICULTY opcode", function () {
     await perp.waitForDeployment();
     const deployedAt = BigInt(perp.deploymentTransaction().blockNumber ?? (await ethers.provider.getBlockNumber()));
     expect(await mixHashOf(deployedAt)).to.equal(first);
-    expect(await perp.emaDifficulty()).to.equal(first);
+    expect(await perp.lastDifficulty()).to.equal(first);
     expect(await perp.lastIndex()).to.equal(hashprice(blockReward(deployedAt, p.eraLength), first, p.unitHashrate));
 
     const second = 4_500_000_000_000_000n;
     await setDifficulty(second);
-    await perp.poke();
+    await perp.poke(0);
     const block = BigInt(await ethers.provider.getBlockNumber());
     expect(await mixHashOf(block)).to.equal(second);
-    // The window is one block, so the average is the opcode's value.
-    expect(await perp.emaDifficulty()).to.equal(second);
+    expect(await perp.lastDifficulty()).to.equal(second);
     expect(await perp.lastIndex()).to.equal(hashprice(blockReward(block, p.eraLength), second, p.unitHashrate));
   });
 
-  it("holds the average when the opcode reports zero after deployment", async function () {
+  it("holds the index when the opcode reports zero after deployment", async function () {
     const first = 3_000_000_000_000_000n;
     await setDifficulty(first);
     const perp = await (await ethers.getContractFactory("HashPerp")).deploy(params());
     await perp.waitForDeployment();
+    const index = await perp.lastIndex();
     await setDifficulty(0n);
-    await perp.poke();
-    expect(await perp.emaDifficulty()).to.equal(first);
+    await perp.poke(0);
+    expect(await perp.lastDifficulty()).to.equal(first);
+    expect(await perp.lastIndex()).to.equal(index);
+    expect((await perp.getMarket()).difficulty).to.equal(first);
   });
 
-  it("charges no lead when the opcode reports zero", async function () {
-    const [alice, bob, carol] = await ethers.getSigners();
+  it("runs a request through its notice on the opcode's own difficulty", async function () {
+    const [alice, bob, keeper] = await ethers.getSigners();
     const first = 3_000_000_000_000_000n;
+    const p = params({ fundingK: 0n, executionBounty: 10n ** 15n });
     await setDifficulty(first);
-    const p = params({ feeRatio: 10n ** 16n, emaWindowBlocks: 270n });
     const perp = await (await ethers.getContractFactory("HashPerp")).deploy(p);
     await perp.waitForDeployment();
-    const size = 10n ** 18n;
     const index = await perp.lastIndex();
-    const up = (a, b) => (a + b - 1n) / b;
-    const flatOn = (exposure, at) => up(up(exposure * at, 10n ** 18n) * p.feeRatio, 10n ** 18n);
-    const flatAt = (at) => flatOn(size, at);
-    const value = 4n * index;
-    const eventOf = async (tx, name) => {
-      const receipt = await (await tx).wait();
-      return receipt.logs.map((l) => perp.interface.parseLog(l)).find((l) => l?.name === name).args;
-    };
+    const size = 10n ** 18n;
+    const margin = 2n * index;
     // Hardhat derives each block's value from the last, so it is set again before every block.
     await setDifficulty(first);
-    await perp.connect(alice).openPosition(true, size, 2n * index, 0, ethers.MaxUint256, 0, { value });
+    await perp.connect(alice).requestOpen(true, size, margin, { value: margin + p.executionBounty });
+    await setDifficulty(first);
+    await perp.connect(bob).requestOpen(false, size, margin, { value: margin + p.executionBounty });
+    for (let i = 0n; i < p.noticeBlocks; i++) {
+      await setDifficulty(first);
+      await network.provider.send("evm_mine", []);
+    }
+    await setDifficulty(first);
+    await perp.connect(keeper).poke(2);
+    expect((await perp.getMarket()).longOpenInterest).to.equal(size);
+    expect((await perp.getMarket()).shortOpenInterest).to.equal(size);
 
-    // With a difficulty to read, a short that arrives when the index is about to fall pays for
-    // the fall: at twice the difficulty the index would be half.
-    await setDifficulty(first * 2n);
-    const withLead = await eventOf(
-      perp.connect(bob).openPosition(false, size, 2n * index, 0, ethers.MaxUint256, ethers.MaxUint256, { value }),
-      "PositionOpened",
-    );
-    const fallen = await perp.lastIndex();
-    expect(withLead.feeToLongs).to.equal(flatAt(fallen) + (fallen - index / 2n));
-
-    // With none there is nothing to measure the lead against, and the flat fee stands: for a
-    // short entering, which would otherwise be charged the whole index, and for a long leaving.
-    await setDifficulty(0n);
-    const entering = await eventOf(
-      perp.connect(carol).openPosition(false, size, 2n * index, 0, ethers.MaxUint256, ethers.MaxUint256, { value }),
-      "PositionOpened",
-    );
-    expect(await perp.lastIndex()).to.equal(fallen);
-    // Carol takes half of Bob's unit of the match.
-    expect([entering.feeToLongs, entering.feeToShorts]).to.deep.equal([0n, flatOn(size / 2n, fallen)]);
-    await setDifficulty(0n);
-    const leaving = await eventOf(perp.connect(alice).closePosition(1, 0), "PositionClosed");
-    expect([leaving.feeToLongs, leaving.feeToShorts]).to.deep.equal([0n, flatAt(fallen)]);
+    // Difficulty falls by a quarter: the index rises by a third, and the long is paid by the short.
+    const second = (first * 3n) / 4n;
+    await setDifficulty(second);
+    await perp.connect(keeper).poke(0);
+    const block = BigInt(await ethers.provider.getBlockNumber());
+    const moved = hashprice(blockReward(block, p.eraLength), second, p.unitHashrate);
+    expect(await perp.lastIndex()).to.equal(moved);
+    expect(await perp.previewEquity(1)).to.equal(margin + (moved - index));
+    expect(await perp.previewEquity(2)).to.equal(margin - (moved - index));
+    expect(await perp.marginBalance(keeper.address)).to.equal(2n * p.executionBounty);
   });
 });

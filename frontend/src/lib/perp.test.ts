@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
   WAD,
+  dueRequests,
   effectiveSize,
   fundingPerInterval,
   fundingRate,
   liquidationMove,
+  maintenanceIndex,
   mulDivUp,
   notional,
+  positionStatus,
   premium,
+  requiredMargin,
   sideScale,
   skew,
 } from "./perp";
@@ -68,6 +72,58 @@ describe("notional", () => {
     expect(notional(u(2), 3n * WAD)).toBe(6n * WAD);
     expect(mulDivUp(0n, 5n, 3n)).toBe(0n);
     expect(mulDivUp(10n, 1n, 3n)).toBe(4n);
+  });
+});
+
+describe("margin for a request", () => {
+  it("is the initial ratio of notional, rounded up twice like the contract", () => {
+    // 5 units at an index of 2: notional 10, 150% of it is 15.
+    expect(requiredMargin(u(5), 2n * WAD, (150n * WAD) / 100n)).toBe(15n * WAD);
+    // 1 wei of size at an index of 1 wei: notional rounds up to 1 wei, and 150% of that to 2.
+    expect(requiredMargin(1n, 1n, (150n * WAD) / 100n)).toBe(2n);
+    expect(requiredMargin(0n, 2n * WAD, (150n * WAD) / 100n)).toBe(0n);
+  });
+
+  it("finds the index at which a position would open below maintenance", () => {
+    // Margin 15.15 on 5 units, maintenance 85%: the requirement is 4.25 per unit of index.
+    const at = maintenanceIndex(u(5), (1515n * WAD) / 100n, (85n * WAD) / 100n);
+    expect(at).toBe(((1515n * WAD) / 100n) * WAD / ((u(5) * 85n) / 100n));
+    expect(at! > 3n * WAD && at! < 4n * WAD).toBe(true);
+    expect(maintenanceIndex(0n, WAD, (85n * WAD) / 100n)).toBeUndefined();
+  });
+});
+
+describe("position status", () => {
+  const pending = { active: false, activeFromBlock: 105n, closeFromBlock: 0n };
+  const open = { active: true, activeFromBlock: 105n, closeFromBlock: 0n };
+  const closing = { active: true, activeFromBlock: 105n, closeFromBlock: 220n };
+
+  it("counts down a requested position and reports it due from its block on", () => {
+    expect(positionStatus(pending, 100n)).toEqual({ state: "pending", fromBlock: 105n, blocksLeft: 5n, due: false });
+    expect(positionStatus(pending, 104n)).toEqual({ state: "pending", fromBlock: 105n, blocksLeft: 1n, due: false });
+    expect(positionStatus(pending, 105n)).toEqual({ state: "pending", fromBlock: 105n, blocksLeft: 0n, due: true });
+    expect(positionStatus(pending, 400n)).toEqual({ state: "pending", fromBlock: 105n, blocksLeft: 0n, due: true });
+  });
+
+  it("reports an open position with nothing waiting", () => {
+    expect(positionStatus(open, 100n)).toEqual({ state: "active", blocksLeft: 0n, due: false });
+    expect(positionStatus(open, 1_000n)).toEqual({ state: "active", blocksLeft: 0n, due: false });
+  });
+
+  it("counts down a close from the block it was requested for", () => {
+    expect(positionStatus(closing, 200n)).toEqual({ state: "closing", fromBlock: 220n, blocksLeft: 20n, due: false });
+    expect(positionStatus(closing, 220n)).toEqual({ state: "closing", fromBlock: 220n, blocksLeft: 0n, due: true });
+  });
+});
+
+describe("request queue", () => {
+  it("counts the requests whose block has come", () => {
+    const queue = [{ executableFromBlock: 10n }, { executableFromBlock: 10n }, { executableFromBlock: 11n }, { executableFromBlock: 20n }];
+    expect(dueRequests(queue, 9n)).toBe(0);
+    expect(dueRequests(queue, 10n)).toBe(2);
+    expect(dueRequests(queue, 11n)).toBe(3);
+    expect(dueRequests(queue, 99n)).toBe(4);
+    expect(dueRequests([], 99n)).toBe(0);
   });
 });
 

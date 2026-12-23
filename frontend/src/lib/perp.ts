@@ -3,11 +3,11 @@
 
 export const WAD = 10n ** 18n;
 
+/** The contract's deployment parameters, in the order of its `Params` struct. */
 export type Params = {
   eraLength: bigint;
   unitHashrate: bigint;
-  emaWindowBlocks: bigint;
-  emaSampleCapBlocks: bigint;
+  noticeBlocks: bigint;
   fundingIntervalBlocks: bigint;
   initialMarginRatio: bigint;
   maintenanceMarginRatio: bigint;
@@ -16,9 +16,12 @@ export type Params = {
   fundingK: bigint;
   fundingCap: bigint;
   minNotional: bigint;
-  feeRatio: bigint;
   maxOpenInterest: bigint;
+  executionBounty: bigint;
 };
+
+/** Requests `poke` is asked to execute from this page. */
+export const POKE_REQUESTS = 8n;
 
 export const abs = (x: bigint): bigint => (x < 0n ? -x : x);
 export const min = (a: bigint, b: bigint): bigint => (a < b ? a : b);
@@ -57,6 +60,11 @@ export function fundingRate(
 /** Notional in wei of `size` (18 decimals) at `index`, rounded up as the contract does on entry. */
 export function notional(size: bigint, index: bigint): bigint {
   return mulDivUp(size, index, WAD);
+}
+
+/** Margin the contract requires to request `size` at `index`: the initial ratio of notional, both rounded up. */
+export function requiredMargin(size: bigint, index: bigint, initialMarginRatio: bigint): bigint {
+  return mulDivUp(notional(size, index), initialMarginRatio, WAD);
 }
 
 /** Size that carries index exposure for a position of `size` on a side with `sideOi`. */
@@ -128,4 +136,46 @@ export function liquidationMove(args: {
     return { kind: "move", index: index - delta, changeWad: -((delta * WAD) / index) };
   }
   return { kind: "move", index: index + delta, changeWad: (delta * WAD) / index };
+}
+
+/**
+ * Where a position is in its life. `pending`: requested, waiting out its notice, on no side.
+ * `active`: on its side with no close requested. `closing`: on its side, close requested and
+ * waiting out its notice.
+ */
+export type PositionState = "pending" | "active" | "closing";
+
+export type PositionStatus = {
+  state: PositionState;
+  /** First block the waiting request can be executed in. Undefined when nothing is waiting. */
+  fromBlock?: bigint;
+  /** Blocks until then, as of `blockNumber`. Zero when the request is due. */
+  blocksLeft: bigint;
+  /** The request's notice has run out: the next call that touches the market executes it. */
+  due: boolean;
+};
+
+export function positionStatus(
+  p: { active: boolean; activeFromBlock: bigint; closeFromBlock: bigint },
+  blockNumber: bigint,
+): PositionStatus {
+  if (p.active && p.closeFromBlock === 0n) return { state: "active", blocksLeft: 0n, due: false };
+  const fromBlock = p.active ? p.closeFromBlock : p.activeFromBlock;
+  const blocksLeft = max(0n, fromBlock - blockNumber);
+  return { state: p.active ? "closing" : "pending", fromBlock, blocksLeft, due: blocksLeft === 0n };
+}
+
+/** How many queued requests can be executed as of `blockNumber`. The queue is oldest first. */
+export function dueRequests(requests: ReadonlyArray<{ executableFromBlock: bigint }>, blockNumber: bigint): number {
+  return requests.filter((r) => r.executableFromBlock <= blockNumber).length;
+}
+
+/**
+ * The index above which a position with `margin` and no profit or loss is below its maintenance
+ * margin: `margin / (maintenanceRatio × size)`. A requested position has exactly its margin when
+ * it opens, so this is the index at which it would open liquidatable.
+ */
+export function maintenanceIndex(size: bigint, margin: bigint, maintenanceRatio: bigint): bigint | undefined {
+  const perIndex = (size * maintenanceRatio) / WAD;
+  return perIndex === 0n ? undefined : (margin * WAD) / perIndex;
 }

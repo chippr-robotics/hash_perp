@@ -1,17 +1,18 @@
 import { useState } from "react";
 import { symbol } from "../config/chains";
 import type { AppData } from "../hooks/useAppData";
-import { useEntryFee } from "../hooks/useHashPerp";
 import { useTx } from "../hooks/useTx";
-import { formatBlocksDuration, formatCoin, formatIndex, formatPercent, formatSignedCoin, formatSize, parseAmount } from "../lib/format";
-import { WAD, effectiveSize, fundingPerInterval, liquidationMove, min, mulDivUp, notional, type LiquidationMove } from "../lib/perp";
+import { formatBlocksDuration, formatCoin, formatIndex, formatPercent, formatSize, parseAmount } from "../lib/format";
+import { WAD, maintenanceIndex, min, mulDivUp, notional, requiredMargin, type LiquidationMove } from "../lib/perp";
 import { Button, Card, Field, Row, cn } from "./ui";
 
 const SIZE_PRESETS = ["0.5", "1", "5", "25", "100"];
-/** The index may move this far, either way, between the preview and the block that mines the order. */
-const TOLERANCE_BPS = 100n;
-/** The entry fee may come in this much of notional above the quote before the order is rejected. */
-const FEE_ROOM_BPS = 25n;
+/**
+ * The contract checks margin against the index of the block that mines the request. The ticket
+ * sizes margin for an index this far above the one shown, so a small rise before then does not
+ * reject the request. The whole of it is the position's own margin.
+ */
+const HEADROOM_BPS = 100n;
 
 export function describeLiquidation(move: LiquidationMove): string {
   switch (move.kind) {
@@ -25,17 +26,15 @@ export function describeLiquidation(move: LiquidationMove): string {
 }
 
 export function Ticket({ data }: { data: AppData }) {
-  const { market, params, minSize, unit } = data;
+  const { market, params, minSize, unit, blockTimeMs } = data;
   const { send, busy } = useTx();
   const [isLong, setIsLong] = useState(false);
   const [sizeText, setSizeText] = useState("1");
   const [multipleChoice, setMultipleChoice] = useState(0);
-  const parsedSize = parseAmount(sizeText);
-  const feeQuery = useEntryFee(isLong, parsedSize, data.live);
 
   if (!market || !params || minSize === undefined) {
     return (
-      <Card title="Open a position">
+      <Card title="Request a position">
         <p className="text-sm text-muted">{data.deploy === "checking" ? "Looking for the contract…" : "The order ticket appears once the contract is deployed on this network."}</p>
       </Card>
     );
@@ -46,39 +45,27 @@ export function Ticket({ data }: { data: AppData }) {
   const multiple = Math.min(maxMultiple, Math.max(minMultiple, multipleChoice));
 
   const index = market.index;
-  const size = parsedSize;
-  const minIndex = (index * (10_000n - TOLERANCE_BPS)) / 10_000n;
-  const maxIndex = mulDivUp(index, 10_000n + TOLERANCE_BPS, 10_000n);
-  const entryNotional = size === null ? 0n : notional(size, index);
-  // Margin is sized against the top of the accepted range, so the order cannot fail for margin
-  // wherever the index lands inside it.
-  const margin = size === null ? 0n : mulDivUp(notional(size, maxIndex), BigInt(multiple) * (WAD / 100n), WAD);
-  // The fee is set in the block that mines the order: it follows the index and how far the
-  // average is behind difficulty. The order carries a limit a little above the quote, and what is
-  // not charged stays in the margin balance.
-  const fee = size === null ? 0n : feeQuery.data;
-  const maxFee =
-    fee === undefined || size === null ? 0n : fee + mulDivUp(notional(size, maxIndex), FEE_ROOM_BPS, 10_000n);
+  const size = parseAmount(sizeText);
+  const notionalNow = size === null ? 0n : notional(size, index);
+  const required = size === null ? 0n : requiredMargin(size, index, params.initialMarginRatio);
+  const margin =
+    size === null ? 0n : mulDivUp(notional(size, mulDivUp(index, 10_000n + HEADROOM_BPS, 10_000n)), BigInt(multiple) * (WAD / 100n), WAD);
+  const bounty = params.executionBounty;
   const balance = data.marginBalance ?? 0n;
-  const fromBalance = min(margin + maxFee, balance);
-  const fromWallet = margin + maxFee - fromBalance;
-  const sideOi = isLong ? market.longOpenInterest : market.shortOpenInterest;
-  const room = params.maxOpenInterest > sideOi ? params.maxOpenInterest - sideOi : 0n;
+  const fromBalance = min(margin + bounty, balance);
+  const fromWallet = margin + bounty - fromBalance;
 
-  const longAfter = market.longOpenInterest + (isLong && size ? size : 0n);
-  const shortAfter = market.shortOpenInterest + (!isLong && size ? size : 0n);
-  const sideAfter = isLong ? longAfter : shortAfter;
-  const otherAfter = isLong ? shortAfter : longAfter;
-  const effective = size === null ? 0n : effectiveSize(size, sideAfter, otherAfter);
-  const funding = size === null ? 0n : fundingPerInterval(isLong, size, longAfter, shortAfter, index, params);
-  const liquidation = liquidationMove({
-    isLong,
-    effectiveSize: effective,
-    size: size ?? 0n,
-    equity: margin,
-    maintenanceRatio: params.maintenanceMarginRatio,
-    index,
-  });
+  // The limit counts positions that are waiting to open as well as those that are open.
+  const sideTotal = isLong ? market.longOpenInterest + market.longPending : market.shortOpenInterest + market.shortPending;
+  const room = params.maxOpenInterest > sideTotal ? params.maxOpenInterest - sideTotal : 0n;
+
+  const notice = params.noticeBlocks;
+  const noticeTime = formatBlocksDuration(notice, blockTimeMs);
+  // The request is mined in the block after the latest at the earliest, and the notice counts from there.
+  const opensAt = market.blockNumber + 1n + notice;
+  // A requested position has exactly its margin when it opens, so this is where it would open
+  // below maintenance.
+  const maintenanceAt = size === null ? undefined : maintenanceIndex(size, margin, params.maintenanceMarginRatio);
 
   const problem =
     data.blocked ??
@@ -88,31 +75,29 @@ export function Ticket({ data }: { data: AppData }) {
         ? "Enter a size."
         : size < minSize
           ? `The smallest position is ${formatSize(minSize, 6)} ${unit}.`
-          : entryNotional < params.minNotional
+          : notionalNow < params.minNotional
             ? `Notional must be at least ${formatCoin(params.minNotional)} ${symbol}.`
             : size > room
-              ? `The ${isLong ? "long" : "short"} side is limited to ${formatSize(params.maxOpenInterest)} ${unit}; ${formatSize(room)} ${unit} more can be opened.`
-              : fee === undefined
-                ? "Reading the entry fee…"
-                : data.walletBalance !== undefined && fromWallet > data.walletBalance
-                  ? `You need ${formatCoin(fromWallet)} ${symbol} more than your margin balance, and your wallet holds less.`
-                  : undefined);
+              ? `The ${isLong ? "long" : "short"} side is limited to ${formatSize(params.maxOpenInterest)} ${unit}, counting positions waiting to open; ${formatSize(room)} ${unit} more can be requested.`
+              : data.walletBalance !== undefined && fromWallet > data.walletBalance
+                ? `You need ${formatCoin(fromWallet)} ${symbol} more than your margin balance, and your wallet holds less.`
+                : undefined);
 
   const note = isLong
     ? "A long receives the floating hashprice. It gains when the index rises: hashrate leaves the network, so difficulty falls."
-    : "A miner shorts to lock in today's hashprice. If hashrate joins and the index falls, the short gains and offsets weaker mining revenue.";
+    : "A miner shorts to lock in hashprice. If hashrate joins and the index falls, the short gains and offsets weaker mining revenue.";
 
   function submit() {
     if (problem || size === null) return;
-    void send(`Open ${isLong ? "long" : "short"} ${formatSize(size)} ${unit}`, {
-      functionName: "openPosition",
-      args: [isLong, size, margin, minIndex, maxIndex, maxFee],
+    void send(`Request ${isLong ? "long" : "short"} ${formatSize(size)} ${unit}`, {
+      functionName: "requestOpen",
+      args: [isLong, size, margin],
       value: fromWallet,
     });
   }
 
   return (
-    <Card title="Open a position">
+    <Card title="Request a position">
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -170,38 +155,35 @@ export function Ticket({ data }: { data: AppData }) {
           className="mt-3 w-full accent-jade"
         />
         <p className="mt-1 text-xs text-muted">
-          The contract requires {formatPercent(params.initialMarginRatio, 0)} of notional at the index of the block that mines your order. The ticket sizes margin for
-          the top of the range it accepts, 1% above the index shown.
+          Notional is size × index. The contract requires margin of {formatPercent(params.initialMarginRatio, 0)} of notional at the index of the block that mines your
+          request. The ticket sizes margin for an index 1% above the one shown, so a small rise before then does not reject it.
         </p>
 
         <dl className="mt-4 grid gap-2 font-mono text-sm">
-          <Row k="Entry index" v={formatIndex(index)} />
-          <Row k="Entry notional" v={`${formatCoin(entryNotional)} ${symbol}`} />
-          <Row k="Margin to lock" v={`${formatCoin(margin)} ${symbol}`} />
-          <Row k="Entry fee now" v={fee === undefined ? "—" : `${formatCoin(fee, 6)} ${symbol}`} />
-          <Row k="Fee limit" v={fee === undefined ? "—" : `${formatCoin(maxFee, 6)} ${symbol}`} />
+          <Row k="Index now" v={<span data-testid="ticket-index">{formatIndex(index)}</span>} />
+          <Row k="Notional at the index now" v={`${formatCoin(notionalNow)} ${symbol}`} />
+          <Row k="Required margin now" v={`${formatCoin(required)} ${symbol}`} />
+          <Row k="Margin to lock" v={<span data-testid="ticket-margin">{`${formatCoin(margin)} ${symbol}`}</span>} />
+          <Row k="Execution bounty" v={<span data-testid="ticket-bounty">{`${formatCoin(bounty, 6)} ${symbol}`}</span>} />
           <Row k="From margin balance" v={`${formatCoin(fromBalance)} ${symbol}`} />
           <Row k="From wallet" v={`${formatCoin(fromWallet)} ${symbol}`} />
+          <Row k="Notice" v={<span data-testid="ticket-notice">{`${notice.toLocaleString("en-US")} blocks, ${noticeTime}`}</span>} />
+          <Row k="Opens from about block" v={<span data-testid="ticket-opens">{opensAt.toLocaleString("en-US")}</span>} />
           <Row
-            k="Exposed after this order"
-            v={size === null ? "—" : `${formatSize(effective)} of ${formatSize(size)} ${unit}`}
-            tone={size !== null && effective < size ? "copper" : "neutral"}
-          />
-          <Row k="Liquidation index" v={size === null ? "—" : describeLiquidation(liquidation)} />
-          <Row
-            k={`Funding / ${params.fundingIntervalBlocks.toString()} blocks`}
-            v={`${formatSignedCoin(funding, 6)} ${symbol}`}
-            tone={funding > 0n ? "jade" : funding < 0n ? "copper" : "neutral"}
+            k="Liquidatable if above"
+            v={size === null || maintenanceAt === undefined || index === 0n ? "—" : `${formatIndex(maintenanceAt)} (${formatPercent(((maintenanceAt - index) * WAD) / index, 0, true)})`}
           />
         </dl>
+        <p className="mt-3 rounded-xl border border-copper/60 bg-copper-dim/40 px-3 py-2 text-xs text-fg" data-testid="ticket-binding">
+          This request is binding. It cannot be withdrawn or changed. The position opens {notice.toLocaleString("en-US")} blocks after the request is mined ({noticeTime}), at the
+          index of the block that executes it, whatever that index is. It is not the index shown above.
+        </p>
         <p className="mt-2 text-xs text-muted">
-          The entry fee is paid to the positions your order takes exposure from or gives it to:{" "}
-          {formatPercent(params.feeRatio, 2)} of the notional of that exposure, plus any move in the index that this
-          block's difficulty already implies in your favour. An order that is not matched pays nothing. Closing is
-          charged the same way. The fee limit is sent with the order; what is not charged stays in your margin balance.
-          Exposure and funding change as others open and close. A funding interval is{" "}
-          {formatBlocksDuration(params.fundingIntervalBlocks, data.headers?.blockTimeMs || 13_000n)}. Your order is
-          rejected if the index moves more than 1% either way, or the fee rises above the limit, before it is mined.
+          The execution bounty is paid to whoever sends the transaction that opens the position once the notice has run out. Any transaction that touches the market
+          does that, yours included. Until the position opens, its margin is held apart: it has no exposure, pays and receives nothing, and cannot be liquidated. You
+          can add margin while you wait, but not remove it. How much of the position is exposed, and the funding it pays or receives, depend on both sides of the
+          market when it opens and change as others open and close. If the index is above the last figure in the list when the position opens, its margin is below{" "}
+          {formatPercent(params.maintenanceMarginRatio, 0)} of notional and it can be liquidated at once.
         </p>
 
         {problem ? (
@@ -211,7 +193,7 @@ export function Ticket({ data }: { data: AppData }) {
         ) : null}
 
         <Button type="submit" variant={isLong ? "jade" : "copper"} disabled={busy || Boolean(problem)} className="mt-4 min-h-12 w-full">
-          {isLong ? "Open long" : "Open short"}
+          {isLong ? "Request long" : "Request short"}
         </Button>
       </form>
     </Card>

@@ -62,10 +62,10 @@ function Stats({ data }: { data: AppData }) {
   const latest = headers?.latest;
 
   const blockNumber = market?.blockNumber ?? latest?.block;
-  const spotDifficulty = market?.spotDifficulty ?? latest?.difficulty;
+  const difficulty = market?.difficulty ?? latest?.difficulty;
   const reward = market?.blockReward ?? (blockNumber !== undefined ? blockReward(blockNumber, eraLength) : undefined);
   const blockTimeMs = headers?.blockTimeMs ?? 0n;
-  const hashrate = spotDifficulty !== undefined && blockTimeMs > 0n ? networkHashrate(spotDifficulty, blockTimeMs) : undefined;
+  const hashrate = difficulty !== undefined && blockTimeMs > 0n ? networkHashrate(difficulty, blockTimeMs) : undefined;
 
   const first = headers?.points.find((p) => p.spot > 0n);
   const windowChange = first && latest && latest.spot > 0n && first.block !== latest.block ? ((latest.spot - first.spot) * WAD) / first.spot : undefined;
@@ -76,10 +76,10 @@ function Stats({ data }: { data: AppData }) {
   const index = market?.index ?? (noDifficulty ? undefined : latest?.spot);
   const premium = market && market.index > 0n ? ((market.mark - market.index) * WAD) / market.index : 0n;
   const rate = market?.fundingRate ?? 0n;
-  const emaGap = market && market.spotDifficulty > 0n ? ((market.emaDifficulty - market.spotDifficulty) * WAD) / market.spotDifficulty : undefined;
 
   const mine = data.account ? data.positions.filter((v) => v.position.owner.toLowerCase() === data.account!.toLowerCase()) : [];
   const equity = mine.reduce((sum, v) => sum + v.equity, 0n);
+  const waiting = mine.filter((v) => !v.position.active).length;
 
   return (
     <section className="grid grid-cols-2 gap-3 lg:grid-cols-5" aria-label="Market summary">
@@ -100,7 +100,7 @@ function Stats({ data }: { data: AppData }) {
       <Stat
         label="Funding"
         value={market ? formatPercent(rate < 0n ? -rate : rate, 3) : "—"}
-        unit={params ? `per ${params.fundingIntervalBlocks.toString()} blocks, ${formatBlocksDuration(params.fundingIntervalBlocks, blockTimeMs || 13_000n)}` : "needs the contract"}
+        unit={params ? `per ${params.fundingIntervalBlocks.toString()} blocks, ${formatBlocksDuration(params.fundingIntervalBlocks, data.blockTimeMs)}` : "needs the contract"}
         hint={market ? (rate > 0n ? "Longs pay shorts" : rate < 0n ? "Shorts pay longs" : "No funding due") : undefined}
         tone={rate === 0n ? "neutral" : "copper"}
       />
@@ -109,8 +109,8 @@ function Stats({ data }: { data: AppData }) {
         value={hashrate !== undefined && !noDifficulty ? formatHashrate(hashrate) : "—"}
         unit={blockNumber !== undefined && reward !== undefined ? `Block ${blockNumber.toLocaleString("en-US")} · reward ${formatCoin(reward, 4)}` : "reading headers"}
         hint={
-          spotDifficulty !== undefined
-            ? `Era ${blockNumber !== undefined ? (era(blockNumber, eraLength) + 1n).toString() : "—"} · difficulty ${formatCompact(spotDifficulty)}${emaGap !== undefined ? ` · EMA ${formatPercent(emaGap, 1, true)}` : ""}`
+          difficulty !== undefined
+            ? `Era ${blockNumber !== undefined ? (era(blockNumber, eraLength) + 1n).toString() : "—"} · difficulty ${formatCompact(difficulty)}`
             : undefined
         }
       />
@@ -118,7 +118,7 @@ function Stats({ data }: { data: AppData }) {
         label="Your account"
         value={data.account && data.marginBalance !== undefined ? `${formatCoin(data.marginBalance + equity, 2)} ${symbol}` : "—"}
         unit={data.account ? (data.marginBalance !== undefined ? `${formatCoin(data.marginBalance, 2)} free` : data.live ? "reading" : "no contract") : "wallet not connected"}
-        hint={data.account && data.live ? `${mine.length} open` : undefined}
+        hint={data.account && data.live ? `${mine.length - waiting} open${waiting > 0 ? `, ${waiting} waiting to open` : ""}` : undefined}
         className="col-span-2 lg:col-span-1"
       />
     </section>

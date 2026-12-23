@@ -7,7 +7,7 @@ import { formatBlocksDuration, formatCoin, formatCompact, formatIndex, formatPer
 import { blockReward, era, nextEraBlock } from "../lib/hashprice";
 import { WAD, sideScale } from "../lib/perp";
 
-const WRITE_ORDER = ["deposit", "withdraw", "openPosition", "closePosition", "addMargin", "removeMargin", "liquidate", "poke"];
+const WRITE_ORDER = ["deposit", "withdraw", "requestOpen", "requestClose", "addMargin", "removeMargin", "liquidate", "poke"];
 const VIEW_ORDER = [
   "getIndex",
   "getMark",
@@ -15,12 +15,26 @@ const VIEW_ORDER = [
   "getMarket",
   "getParams",
   "getMarginBalance",
-  "previewEntryFee",
   "getPosition",
   "previewEquity",
   "previewPosition",
-  "openPositionCount",
-  "getOpenPositions",
+  "positionCount",
+  "getPositions",
+  "queuedRequests",
+  "getRequests",
+];
+
+/**
+ * From scripts/research/assumptions.js, a model of ETC's difficulty rule: a fifth of the hashrate
+ * leaves, and somebody who has seen it asks to trade 100 blocks later. The index move still to come
+ * when a notice of that many blocks has run out.
+ */
+const MOVE_LEFT_AFTER_NOTICE: ReadonlyArray<readonly [blocks: number, left: string]> = [
+  [0, "20.6%"],
+  [270, "16.7%"],
+  [1_640, "6.0%"],
+  [3_300, "1.8%"],
+  [6_600, "0.2%"],
 ];
 
 function typeName(parameter: AbiParameter): string {
@@ -40,12 +54,11 @@ function signature(name: string): string | undefined {
 const surface = (names: string[]): string => names.map(signature).filter(Boolean).join("\n");
 
 export function Mechanics({ data }: { data: AppData }) {
-  const { params, market, headers, unit, unitHashrate, eraLength } = data;
-  const blockTimeMs = headers?.blockTimeMs || 13_000n;
+  const { params, market, headers, unit, unitHashrate, eraLength, blockTimeMs } = data;
 
   const blockNumber = market?.blockNumber ?? headers?.latest.block;
   const reward = market?.blockReward ?? (blockNumber !== undefined ? blockReward(blockNumber, eraLength) : undefined);
-  const spot = market?.spotDifficulty ?? headers?.latest.difficulty;
+  const difficulty = market?.difficulty ?? headers?.latest.difficulty;
   const index = market?.index ?? headers?.latest.spot;
   const nextEra = blockNumber !== undefined ? nextEraBlock(blockNumber, eraLength) : undefined;
   const nextReward = nextEra !== undefined ? blockReward(nextEra, eraLength) : undefined;
@@ -54,7 +67,6 @@ export function Mechanics({ data }: { data: AppData }) {
   const initial = pct(params?.initialMarginRatio);
   const maintenance = pct(params?.maintenanceMarginRatio);
   const penalty = pct(params?.liquidationPenaltyRatio);
-  const fee = pct(params?.feeRatio, 2);
   // A fully exposed short opened at the minimum: equity falls and the requirement rises with the index.
   const shortRoom = params
     ? formatPercent(
@@ -63,11 +75,12 @@ export function Mechanics({ data }: { data: AppData }) {
       )
     : undefined;
   const interval = params
-    ? `${params.fundingIntervalBlocks.toString()} blocks (${formatBlocksDuration(params.fundingIntervalBlocks, blockTimeMs)})`
+    ? `${params.fundingIntervalBlocks.toLocaleString("en-US")} blocks (${formatBlocksDuration(params.fundingIntervalBlocks, blockTimeMs)})`
     : "a fixed number of blocks";
-  const window = params
-    ? `${params.emaWindowBlocks.toString()} blocks (${formatBlocksDuration(params.emaWindowBlocks, blockTimeMs)})`
-    : "a fixed number of blocks";
+  const notice = params
+    ? `${params.noticeBlocks.toLocaleString("en-US")} blocks (${formatBlocksDuration(params.noticeBlocks, blockTimeMs)})`
+    : "a number of blocks fixed at deployment";
+  const bounty = params ? `${formatCoin(params.executionBounty, 6)} ${symbol}` : "an amount fixed at deployment";
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -78,6 +91,11 @@ export function Mechanics({ data }: { data: AppData }) {
           Hashprice is the block subsidy one {unit} of hashrate is expected to earn in a day. The contract has no expiry. Longs receive
           changes in that number and shorts pay them. Only {symbol} changes hands; no hashrate is delivered. There is one immutable contract
           with no owner, no upgrade path and no external price feed. The figures on this page are read from {chain.name}.
+        </p>
+        <p className="mt-3 max-w-3xl text-muted">
+          This page describes version 0.3 of the contract. It differs from earlier versions in three ways: the index is the block's own
+          difficulty with no averaging, every open and close is requested and executed after a notice, and there are no fees between
+          positions. Version 0.3 has not yet had an adversarial review.
         </p>
       </section>
 
@@ -109,37 +127,109 @@ export function Mechanics({ data }: { data: AppData }) {
         </Card>
       </section>
 
-      <Card title="The index, from chain data only">
+      <Card title="The index: this block's difficulty, and nothing else">
         <p className="text-sm text-muted">
           A hash wins a block with probability 1/difficulty, so one hash per second earns 86,400 × reward / difficulty
           per day. The target block time cancels out, so no block-time estimate is involved. The reward is the ECIP-1017
           schedule: 5 coins, multiplied by 4/5 every {eraLength.toLocaleString("en-US")} blocks on this chain.
-          Difficulty is smoothed: each time anyone touches the contract, an exponential moving average closes 1 − (1 −
-          1/window)<sup>blocks elapsed</sup> of its gap to the current block's difficulty, which is what a sample in
-          every one of those blocks would have done. The window is {window}; touched in every block, the average closes
-          63% of a gap in one window. One block's difficulty says little about a long gap, so a single call stands for
-          at most {params ? params.emaSampleCapBlocks.toString() : "a fixed number of"} blocks however long the contract
-          went untouched: whoever ends a quiet stretch cannot hand the average to the block of their choosing, and the
-          average catches up over the calls that follow.
+          Difficulty is the value in the header of the block that runs the transaction. It is not averaged.
         </p>
-        <pre className="mt-4 overflow-x-auto rounded-xl bg-bg p-4 font-mono text-xs leading-relaxed text-fg">{`index = 86400 × unit × reward(height) / emaDifficulty
+        <pre className="mt-4 overflow-x-auto rounded-xl bg-bg p-4 font-mono text-xs leading-relaxed text-fg">{`index = 86400 × unit × reward(height) / difficulty
 
-unit            = ${unitHashrate.toLocaleString("en-US")} H/s  (1 ${unit})
-height          = ${blockNumber !== undefined ? blockNumber.toLocaleString("en-US") : "—"}  (era ${blockNumber !== undefined ? (era(blockNumber, eraLength) + 1n).toString() : "—"})
-reward          = ${reward !== undefined ? formatCoin(reward, 6) : "—"} ${symbol}
-spot difficulty = ${spot !== undefined ? `${spot.toLocaleString("en-US")}  (${formatCompact(spot)})` : "—"}
-ema difficulty  = ${market ? `${market.emaDifficulty.toLocaleString("en-US")}  (${formatCompact(market.emaDifficulty)})` : "needs the contract"}
-index           = ${index !== undefined ? formatIndex(index) : "—"} ${symbol} per ${unit} per day${market ? "" : "  (spot, from the latest header)"}`}</pre>
+unit       = ${unitHashrate.toLocaleString("en-US")} H/s  (1 ${unit})
+height     = ${blockNumber !== undefined ? blockNumber.toLocaleString("en-US") : "—"}  (era ${blockNumber !== undefined ? (era(blockNumber, eraLength) + 1n).toString() : "—"})
+reward     = ${reward !== undefined ? formatCoin(reward, 6) : "—"} ${symbol}
+difficulty = ${difficulty !== undefined ? `${difficulty.toLocaleString("en-US")}  (${formatCompact(difficulty)})` : "—"}
+index      = ${index !== undefined ? formatIndex(index) : "—"} ${symbol} per ${unit} per day${market ? "" : "  (from the latest header)"}`}</pre>
         <p className="mt-3 text-sm text-muted">
-          Difficulty cannot jump. The protocol moves it by at most about a tenth of a percent per block upward and under five percent per
-          block downward, so the index is rate-limited by consensus, and it is the same value for every transaction in a block.
+          No averaging is needed because ETC's difficulty rule already limits how far one block can move it. Each block's difficulty
+          is its parent's, changed by a whole number of steps of 1/2048: at most two steps up, about 0.1%, and one step fewer for
+          every 9 seconds the block took to arrive. The largest fall is 99 steps, 4.8%, and needs about 15 minutes without a block.
+          A block producer can shift its own timestamp by a few seconds, which is worth one or two steps. So one block cannot put the
+          index far from where the last one left it, and the index is never out of date: it is the same value for every transaction
+          in a block, whether or not anyone touched the contract in the blocks before.
         </p>
+      </Card>
+
+      <Card title="Notice: nothing opens or closes at the index it was asked at">
+        <p className="text-sm text-muted">
+          Difficulty follows hashrate, but slowly. When hashrate leaves the network, blocks slow down at once and difficulty then
+          falls a little with every block for hours. Anyone watching block times knows which way the index is going before it gets
+          there. If a position could be opened or closed at the index of the block that asks, that knowledge would be paid for by
+          whoever is on the other side.
+        </p>
+        <p className="mt-3 text-sm text-muted">
+          So nothing is opened or closed when it is asked for. A position is requested, and opens after a notice of {notice} at the
+          index of the block that executes the request. A close is requested in the same way and happens a notice later. The notice
+          is fixed at deployment and is the same for everyone.
+        </p>
+        <div className="mt-4 overflow-x-auto">
+          <table className="w-full max-w-xl text-left font-mono text-xs">
+            <thead className="text-muted">
+              <tr>
+                <th scope="col" className="py-2 pr-4 font-normal uppercase tracking-wide">
+                  Notice (blocks)
+                </th>
+                <th scope="col" className="py-2 font-normal uppercase tracking-wide">
+                  Index move still to come when it runs out
+                </th>
+              </tr>
+            </thead>
+            <tbody className="text-fg">
+              {MOVE_LEFT_AFTER_NOTICE.map(([noticeBlocks, left]) => (
+                <tr key={noticeBlocks} className="border-t border-line">
+                  <td className="py-2 pr-4">{noticeBlocks.toLocaleString("en-US")}</td>
+                  <td className="py-2">{left}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <p className="mt-3 text-sm text-muted">
+          The table comes from a model of the difficulty rule, not from chain data. In it, a fifth of the hashrate leaves, which
+          will raise the index by 22.3% in the end, and somebody who has seen it asks to go long 100 blocks later. With no notice
+          they would collect the 20.6% still to come. After a notice of 6,600 blocks, about a day, 0.2% is left.
+          {params
+            ? ` This deployment's notice is ${params.noticeBlocks.toLocaleString("en-US")} blocks${params.noticeBlocks < 3_300n ? ", which is short: it is set for testing and leaves most of such a move to whoever asks first" : ""}.`
+            : ""}
+        </p>
+        <ol className="mt-3 grid list-decimal gap-2 pl-5 text-sm text-muted">
+          <li>
+            <span className="text-fg">A request is binding.</span> It cannot be withdrawn or changed. Margin for the position and a
+            bounty of {bounty} are taken when it is made. The margin must be at least {initial} of notional, which is size × index, at
+            the index when the request is made; the index when the position opens will be different.
+          </li>
+          <li>
+            <span className="text-fg">A requested position is on no side.</span> Until it opens it has no exposure, pays and receives
+            nothing, and cannot be liquidated. Its margin is held apart from both pots. Margin can be added to it but not removed.
+          </li>
+          <li>
+            <span className="text-fg">A position that is closing is still open.</span> It keeps its exposure, pays and receives
+            funding, and can be liquidated until the close is executed. It is then paid what it is worth at that block.
+          </li>
+          <li>
+            <span className="text-fg">Requests are executed first in, first out.</span> Opens and closes share one queue. Because the
+            notice is the same for all, they come due in the order they were made.
+          </li>
+          <li>
+            <span className="text-fg">Anyone executes them, for the bounty.</span> Every call that touches the market first executes up
+            to two requests that are due, and poke executes as many as its caller asks for. Whoever sends the transaction is credited
+            the bounty of each request it executes. The requester does not have to come back, and does not choose the block.
+          </li>
+        </ol>
+        {market ? (
+          <p className="mt-3 font-mono text-xs text-muted">
+            {market.queuedRequests.toString()} {market.queuedRequests === 1n ? "request is" : "requests are"} waiting
+            {market.queuedRequests > 0n ? `, the oldest executable from block ${market.nextExecutableFromBlock.toLocaleString("en-US")}` : ""} · block{" "}
+            {market.blockNumber.toLocaleString("en-US")}
+          </p>
+        ) : null}
       </Card>
 
       <Card title="Matching: only the matched size is exposed">
         <p className="text-sm text-muted">
-          There is no order book and no liquidity pool. Longs and shorts face each other directly. If longs total L and shorts total S,
-          only min(L, S) carries index exposure. The lighter side is fully exposed. The heavier side is scaled down pro rata: every
+          There is no order book and no liquidity pool. Longs and shorts face each other directly. If open longs total L and open shorts
+          total S, only min(L, S) carries index exposure. The lighter side is fully exposed. The heavier side is scaled down pro rata: every
           position on it carries min(L, S) / (its side's total) of its size. Each index move is then a transfer from one side to the other
           of exactly the same amount, so the contract can never owe more than it holds.
         </p>
@@ -150,13 +240,15 @@ ${
   market
     ? `
 now: L = ${formatSize(market.longOpenInterest)} ${unit}, S = ${formatSize(market.shortOpenInterest)} ${unit}
-     longs exposed ${formatPercent(sideScale(market.longOpenInterest, market.shortOpenInterest), 1)}, shorts exposed ${formatPercent(sideScale(market.shortOpenInterest, market.longOpenInterest), 1)}`
+     longs exposed ${formatPercent(sideScale(market.longOpenInterest, market.shortOpenInterest), 1)}, shorts exposed ${formatPercent(sideScale(market.shortOpenInterest, market.longOpenInterest), 1)}
+     waiting to open: ${formatSize(market.longPending)} ${unit} long, ${formatSize(market.shortPending)} ${unit} short`
     : ""
 }`}</pre>
         <p className="mt-3 text-sm text-muted">
           The cost of this design is that a hedge is only as large as the other side allows. A position on the heavier side is partly
           idle until counterparties arrive, and its exposure changes as others open and close. A position alone on its side of an empty
-          market carries no exposure at all. The desk shows the exposed size before and after you trade.
+          market carries no exposure at all. Positions that are waiting to open are not counted in L or S. They are counted against the
+          limit on each side's size.
         </p>
       </Card>
 
@@ -171,81 +263,80 @@ payment = rate × exposed size × index     paid by the heavier side`}</pre>
             With no order book there are no trades to average, so the mark is synthetic: the index plus a premium proportional to the
             imbalance. The heavier side pays the rate on its <em>exposed</em> size every {interval}, accrued block by block, and the lighter
             side receives it. Like profit and loss, funding touches only the matched size, so nobody pays for exposure they do not have
-            and the rate per unit of exposure never exceeds the cap. No funding moves while one side is empty.
+            and the rate per unit of exposure never exceeds the cap. No funding moves while one side is empty. Funding for a stretch of
+            blocks is charged at the index that stretch began with, so the transaction that ends it does not choose the index.
             {market ? ` Right now the rate is ${formatPercent(market.fundingRate < 0n ? -market.fundingRate : market.fundingRate, 3)} per interval${market.fundingRate > 0n ? ", paid by longs" : market.fundingRate < 0n ? ", paid by shorts" : ""}.` : ""}
           </p>
         </Card>
         <Card title="Margin">
           <pre className="overflow-x-auto font-mono text-xs leading-relaxed text-fg">{`notional = size × index now
-equity   = margin + pnl + funding + fees received
+equity   = margin + pnl + funding
 ratio    = equity / notional`}</pre>
           <p className="mt-3 text-sm text-muted">
-            Opening takes {initial} of notional. Both ratios are measured against notional at the current index, on the
-            full size, so a position's requirement follows what it is worth now and not what it was worth when it
-            opened. Margin can be removed while equity stays at or above {initial}. A position can be liquidated when
-            equity falls below {maintenance}.
+            A request takes at least {initial} of notional at the index when it is made. Once a position is open, both ratios are
+            measured against notional at the current index, on the full size, so its requirement follows what it is worth now and
+            not what it was worth when it was requested. Margin can be removed from an open position while equity stays at or
+            above {initial}. An open position can be liquidated when equity falls below {maintenance}. That includes the block it
+            opens in, if the index rose far enough during the notice.
             {shortRoom
-              ? ` A fully exposed short opened at the minimum is liquidated after the index rises about ${shortRoom}. A fully exposed long opened at the minimum cannot be liquidated by a falling index: its requirement falls with it. A long that is only partly exposed can be, by a rising index, because its requirement grows faster than its equity.`
+              ? ` A fully exposed short with the minimum margin is liquidated after the index rises about ${shortRoom}. A fully exposed long with the minimum margin cannot be liquidated by a falling index: its requirement falls with it. A long that is only partly exposed can be, by a rising index, because its requirement grows faster than its equity.`
               : ""}
             {params
-              ? ` The smallest position is ${formatCoin(params.minNotional)} ${symbol} of notional, and each side is limited to ${formatSize(params.maxOpenInterest)} ${unit}.`
+              ? ` The smallest position is ${formatCoin(params.minNotional)} ${symbol} of notional, and each side is limited to ${formatSize(params.maxOpenInterest)} ${unit}, counting positions that are waiting to open.`
               : ""}
           </p>
         </Card>
       </section>
 
-      <Card title="Fees: paid for exposure, to whoever it is taken from">
-        <pre className="overflow-x-auto font-mono text-xs leading-relaxed text-fg">{`fee on exposure e = ${fee} × e × index + e × lead
-
-opening   to the other side:  e = what the order adds to the matched size
-          to your own side:   e = the share of the match the order takes from the positions already there
-closing   to the other side:  e = what the close removes from the matched size
-          to your own side:   e = the rest of your exposure, which passes to them
-
-lead      = how far this block's difficulty has already moved the index beyond its average,
-            in the direction that favours the order: up for a long opening or a short closing,
-            down for a short opening or a long closing. Otherwise zero.`}</pre>
-        <p className="mt-3 text-sm text-muted">
-          Whoever changes the match pays the positions it changes it for; the contract keeps nothing. The fee is charged
-          on exposure and not on size. An order that neither adds to the match nor takes from anybody is free, so the
-          first position in an empty market pays nothing, and so does a position that leaves without having been
-          matched. A counterparty that arrives is paid by the positions it serves on the way in and pays them on the way
-          out, so being there for a block round somebody else's order earns nothing. One case is open: when positions on
-          opposite sides leave in the same block, an account that opened beside the first is paid by both.
+      <Card title="No fees between positions">
+        <p className="text-sm text-muted">
+          Opening and closing cost nothing beyond the execution bounty. Earlier versions charged an entry and an exit fee to pay
+          the positions already there for trades made at an index that was about to move. The notice removes those trades, so the
+          fees are gone. Apart from profit and loss on the index, {symbol} moves between accounts in three ways only.
         </p>
-        <p className="mt-3 text-sm text-muted">
-          The lead exists because the average lags. When difficulty has moved and the average has not caught up, part of
-          the index's next move is public. An order that would gain from that part by opening, or escape it by closing,
-          pays it up front to whoever would otherwise bear it. The lead measures this block's difficulty against the
-          average. It does not see where difficulty itself is heading: after hashrate moves, difficulty follows over
-          hours, and that is not charged. Both calls take a bound, maxFee for openPosition and minPaid for
-          closePosition, because the fee is set by the block that mines them.
-        </p>
+        <ul className="mt-3 grid list-disc gap-2 pl-5 text-sm text-muted">
+          <li>
+            <span className="text-fg">Funding,</span> from the heavier side to the lighter side.
+          </li>
+          <li>
+            <span className="text-fg">The liquidation bounty,</span> {penalty} of a liquidated position's notional, to whoever liquidates it.
+          </li>
+          <li>
+            <span className="text-fg">The execution bounty,</span> {bounty} for each request, from whoever made the request to whoever
+            executes it. A position pays it twice: once to open and once to close.
+          </li>
+        </ul>
+        <p className="mt-3 text-sm text-muted">The contract keeps nothing, and nobody is paid for deploying or running it.</p>
       </Card>
 
       <Card title="Liquidation">
         <ol className="grid list-decimal gap-2 pl-5 text-sm text-muted">
-          <li>Anyone may call liquidate on a position whose equity is below its maintenance margin. The index and funding are brought up to the current block first.</li>
+          <li>
+            Anyone may call liquidate on an open position whose equity is below its maintenance margin. The index and funding are
+            brought up to the current block first. There is no notice: a liquidation happens in the block that asks for it.
+          </li>
           <li>The position is closed at the current index and is paid its equity, floored at zero.</li>
           <li>
             The caller receives a bounty of {penalty} of the position's notional at the current index. It comes out of
             what the position is paid; if the position has less than that left, the rest comes from its side's pot. A
             position with nothing left is therefore still worth removing, and the cost of leaving it there falls on its
-            own side. What is left after the bounty pays the exit fee a close would have paid, so that being liquidated
-            is not a cheaper way out, and the remainder goes to the owner.
+            own side. What is left after the bounty goes to the owner.
+          </li>
+          <li>
+            A position that is waiting to open cannot be liquidated. A position that is closing can be. If it is liquidated first,
+            its close request is skipped when it comes due.
           </li>
           <li>
             Bounties and proceeds are credited to margin balances inside the contract, never pushed to an address, so a
             liquidation cannot be blocked by its recipient.
           </li>
-          <li>Bounties and proceeds are credited to margin balances inside the contract, never pushed to an address, so a liquidation cannot be blocked by its recipient.</li>
         </ol>
       </Card>
 
       <Card title="Side pots: where losses go">
         <p className="text-sm text-muted">
-          Each side has a pot: the margin its positions posted, plus what the side has won, less what it has lost. Three rules keep the
-          contract solvent without an insurance fund or an administrator.
+          Each side has a pot: the margin its open positions posted, plus what the side has won, less what it has lost. Three rules keep
+          the contract solvent without an insurance fund or an administrator.
         </p>
         <ol className="mt-3 grid list-decimal gap-2 pl-5 text-sm text-muted">
           <li>
@@ -260,13 +351,18 @@ lead      = how far this block's difficulty has already moved the index beyond i
           <li>
             <span className="text-fg">A close pays at most the pot.</span> If a side's pot is short because another member is under water
             and not yet liquidated, a leaving position is paid what the pot holds and the unpaid part is credited to those who remain. The
-            desk shows this as a position's close value.
+            desk shows this as a position's value if closed now.
           </li>
         </ol>
+        <p className="mt-3 text-sm text-muted">
+          Everything the contract holds is owed to somebody. Its balance equals the margin balances of all accounts, plus the two pots,
+          plus the margin of positions waiting to open, plus one bounty for each request in the queue.
+        </p>
         {market ? (
           <p className="mt-3 font-mono text-xs text-muted">
             Long pot {formatCoin(market.longPot)} {symbol} · short pot {formatCoin(market.shortPot)} {symbol} · margin balances{" "}
-            {formatCoin(market.totalMarginBalance)} {symbol}
+            {formatCoin(market.totalMarginBalance)} {symbol} · waiting to open {formatCoin(market.pendingMargin)} {symbol}
+            {params ? ` · bounties held ${formatCoin(market.queuedRequests * params.executionBounty, 6)} ${symbol}` : ""}
           </p>
         ) : null}
       </Card>
@@ -301,6 +397,7 @@ lead      = how far this block's difficulty has already moved the index beyond i
                 ["Subsidy", "ECIP-1017 schedule from block height", "Consensus"],
                 ["Mark and funding", "Open interest held in the contract", "Contract storage"],
                 ["Collateral", `Native ${symbol} held by the contract`, "No wrapper, no token"],
+                ["Opening and closing", "Anyone executes a due request, for a bounty", "No keeper allowlist"],
                 ["Liquidation", "Anyone, for a bounty", "No keeper allowlist"],
                 ["Parameters", "Fixed in the bytecode at deployment", "No owner, no upgrade"],
                 ["Fees, uncles, fiat price", "Not used", "No oracle"],
@@ -318,31 +415,37 @@ lead      = how far this block's difficulty has already moved the index beyond i
 
       <Card title="Contract surface">
         <p className="text-sm text-muted">
-          Every state-changing call first brings the index and funding forward to the current block. Payable calls credit what you send
-          to your margin balance and then draw from it, so one transaction can fund and open a position. A plain transfer to the contract
-          is a deposit.
+          Every state-changing call first brings the index and funding forward to the current block. Every call except deposit and
+          withdraw then executes up to two requests that are due and credits their bounties to the caller. Payable calls credit what
+          you send to your margin balance and then draw from it, so one transaction can fund and request a position. A plain transfer
+          to the contract is a deposit.
         </p>
         <h3 className="mt-4 text-xs uppercase tracking-wide text-muted">State-changing</h3>
         <pre className="mt-2 whitespace-pre-wrap break-words rounded-xl bg-bg p-4 font-mono text-xs leading-relaxed text-fg">{surface(WRITE_ORDER)}</pre>
         <h3 className="mt-4 text-xs uppercase tracking-wide text-muted">Views</h3>
         <pre className="mt-2 whitespace-pre-wrap break-words rounded-xl bg-bg p-4 font-mono text-xs leading-relaxed text-fg">{surface(VIEW_ORDER)}</pre>
         <p className="mt-3 text-sm text-muted">
-          Sizes have 18 decimals (1e18 is one {unit}). Ratios have 18 decimals (1e18 is 100%). For openPosition, the
-          order is rejected unless minIndex ≤ index ≤ maxIndex and the fee is at most maxFee in the block that mines it;
-          margin sized for maxIndex is always enough inside that range. closePosition is rejected if it would pay less
-          than minPaid.
+          Sizes have 18 decimals (1e18 is one {unit}). Ratios have 18 decimals (1e18 is 100%). requestOpen takes margin plus the
+          bounty from the caller's balance and is rejected if margin is below {initial} of notional at the index of the block that
+          mines it. requestClose takes the bounty. poke takes the largest number of due requests to execute and returns the index
+          and how many it executed; poke(0) only brings the market forward.
         </p>
       </Card>
 
       <Card title="Risk boundaries">
         <ul className="grid list-disc gap-2 pl-5 text-sm text-muted">
           <li>
-            <span className="text-fg">Contract risk.</span> The code is immutable and, on this network, unaudited. A defect cannot be
-            patched; it can only be abandoned for a new deployment.
+            <span className="text-fg">Contract risk.</span> The code is immutable and unaudited, and version 0.3 has not yet had an
+            adversarial review. A defect cannot be patched; it can only be abandoned for a new deployment.
           </li>
           <li>
-            <span className="text-fg">Index definition.</span> Subsidy only, smoothed difficulty, fixed window. Miners' actual revenue
-            also includes fees and uncle rewards, so the hedge has a small basis.
+            <span className="text-fg">You do not choose your index.</span> A position opens and closes at the index a notice after you
+            ask, whatever it is. Between the request and its execution the index can move against you, and a request cannot be withdrawn.
+          </li>
+          <li>
+            <span className="text-fg">Index definition.</span> Subsidy only, at the block's own difficulty. Miners' actual revenue
+            also includes fees and uncle rewards, so the hedge has a small basis. A single block's difficulty is noisy: at constant
+            hashrate it wanders by about 2% around its level in the model.
           </li>
           <li>
             <span className="text-fg">Counterparty depth.</span> Exposure is rationed by the lighter side. A hedge can be partly idle, and
@@ -353,10 +456,13 @@ lead      = how far this block's difficulty has already moved the index beyond i
             under water, the gap and the bounty for removing it are charged to your side, you included.
           </li>
           <li>
-            <span className="text-fg">Predictable moves.</span> Difficulty lags hashrate and the average lags
-            difficulty, so the index's next few hundred blocks are partly visible. The entry fee charges an order for
-            the part the average has yet to show. It does not charge for what block times say about difficulty's own
-            next move, and a position can still leave, free, ahead of a move against it.
+            <span className="text-fg">Predictable moves.</span> The notice is what stops a trade on a move that is already under
+            way. A move that lasts longer than the notice is still partly visible when a request is made. The figures above come from
+            a model and have not yet been checked against chain data.
+          </li>
+          <li>
+            <span className="text-fg">Late execution.</span> A request is executed when somebody sends a transaction after it is
+            due. If nobody else does, its owner decides when. The bounty is there so that somebody else does.
           </li>
           <li>
             <span className="text-fg">Testnet behaviour.</span> Mordor's hashrate is tiny and one machine can move its difficulty. This
