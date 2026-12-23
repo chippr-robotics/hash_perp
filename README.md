@@ -11,6 +11,7 @@ computed from two things the EVM already knows: the block height and the block d
 > with funds that matter.
 
 - Dapp: <https://chippr-robotics.github.io/hash_perp/>
+- Mordor deployment: [`0x57dcA20C28c07184184904E8F94241d285ada396`](https://etc-mordor.blockscout.com/address/0x57dcA20C28c07184184904E8F94241d285ada396#code) (unit: 1 kH/s)
 - Mechanism: [docs/mechanism.md](docs/mechanism.md)
 - Deployment: [docs/deployment.md](docs/deployment.md)
 - Audit pipeline and invariants: [docs/security.md](docs/security.md)

@@ -1,6 +1,29 @@
 {
   "network": "mordor",
   "chainId": 63,
-  "address": null,
-  "deployedAtBlock": null
+  "address": "0x57dcA20C28c07184184904E8F94241d285ada396",
+  "deployedAtBlock": 17650806,
+  "transactionHash": "0x665ef6bc337e7ddb5fa09ceec53d7703b23d3a27f90f53a6f0a0acb0cb05c198",
+  "factory": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+  "salt": "0xccaddfb99d11b799ba88d7b5eafe880862047c1c46eb371fbc565bd59901932f",
+  "initCodeHash": "0xf2c501e68f3bc236be4b0d9fde552c2fae6eab0d6706dba590c798bda9db03eb",
+  "paramsFile": "scripts/deploy/params/mordor.json",
+  "params": {
+    "eraLength": "2000000",
+    "unitHashrate": "1000",
+    "emaWindowBlocks": "270",
+    "fundingIntervalBlocks": "270",
+    "initialMarginRatio": "1500000000000000000",
+    "maintenanceMarginRatio": "1150000000000000000",
+    "liquidationPenaltyRatio": "50000000000000000",
+    "premiumScale": "100000000000000000",
+    "fundingK": "125000000000000000",
+    "fundingCap": "10000000000000000",
+    "minNotional": "10000000000000000"
+  },
+  "compiler": {
+    "version": "0.8.28",
+    "evmVersion": "shanghai",
+    "optimizerRuns": 10000
+  }
 }
