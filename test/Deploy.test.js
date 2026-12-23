@@ -30,7 +30,7 @@ describe("CREATE2 deployment", function () {
       // The constructor accepts them.
       const perp = await (await ethers.getContractFactory("HashPerpHarness")).deploy(params);
       expect(await perp.ERA_LENGTH()).to.equal(name === "mordor" ? 2_000_000n : 5_000_000n);
-      expect(await perp.UNIT_HASHRATE()).to.equal(name === "mordor" ? 10n ** 6n : 10n ** 9n);
+      expect(await perp.UNIT_HASHRATE()).to.equal(name === "mordor" ? 10n ** 3n : 10n ** 9n);
     });
   }
 

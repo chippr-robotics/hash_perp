@@ -35,5 +35,5 @@ export const deployment = resolve();
 /** Used for the header-only panels while no contract is deployed. Mordor's values. */
 export const FALLBACK = {
   eraLength: 2_000_000n,
-  unitHashrate: 1_000_000n,
+  unitHashrate: 1_000n,
 } as const;
