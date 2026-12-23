@@ -263,6 +263,12 @@ funding its side paid. In the second the account beside the two leavers is paid 
   are paid by whoever is still on the other side. Those positions had the same news and the same
   notice to leave in. The skew such an event produces moves the mark and the funding rate, and
   funding is capped far below a move of that kind.
+- **The hour of the day.** The one such event that happens every day. On ETC, hashrate follows
+  the hour: over a month of headers difficulty ran 5.6% from its daily high at 01:00 UTC to its
+  low at 18:00. A position timed to those hours, with every notice properly given, collected
+  about 5% of its notional in 41 hours from the positions beside it that were held through the
+  day ([security.md](security.md#against-the-chain)). This version has no answer to it, and
+  should not hold value on ETC until the index is one that does not carry the hour.
 - **Spam in the queue.** Requests ahead of yours have to be executed before yours can be. Each one
   cost its sender a bounty, which goes to whoever executes it, and a request to open also locks at
   least the initial margin on `minNotional` until the position has been made active, given notice

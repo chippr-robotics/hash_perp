@@ -200,8 +200,9 @@ index      = ${index !== undefined ? formatIndex(index) : "—"} ${symbol} per $
           </table>
         </div>
         <p className="mt-3 text-sm text-muted">
-          The table comes from a model of the difficulty rule; a month of ETC headers agrees with the model's rule and its noise
-          (docs/security.md). In the model, a fifth of the hashrate leaves, which
+          The table comes from a model of the difficulty rule; a month of ETC headers agrees with the model's rule and its noise,
+          and also shows a daily cycle in hashrate that no notice hides (docs/security.md). In the model, a fifth of the hashrate
+          leaves, which
           will raise the index by 22.3% in the end, and somebody who has seen it asks to go long 100 blocks later. With no notice
           they would collect the 20.6% still to come. After a notice of 6,600 blocks, about a day, 0.2% is left.
           {params

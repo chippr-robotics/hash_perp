@@ -700,6 +700,99 @@ describe("HashPerp v0.3.0: open", function () {
     });
   });
 
+  // Found when the model behind the notice was checked against the chain. A month of ETC headers
+  // (blocks 25,783,750 to 25,983,750) shows difficulty following the hour of the day: 2.2% above
+  // its daily mean at 01 UTC and 3.4% below it at 18 UTC, many standard errors apart. That is
+  // known a notice ahead, and a year ahead. A long that asks a day before to open at 01 UTC, and
+  // asks at 17 UTC to close a notice later at 18 UTC the next day, holds across the rise of the
+  // index and takes it from whoever is matched.
+  describe("difficulty follows the hour of the day, and a notice does not hide the hour", function () {
+    // Mean of ln(difficulty), less its daily mean, by UTC hour, from those headers.
+    const BY_HOUR = [
+      0.01817, 0.02226, 0.01916, 0.01733, 0.01145, 0.0099, 0.00965, 0.01148, 0.01078, 0.00735, 0.00525, 0.00293,
+      0.00114, -0.0015, -0.00166, -0.00424, -0.01447, -0.02404, -0.03369, -0.02924, -0.01634, -0.00238, 0.00679,
+      0.01342,
+    ];
+    const DAY = 6400; // blocks in 24 hours at the chain's 13.5 s
+    const atHour = (hour, day) => day * DAY + Math.round((hour * DAY) / 24);
+    /** Difficulty, as a multiple of the default, `offset` blocks after 00 UTC of day 0. */
+    function profile(offset) {
+      const hours = ((offset % DAY) * 24) / DAY;
+      const [a, b] = [BY_HOUR[Math.floor(hours) % 24], BY_HOUR[(Math.floor(hours) + 1) % 24]];
+      return Math.exp(a + (b - a) * (hours - Math.floor(hours)));
+    }
+
+    async function run(traderSize) {
+      const { perp, signers, p } = await market();
+      const [standing, hedger, trader, keeper] = signers;
+      const size = 500n * UNIT;
+      const long = await openAt(perp, standing, true, size, 300n, keeper);
+      await openAt(perp, hedger, false, size, 300n, keeper);
+      const notice = Number(p.noticeBlocks);
+      const opens = atHour(1, 2);
+      const closes = atHour(18, 3);
+      const asks = { [opens - notice]: "open", [closes - notice]: "close" };
+      const marks = new Set([opens, closes, ...Object.keys(asks).map(Number)]);
+      for (let offset = 0; offset <= closes; offset += 100) marks.add(offset);
+
+      const t0 = (await blockNumber()) + 1n;
+      let id = null;
+      let margin = 0n;
+      const seen = {};
+      for (const offset of [...marks].sort((x, y) => x - y)) {
+        await mineTo(t0 + BigInt(offset));
+        const sends = [() => perp.setDifficulty(scaled(profile(offset)), GAS)];
+        if (traderSize !== 0n && asks[offset] === "open") {
+          // Three times the notional now: the trade does not depend on leverage.
+          margin = 3n * ((traderSize * (await perp.getIndex())) / WAD);
+          sends.push(() =>
+            perp.connect(trader).requestOpen(true, traderSize, margin, { value: margin + p.executionBounty, ...GAS }),
+          );
+          id = await perp.nextPositionId();
+        } else if (traderSize !== 0n && asks[offset] === "close") {
+          sends.push(() => perp.connect(trader).requestClose(id, { value: p.executionBounty, ...GAS }));
+        } else {
+          sends.push(() => perp.connect(keeper).poke(5, GAS));
+        }
+        await sameBlock(sends);
+        if (offset === opens || offset === closes) {
+          seen[offset] = { index: await perp.getIndex(), long: await perp.previewEquity(long.id) };
+        }
+      }
+      if (traderSize !== 0n) expect(await perp.positionCount()).to.equal(2);
+      const entry = seen[opens].index;
+      return {
+        move: seen[closes].index - entry,
+        entry,
+        standing: seen[closes].long - seen[opens].long,
+        trader: traderSize === 0n ? 0n : (await balance(perp, trader)) - margin,
+        notional: (traderSize * entry) / WAD,
+        standingNotional: (size * entry) / WAD,
+      };
+    }
+
+    it("pays a long timed to the hour 5% of its notional in 41 hours, out of the long that was there", async function () {
+      const alone = await run(0n);
+      const small = await run(50n * UNIT);
+      const equal = await run(500n * UNIT);
+      const pct = (x, of) => `${(Number((x * 1_000_000n) / of) / 10_000).toFixed(2)}%`;
+      if (process.env.HASHPERP_REVIEW_VERBOSE) {
+        console.log(
+          `      index 01 UTC to 18 UTC the next day: +${pct(alone.move, alone.entry)}; trader of 50 units ${pct(small.trader, small.notional)}, ` +
+            `of 500 units ${pct(equal.trader, equal.notional)} of its notional; the long that was there ` +
+            `${pct(alone.standing, alone.standingNotional)} alone, ${pct(equal.standing, equal.standingNotional)} beside 500 units`,
+        );
+      }
+      // The index rises 5.7% between those hours every day in this profile.
+      expect(alone.move).to.be.gt((alone.entry * 55n) / 1000n);
+      // A small position collects nearly all of it, less the funding the heavier side pays.
+      expect(small.trader).to.be.gt((small.notional * 45n) / 1000n);
+      // One as large as the long that was there splits the move with it.
+      expect(equal.trader).to.be.gt((equal.notional * 2n) / 100n);
+      expect(alone.standing - equal.standing).to.be.gt((equal.standingNotional * 2n) / 100n);
+    });
+  });
+
   describe("a position left under water is charged to its side when it goes", function () {
     // A thin short of 1,000 units and a well margined one of 100, against a long of 1,100. A
     // third account has asked for a short of 200. The index then triples and nobody liquidates:

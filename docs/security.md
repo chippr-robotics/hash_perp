@@ -170,14 +170,31 @@ and its move over the 6,600 blocks that begin a notice later is −0.09. A month
 thirty independent windows of that length, so this is not distinguishable from nothing, and it is
 not evidence of nothing either.
 
-**Open: a daily cycle.** The chain's figure is larger at 3,300 blocks than at 6,600, which a
-series without a cycle does not do. It reads as hashrate rising and falling over the day, worth
-roughly 2% of difficulty either way. If so it is known more than a notice ahead, the notice
-does nothing about it, and a position opened at the low of the index and closed a day and a half
-later at the high collects it from whoever is matched against it (the limitation below on events
-public more than a notice ahead). The measurements that would size it (difficulty by hour of the
-day, and the gain of a position by the hour it opens) have been asked for. Until they are in,
-treat the ETC parameters as a draft.
+**The hour of the day is not hidden by a notice. This is open, and it rules out ETC with these
+parameters.** The chain's figure is larger at 3,300 blocks than at 6,600, which a series without
+a cycle does not do, and the cycle is there: by UTC hour, difficulty runs from 2.2% above its
+daily mean at 01:00 to 3.4% below it at 18:00, 5.6% from high to low, each hour's mean known to
+about half a percent from 26 days. The autocorrelation of difficulty about its trend is −0.22
+at half a day and +0.37 at a day. Miners follow the price of power, and the index follows them.
+
+A notice stops a trade on what has just become known. The hour is known a year ahead. A position
+held for exactly one notice, 24.75 hours, opens and closes at nearly the same hour and gains
+nothing from it: on the chain, the mean move over 6,600 blocks is within a standard error or
+two of the month's drift at every hour. Held 9,900 blocks it is half a cycle off: a long opened at
+05:00 gained 5.0% of notional on average and one opened at 18:00 lost 3.7%, each four to five
+standard errors from nothing. Replayed through the contract with the measured profile
+(`test/HashPerp.review.test.js`), a long that asks a day ahead to open at 01:00, and asks at
+17:00 to close at 18:00 the next day, makes 5.1% of its notional in 41 hours when it is small,
+and 2.5% when it is as large as the long that was already there, which makes 2.5% over those hours
+where alone it would have made 5.8%. The short side of the same trade runs from 18:00 to 01:00.
+Funding does not price it: the most the heavier side pays is 1% of notional a day.
+
+Whoever holds a position through the day gives this up to whoever times theirs, on every cycle,
+and the more of the market is timed the less of it is matched when it matters. A month is one
+sample, and a longer one has been asked for; nothing about the mechanism suggests the cycle is
+an accident of that month. Until the index is one that does not carry the hour, such as a
+day's average with a notice long enough to cover the average's own lag, this contract should
+not hold value on ETC.
 
 **The limit.** At the last block of the sample difficulty was 2.09e15 and the reward 1.6384, so
 one GH/s earned 0.0678 coin a day and network hashrate was about 155 TH/s. The draft limit of
@@ -261,6 +278,9 @@ safety.
   penalty. The position is given notice, not removed.
 - **Views do not execute the queue.** While `dueRequests()` is not zero, `getMarket`,
   `getFundingRate` and `previewPosition` describe the market before those requests are executed.
+- **The daily cycle of hashrate is public more than a notice ahead,** and a position timed to it
+  takes about 5% of its notional from the other positions on its side every day and a half (the
+  assumptions above). Pinned as open.
 - **Events public more than a notice ahead** are not in the index until they happen. Positions
   requested before such an event are paid by whoever is still on the other side.
 - **A quiet market settles late.** Profit, loss and funding move when the contract is touched.
@@ -319,10 +339,10 @@ are not evidence that the mechanism is safe to put money behind, and they do not
 someone who did not write it. Before a deployment that holds funds of value:
 
 1. **An independent audit.** Everything here was written and checked by the same author.
-2. **The daily cycle measured.** A month of headers confirms the model of the rule and shows
-   more hashrate movement than the model has, including what looks like a daily cycle (see the
-   assumptions above). Its size decides whether funding and the skew are enough to price it. A
-   longer sample is also needed before the correlation a notice leaves can be called zero.
+2. **An index that does not carry the hour of the day.** A month of headers confirms the model
+   of the rule and shows a daily cycle of 5.6% in difficulty that a timed position collects (see
+   the assumptions above). This version does not answer it. A longer sample is also needed
+   before the correlation a notice leaves can be called zero.
 3. **A capped launch.** The contract has no owner and no pause. `maxOpenInterest` bounds each
    side's open interest for the life of a deployment; the draft value for ETC is a placeholder to
    be set against what a first deployment should be allowed to hold. Raising it is a new
