@@ -1,0 +1,37 @@
+{
+  "name": "hash-perp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Hashrate Perpetual: a cash-settled, non-expiring derivative on the on-chain ETC hashprice index.",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "test:invariant": "hardhat test test/HashPerp.invariant.test.js",
+    "coverage": "hardhat coverage && node scripts/ci/check-coverage.js",
+    "lint:sol": "solhint --max-warnings 0 'contracts/**/*.sol'",
+    "lint:js": "eslint .",
+    "lint": "npm run lint:sol && npm run lint:js",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "slither": "slither . --config-file slither.config.json",
+    "medusa": "medusa fuzz",
+    "sync:frontend": "node scripts/utils/sync-frontend-contracts.js",
+    "deploy:predict": "hardhat run scripts/deploy/create2-deploy.js",
+    "deploy:mordor": "hardhat run scripts/deploy/create2-deploy.js --network mordor"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@nomicfoundation/hardhat-toolbox": "5.0.0",
+    "@openzeppelin/contracts": "5.6.1",
+    "eslint": "10.17.0",
+    "globals": "17.15.1",
+    "hardhat": "2.30.0",
+    "prettier": "3.10.3",
+    "prettier-plugin-solidity": "2.5.0",
+    "solhint": "6.2.5"
+  }
+}

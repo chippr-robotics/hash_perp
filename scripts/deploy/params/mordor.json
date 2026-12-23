@@ -1,0 +1,13 @@
+{
+  "eraLength": "2000000",
+  "unitHashrate": "1000000",
+  "emaWindowBlocks": "270",
+  "fundingIntervalBlocks": "270",
+  "initialMarginRatio": "1500000000000000000",
+  "maintenanceMarginRatio": "1150000000000000000",
+  "liquidationPenaltyRatio": "50000000000000000",
+  "premiumScale": "100000000000000000",
+  "fundingK": "125000000000000000",
+  "fundingCap": "10000000000000000",
+  "minNotional": "10000000000000000"
+}
