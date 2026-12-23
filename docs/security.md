@@ -196,6 +196,17 @@ an accident of that month. Until the index is one that does not carry the hour, 
 day's average with a notice long enough to cover the average's own lag, this contract should
 not hold value on ETC.
 
+**What would answer it (modelled, not built).** `scripts/research/assumptions.js`, section 6,
+gives hashrate a daily cycle sized to the chain's and settles the same timed trade two ways. At
+the block's own index it gains 5.6% of notional. At the mean of the last day's blocks it gains
+nothing, and 0.3% if the window is 5% off a true day. An average brings back the trade against
+its own lag, so the notice has to outlast the window: after a 20% change in hashrate, 3.7% of
+notional is left with a notice of 6,600 blocks, 0.35% with 9,900 and 0.03% with 13,200. The same
+average takes most of the miner's pause away: 30% of hashrate stopped for 300 blocks moves the
+block's own index by 7.9% and the day's mean by 0.45%. The cost is a notice of two days, an
+index half a day behind hashrate, and a mean that is only as good as how often the contract is
+called: one reading every 270 blocks keeps it within 0.1%.
+
 **The limit.** At the last block of the sample difficulty was 2.09e15 and the reward 1.6384, so
 one GH/s earned 0.0678 coin a day and network hashrate was about 155 TH/s. The draft limit of
 10,000 units a side is 6.5% of that hashrate, 678 coin of notional, 414 block rewards.

@@ -192,8 +192,82 @@ function lag() {
   );
 }
 
+// 6. The hour of the day. ETC headers show difficulty following the UTC hour, 5.6% from high to
+// low (docs/security.md). Hashrate here follows a daily sine sized to give difficulty that range.
+// The index a trade settles at is either the block's own or the mean of the last DAY blocks.
+function daily() {
+  const DAY = 6400;
+  const amplitude = 0.0475; // of hashrate: the rule passes on 59% of a daily cycle
+  const blocks = 400 * DAY;
+  const { x } = randomPath(blocks, 11, (i) => Math.exp(amplitude * Math.sin((2 * Math.PI * i) / DAY)));
+  const sum = new Float64Array(blocks + 1);
+  for (let i = 1; i <= blocks; i++) sum[i] = sum[i - 1] + x[i];
+  const mean = (i, w = DAY) => (sum[i] - sum[i - w]) / w;
+  const byPhase = (f) => {
+    const totals = new Float64Array(24);
+    for (let day = 2; day < 398; day++)
+      for (let h = 0; h < 24; h++) totals[h] += f(day * DAY + Math.round((h * DAY) / 24));
+    return Array.from(totals, (t) => t / 396);
+  };
+  const range = (a) => Math.max(...a) - Math.min(...a);
+  console.log("\n6. Hashrate follows the hour of the day (a sine of 4.75% either way; 400 simulated days)");
+  console.log(`   difficulty by hour, high to low: ${pct(range(byPhase((i) => x[i])))} (ETC headers: 5.6%)`);
+  console.log(
+    "   a position opened at the best hour and closed at the best hour 1.5 days later, mean gain of notional:",
+  );
+  const edge = (price, hold) => Math.max(...byPhase((i) => price(i + hold) - price(i)).map(Math.abs));
+  console.log(`      settled at the block's own index:   ${pct(edge((i) => x[i], 1.5 * DAY))}`);
+  console.log(`      settled at the mean of the last day: ${pct(edge((i) => mean(i), 1.5 * DAY))}`);
+  // The window is counted in blocks and a day is counted in seconds: 5% out either way.
+  for (const w of [0.95, 1.05]) {
+    const W = Math.round(w * DAY);
+    console.log(`      mean of ${W} blocks (${pct(w - 1, 0)} off a day):   ${pct(edge((i) => mean(i, W), 1.5 * DAY))}`);
+  }
+
+  console.log("   what an average brings back: hashrate changes by 20% at block 0, the trader asks at block 100.");
+  console.log("   Executed after a notice of D blocks at the mean of the last day, the index move still to come:");
+  const notices = [6600, 9900, 13200, 16500];
+  console.log(`   hashrate   ${notices.map((d) => pad(`D=${d}`, 9)).join("")}`);
+  for (const f of [0.5, 0.8, 1.2, 2]) {
+    const path = expectedPath(f, 100 + 16500 + 40000).map(Math.log);
+    const final = path[path.length - 1];
+    const left = notices.map((d) => {
+      let total = 0;
+      for (let i = 100 + d - DAY + 1; i <= 100 + d; i++) total += i > 0 ? path[i] : 0;
+      return final - total / DAY;
+    });
+    console.log(`   x${pad(f.toFixed(1), 4)}      ${left.map((v) => pad(pct(-v), 9)).join("")}`);
+  }
+
+  console.log("   a miner with 30% of hashrate stops for 300 blocks: the most the index moves");
+  const paused = expectedPath(0.7, 300);
+  const back = expectedPath(1 / 0.7, 3 * DAY).map((d) => d * paused[300]);
+  const path = [...paused, ...back.slice(1)].map(Math.log);
+  let low = 0;
+  let lowMean = 0;
+  let total = 0;
+  for (let i = 1; i < path.length; i++) {
+    total += path[i] - (i > DAY ? path[i - DAY] : 0);
+    low = Math.min(low, path[i]);
+    lowMean = Math.min(lowMean, total / DAY);
+  }
+  console.log(`      the block's own index: ${pct(-low)}      the mean of the last day: ${pct(-lowMean)}`);
+
+  console.log("   the mean kept from one reading every K blocks, each held until the next: error against every block");
+  for (const K of [25, 100, 270, 800]) {
+    const errors = [];
+    for (let end = 3 * DAY; end < blocks; end += 997) {
+      let held = 0;
+      for (let i = end - DAY + 1; i <= end; i++) held += x[i - (i % K)];
+      errors.push(held / DAY - mean(end));
+    }
+    console.log(`      K=${pad(K, 4)}: st.dev ${pct(std(errors), 3)}`);
+  }
+}
+
 oneBlock();
 trend();
 noise();
 choice();
 lag();
+daily();
