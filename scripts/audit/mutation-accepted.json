@@ -16,5 +16,5 @@
   "contracts/HashPerp.sol | if (bounty < penalty) bounty += _takeFromSide(positionId, isLong, penalty - bounty); | if (bounty <= penalty) bounty += _takeFromSide(positionId, isLong, penalty - bounty);": "When the bounty equals the penalty the mutant asks the side for zero, and _takeFromSide returns before it changes or emits anything.",
   "contracts/HashPerp.sol | if (rising) return spot > index ? spot - index : 0; | if (rising) return spot >= index ? spot - index : 0;": "When spot equals the index the lead is 0 on both branches.",
   "contracts/HashPerp.sol | return index > spot ? index - spot : 0; | return index >= spot ? index - spot : 0;": "When the index equals spot the lead is 0 on both branches.",
-  "contracts/HashPerp.sol | if (exposed > removed) toOwn = Math.mulDiv(exposed - removed, lead, WAD, Math.Rounding.Ceil); | if (exposed >= removed) toOwn = Math.mulDiv(exposed - removed, lead, WAD, Math.Rounding.Ceil);": "When the two are equal the fee is on zero exposure, which is 0."
+  "contracts/HashPerp.sol | if (exposed > removed) toOwn = _feeOn(exposed - removed, index, lead); | if (exposed >= removed) toOwn = _feeOn(exposed - removed, index, lead);": "When the two are equal the fee is on zero exposure, which is 0."
 }
