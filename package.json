@@ -11,6 +11,8 @@
     "compile": "hardhat compile",
     "test": "hardhat test",
     "test:invariant": "hardhat test test/HashPerp.invariant.test.js",
+    "test:differential": "hardhat test test/HashPerp.differential.test.js",
+    "test:mutation": "node scripts/audit/mutation.js",
     "coverage": "hardhat coverage && node scripts/ci/check-coverage.js",
     "lint:sol": "solhint --max-warnings 0 'contracts/**/*.sol'",
     "lint:js": "eslint .",

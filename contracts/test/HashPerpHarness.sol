@@ -53,6 +53,8 @@ contract ReentrantDepositor {
     bool public refuse;
     bool public reentered;
     bool public reentrySucceeded;
+    /// What the re-entrant call returned: its revert data when it failed.
+    bytes public reentryResult;
 
     constructor(HashPerp perp) {
         PERP = perp;
@@ -64,6 +66,7 @@ contract ReentrantDepositor {
         refuse = refuse_;
         reentered = false;
         reentrySucceeded = false;
+        reentryResult = "";
     }
 
     function deposit() external payable {
@@ -79,8 +82,9 @@ contract ReentrantDepositor {
         if (reenterWith.length != 0) {
             reentered = true;
             // slither-disable-next-line low-level-calls
-            (bool ok, ) = address(PERP).call(reenterWith);
+            (bool ok, bytes memory result) = address(PERP).call(reenterWith);
             reentrySucceeded = ok;
+            reentryResult = result;
         }
     }
 }

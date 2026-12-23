@@ -1,0 +1,16 @@
+{
+  "contracts/HashPerp.sol | revert InsufficientMargin(equityAfter > 0 ? uint256(equityAfter) : 0, required); | revert InsufficientMargin(equityAfter >= 0 ? uint256(equityAfter) : 0, required);": "Reported value only: when equityAfter is 0, both branches give 0.",
+  "contracts/HashPerp.sol | if (offset >= total) return new PositionView[](0); | if (offset > total) return new PositionView[](0);": "When offset equals the count, the page length is min(limit, 0) = 0 either way.",
+  "contracts/HashPerp.sol | a.index >= prev | a.index > prev": "When the index is unchanged the difference is 0 on both branches.",
+  "contracts/HashPerp.sol | if (rate > 0) { | if (rate >= 0) {": "A zero rate gives zero funding, so subtracting it changes nothing.",
+  "contracts/HashPerp.sol | } else if (rate < 0) { | } else if (rate <= 0) {": "Reached only with rate <= 0; a zero rate gives zero funding.",
+  "contracts/HashPerp.sol | bool longsWin = owed > 0; | bool longsWin = owed >= 0;": "owed == 0 has already returned on the line above.",
+  "contracts/HashPerp.sol | current >= ema | current > ema": "When the difficulty equals the average the adjustment is 0 on both branches.",
+  "contracts/HashPerp.sol | longOi >= shortOi | longOi > shortOi": "When both sides are equal the skew is 0 on both branches.",
+  "contracts/HashPerp.sol | uint256 magnitude = skew >= 0 ? uint256(skew) : uint256(-skew); | uint256 magnitude = skew > 0 ? uint256(skew) : uint256(-skew);": "A zero skew has magnitude 0 on both branches.",
+  "contracts/HashPerp.sol | return skew >= 0 ? int256(rate) : -int256(rate); | return skew > 0 ? int256(rate) : -int256(rate);": "A zero skew gives a zero rate, and -0 == 0.",
+  "contracts/HashPerp.sol | return skew >= 0 ? index + premium : index - premium; | return skew > 0 ? index + premium : index - premium;": "A zero skew gives a zero premium, so index + 0 == index - 0.",
+  "contracts/HashPerp.sol | delta >= 0 | delta > 0": "A zero accumulator delta gives zero profit and loss on both branches.",
+  "contracts/HashPerp.sol | return equity <= 0 ? 0 : Math.min(uint256(equity), pot); | return equity < 0 ? 0 : Math.min(uint256(equity), pot);": "Zero equity gives min(0, pot) = 0, the same as the other branch.",
+  "contracts/HashPerp.sol | residual > 0 | residual >= 0": "Reached only with residual != 0."
+}

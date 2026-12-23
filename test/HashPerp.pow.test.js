@@ -34,6 +34,13 @@ describe("HashPerp on the DIFFICULTY opcode", function () {
     }
   });
 
+  it("deploys at the largest difficulty it accepts", async function () {
+    const largest = 2n ** 128n - 1n;
+    await setDifficulty(largest);
+    const perp = await (await ethers.getContractFactory("HashPerp")).deploy(params());
+    expect(await perp.emaDifficulty()).to.equal(largest);
+  });
+
   it("refuses to deploy at zero difficulty", async function () {
     await setDifficulty(0n);
     const Factory = await ethers.getContractFactory("HashPerp");

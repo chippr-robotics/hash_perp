@@ -1,12 +1,13 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
-import type { Address, Hash } from "viem";
+import { encodeFunctionData, type Address, type Hash } from "viem";
 import { useConfig, useConnection } from "wagmi";
-import { simulateContract, waitForTransactionReceipt, writeContract } from "wagmi/actions";
+import { estimateGas, simulateContract, waitForTransactionReceipt, writeContract } from "wagmi/actions";
 import { chain, symbol } from "../config/chains";
 import { deployment } from "../config/contract";
 import { hashPerpAbi } from "../contracts/hashPerpAbi";
 import { describeError } from "../lib/errors";
+import { gasLimit } from "../lib/gas";
 import { STATE_KEY } from "./useHashPerp";
 
 export type TxStatus = "confirm" | "pending" | "confirmed" | "failed";
@@ -66,11 +67,20 @@ export function TxProvider({ children }: { children: ReactNode }) {
           account,
           ...call,
         } as Parameters<typeof simulateContract>[1]);
-        const hash = await writeContract(config, request as Parameters<typeof writeContract>[1]);
+        // The node's estimate can leave out the accrual a later block has to do (see lib/gas.ts),
+        // and a wallet's own margin does not cover it, so the limit is set here.
+        const estimate = await estimateGas(config, {
+          account,
+          chainId: chain.id,
+          to: deployment.address as Address,
+          data: encodeFunctionData({ abi: hashPerpAbi, ...call } as Parameters<typeof encodeFunctionData>[0]),
+          value: "value" in call ? call.value : undefined,
+        });
+        const hash = await writeContract(config, { ...request, gas: gasLimit(estimate) } as Parameters<typeof writeContract>[1]);
         update(id, { status: "pending", hash });
         const receipt = await waitForTransactionReceipt(config, { hash, chainId: chain.id });
         const ok = receipt.status === "success";
-        update(id, ok ? { status: "confirmed" } : { status: "failed", error: "The transaction was mined but reverted." });
+        update(id, ok ? { status: "confirmed" } : { status: "failed", error: "The transaction was mined but failed, so only its fee was spent. Try again." });
         return ok;
       } catch (error) {
         update(id, { status: "failed", error: describeError(error, symbol) });
