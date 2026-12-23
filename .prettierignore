@@ -1,0 +1,11 @@
+node_modules/
+artifacts/
+cache/
+coverage/
+coverage.json
+typechain-types/
+medusa-corpus/
+crytic-export/
+frontend/
+package-lock.json
+LICENSE

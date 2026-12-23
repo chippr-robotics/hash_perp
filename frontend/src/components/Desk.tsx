@@ -1,0 +1,126 @@
+import { chain, symbol } from "../config/chains";
+import { deployment } from "../config/contract";
+import type { AppData } from "../hooks/useAppData";
+import { formatBlocksDuration, formatCoin, formatCompact, formatIndex, formatPercent } from "../lib/format";
+import { blockReward, era, formatHashrate, networkHashrate } from "../lib/hashprice";
+import { WAD } from "../lib/perp";
+import { AccountCard } from "./AccountCard";
+import { IndexChart } from "./IndexChart";
+import { OpenInterest } from "./OpenInterest";
+import { AllPositions, YourPositions } from "./Positions";
+import { Ticket } from "./Ticket";
+import { Stat } from "./ui";
+
+export function Desk({ data }: { data: AppData }) {
+  return (
+    <div className="grid min-w-0 gap-4">
+      <DeploymentNotice data={data} />
+      <Stats data={data} />
+      <IndexChart data={data} />
+      {data.live ? (
+        <>
+          <div className="grid gap-4 lg:grid-cols-3">
+            <div className="grid min-w-0 content-start gap-4 lg:col-span-1">
+              <Ticket data={data} />
+              <AccountCard data={data} />
+            </div>
+            <div className="grid min-w-0 content-start gap-4 lg:col-span-2">
+              <OpenInterest data={data} />
+              <YourPositions data={data} />
+            </div>
+          </div>
+          <AllPositions data={data} />
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+function DeploymentNotice({ data }: { data: AppData }) {
+  if (data.live || data.deploy === "checking") return null;
+  const text =
+    data.deploy === "none"
+      ? `HashPerp is not deployed on ${chain.name} yet. The network figures and chart below are live, because they need only block headers. Trading appears here once a deployment is recorded.`
+      : data.deploy === "empty"
+        ? `There is no contract at ${deployment.address} on ${chain.name} (taken from ${deployment.source}). The network figures and chart below are still live.`
+        : `The ${chain.name} RPC endpoint did not answer, so the contract could not be checked. The page keeps retrying.`;
+  return (
+    <div role="status" className="min-w-0 break-words rounded-2xl border border-copper/60 bg-copper-dim/40 px-4 py-3 text-sm" data-testid="not-deployed">
+      <p className="font-medium text-copper">Not deployed on this network yet</p>
+      <p className="mt-1 text-fg">{text}</p>
+      {data.deploy !== "unreachable" ? (
+        <p className="mt-1 text-muted">
+          To point this page at a specific contract, add <code className="whitespace-nowrap font-mono">?address=0x…</code> to the URL.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function Stats({ data }: { data: AppData }) {
+  const { market, params, headers, unit, eraLength } = data;
+  const latest = headers?.latest;
+
+  const blockNumber = market?.blockNumber ?? latest?.block;
+  const spotDifficulty = market?.spotDifficulty ?? latest?.difficulty;
+  const reward = market?.blockReward ?? (blockNumber !== undefined ? blockReward(blockNumber, eraLength) : undefined);
+  const blockTimeMs = headers?.blockTimeMs ?? 0n;
+  const hashrate = spotDifficulty !== undefined && blockTimeMs > 0n ? networkHashrate(spotDifficulty, blockTimeMs) : undefined;
+
+  const first = headers?.points.find((p) => p.spot > 0n);
+  const windowChange = first && latest && latest.spot > 0n && first.block !== latest.block ? ((latest.spot - first.spot) * WAD) / first.spot : undefined;
+
+  // A chain without proof of work reports zero difficulty in its headers: there is no hashprice to show.
+  const headerOnly = !market;
+  const noDifficulty = headerOnly && latest !== undefined && latest.difficulty === 0n;
+  const index = market?.index ?? (noDifficulty ? undefined : latest?.spot);
+  const premium = market && market.index > 0n ? ((market.mark - market.index) * WAD) / market.index : 0n;
+  const rate = market?.fundingRate ?? 0n;
+  const emaGap = market && market.spotDifficulty > 0n ? ((market.emaDifficulty - market.spotDifficulty) * WAD) / market.spotDifficulty : undefined;
+
+  const mine = data.account ? data.positions.filter((v) => v.position.owner.toLowerCase() === data.account!.toLowerCase()) : [];
+  const equity = mine.reduce((sum, v) => sum + v.equity, 0n);
+
+  return (
+    <section className="grid grid-cols-2 gap-3 lg:grid-cols-5" aria-label="Market summary">
+      <Stat
+        label={market ? "Hashprice index" : "Spot hashprice"}
+        value={index !== undefined ? formatIndex(index) : "—"}
+        unit={`${symbol} / ${unit} / day`}
+        hint={noDifficulty ? "headers carry no difficulty" : windowChange !== undefined ? `${formatPercent(windowChange, 2, true)} over the chart` : undefined}
+        tone={windowChange !== undefined && windowChange < 0n ? "copper" : "jade"}
+      />
+      <Stat
+        label="Mark"
+        value={market ? formatIndex(market.mark) : "—"}
+        unit={market ? `${formatPercent(premium, 2, true)} vs index` : "needs the contract"}
+        hint={market ? (rate > 0n ? "Longs are heavier" : rate < 0n ? "Shorts are heavier" : "Balanced") : undefined}
+        tone={rate > 0n ? "jade" : rate < 0n ? "copper" : "neutral"}
+      />
+      <Stat
+        label="Funding"
+        value={market ? formatPercent(rate < 0n ? -rate : rate, 3) : "—"}
+        unit={params ? `per ${params.fundingIntervalBlocks.toString()} blocks, ${formatBlocksDuration(params.fundingIntervalBlocks, blockTimeMs || 13_000n)}` : "needs the contract"}
+        hint={market ? (rate > 0n ? "Longs pay shorts" : rate < 0n ? "Shorts pay longs" : "No funding due") : undefined}
+        tone={rate === 0n ? "neutral" : "copper"}
+      />
+      <Stat
+        label="Network"
+        value={hashrate !== undefined && !noDifficulty ? formatHashrate(hashrate) : "—"}
+        unit={blockNumber !== undefined && reward !== undefined ? `Block ${blockNumber.toLocaleString("en-US")} · reward ${formatCoin(reward, 4)}` : "reading headers"}
+        hint={
+          spotDifficulty !== undefined
+            ? `Era ${blockNumber !== undefined ? (era(blockNumber, eraLength) + 1n).toString() : "—"} · difficulty ${formatCompact(spotDifficulty)}${emaGap !== undefined ? ` · EMA ${formatPercent(emaGap, 1, true)}` : ""}`
+            : undefined
+        }
+      />
+      <Stat
+        label="Your account"
+        value={data.account && data.marginBalance !== undefined ? `${formatCoin(data.marginBalance + equity, 2)} ${symbol}` : "—"}
+        unit={data.account ? (data.marginBalance !== undefined ? `${formatCoin(data.marginBalance, 2)} free` : data.live ? "reading" : "no contract") : "wallet not connected"}
+        hint={data.account && data.live ? `${mine.length} open` : undefined}
+        className="col-span-2 lg:col-span-1"
+      />
+    </section>
+  );
+}

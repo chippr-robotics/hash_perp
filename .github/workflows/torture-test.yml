@@ -1,0 +1,72 @@
+name: Torture test
+
+# Long fuzzing campaigns. Too slow for every pull request; run nightly and on demand.
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+    inputs:
+      medusa_test_limit:
+        description: Medusa call limit
+        default: "5000000"
+      invariant_runs:
+        description: Hardhat invariant seeds
+        default: "150"
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+  PYTHON_VERSION: "3.12"
+  SLITHER_VERSION: "0.11.6"
+  MEDUSA_VERSION: "1.5.1"
+  MEDUSA_SHA256: "ddfe1517ae9028ef9fc331b00f5a6a9d5406f3fcd11a715d60c6b6fb3e4546d3"
+
+jobs:
+  medusa:
+    name: Medusa (long campaign)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: npm ci
+      - run: pip install "slither-analyzer==${SLITHER_VERSION}"
+      - name: Install Medusa
+        run: bash scripts/ci/install-medusa.sh
+      - name: Medusa
+        run: medusa fuzz --test-limit "${MEDUSA_TEST_LIMIT}" --timeout 5400
+        env:
+          MEDUSA_TEST_LIMIT: ${{ inputs.medusa_test_limit || '5000000' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: medusa-corpus
+          path: medusa-corpus/
+          if-no-files-found: ignore
+
+  invariants:
+    name: Randomised invariants (many seeds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - name: Invariants from a seed that changes every run
+        run: npm run test:invariant
+        env:
+          HASHPERP_INVARIANT_RUNS: ${{ inputs.invariant_runs || '150' }}
+          HASHPERP_INVARIANT_STEPS: "400"
+          HASHPERP_INVARIANT_SEED: ${{ github.run_number }}000

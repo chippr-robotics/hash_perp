@@ -1,0 +1,178 @@
+name: CI
+
+# Every gate below fails the build on a finding. None may gain `continue-on-error`.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "22"
+  PYTHON_VERSION: "3.12"
+  SLITHER_VERSION: "0.11.6"
+  MEDUSA_VERSION: "1.5.1"
+  MEDUSA_SHA256: "ddfe1517ae9028ef9fc331b00f5a6a9d5406f3fcd11a715d60c6b6fb3e4546d3"
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+
+jobs:
+  contracts:
+    name: Contracts (lint, test, coverage)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - name: Lint Solidity and scripts
+        run: npm run lint
+      - name: Check formatting
+        run: npm run format:check
+      - name: Compile
+        run: npm run compile
+      - name: Contract size (EIP-170)
+        run: node scripts/ci/check-contract-size.js
+      - name: Generated frontend ABI is current
+        run: |
+          npm run sync:frontend
+          git diff --exit-code -- frontend/src/contracts
+      - name: Unit, deployment and randomised invariant tests
+        run: npm test
+        env:
+          HASHPERP_INVARIANT_RUNS: "12"
+          HASHPERP_INVARIANT_STEPS: "200"
+      - name: Coverage gate
+        run: npm run coverage
+        env:
+          HASHPERP_INVARIANT_RUNS: "2"
+          HASHPERP_INVARIANT_STEPS: "60"
+      - name: Gas report
+        run: npx hardhat test test/HashPerp.test.js
+        env:
+          REPORT_GAS: "true"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: ignore
+
+  slither:
+    name: Static analysis (Slither)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: npm ci
+      - run: pip install "slither-analyzer==${SLITHER_VERSION}"
+      - name: Slither (fails on any finding, informational included)
+        run: npm run slither
+
+  fuzz:
+    name: Stateful fuzzing (Medusa, short campaign)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: npm ci
+      - run: pip install "slither-analyzer==${SLITHER_VERSION}"
+      - name: Install Medusa
+        run: bash scripts/ci/install-medusa.sh
+      - name: Medusa
+        run: medusa fuzz --test-limit 150000
+
+  frontend:
+    name: Frontend (lint, typecheck, test, build, end to end)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            frontend/package-lock.json
+      - run: npm ci
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run lint
+        working-directory: frontend
+      - run: npm run typecheck
+        working-directory: frontend
+      - run: npm test
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      - name: Install Chromium for Playwright
+        run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: End-to-end smoke test against a local chain
+        run: bash scripts/ci/e2e.sh
+
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks
+        run: |
+          curl -sSfL -o gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tgz" | sha256sum -c -
+          tar -xzf gitleaks.tgz gitleaks
+          sudo mv gitleaks /usr/local/bin/gitleaks
+          rm gitleaks.tgz
+      - name: Scan the full history
+        run: gitleaks git --no-banner --redact .
+
+  dependencies:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Lockfiles install cleanly and match package.json
+        run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix frontend
+      - name: Audit the dapp's dependencies, build tools included
+        run: npm audit --audit-level=high --prefix frontend
+      # Needs the repository's dependency graph (Settings > Advanced Security). Once that is on,
+      # set the repository variable DEPENDENCY_REVIEW to "true" to make this a gate.
+      - name: Review dependency changes
+        if: github.event_name == 'pull_request' && vars.DEPENDENCY_REVIEW == 'true'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high

@@ -1,0 +1,17 @@
+node_modules/
+artifacts/
+cache/
+coverage/
+coverage.json
+crytic-export/
+crytic-corpus/
+medusa-corpus/
+typechain-types/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+frontend/src/contracts/deployments.local.json
+frontend/test-results/
+frontend/playwright-report/
