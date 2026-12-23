@@ -7,7 +7,7 @@ import { chain, symbol } from "../config/chains";
 import { deployment } from "../config/contract";
 import { hashPerpAbi } from "../contracts/hashPerpAbi";
 import { describeError } from "../lib/errors";
-import { gasLimit } from "../lib/gas";
+import { gasLimit, requestsExecutedBy } from "../lib/gas";
 import { STATE_KEY } from "./useHashPerp";
 
 export type TxStatus = "confirm" | "pending" | "confirmed" | "failed";
@@ -23,12 +23,12 @@ export type TxEntry = {
 export type TxCall =
   | { functionName: "deposit"; args: readonly []; value: bigint }
   | { functionName: "withdraw"; args: readonly [bigint] }
-  | { functionName: "openPosition"; args: readonly [boolean, bigint, bigint, bigint, bigint, bigint]; value: bigint }
-  | { functionName: "closePosition"; args: readonly [bigint, bigint] }
+  | { functionName: "requestOpen"; args: readonly [boolean, bigint, bigint]; value: bigint }
+  | { functionName: "requestClose"; args: readonly [bigint]; value: bigint }
   | { functionName: "addMargin"; args: readonly [bigint, bigint]; value: bigint }
   | { functionName: "removeMargin"; args: readonly [bigint, bigint] }
   | { functionName: "liquidate"; args: readonly [bigint] }
-  | { functionName: "poke"; args: readonly [] };
+  | { functionName: "poke"; args: readonly [bigint] };
 
 type TxContextValue = {
   entries: TxEntry[];
@@ -67,8 +67,9 @@ export function TxProvider({ children }: { children: ReactNode }) {
           account,
           ...call,
         } as Parameters<typeof simulateContract>[1]);
-        // The node's estimate can leave out the accrual a later block has to do (see lib/gas.ts),
-        // and a wallet's own margin does not cover it, so the limit is set here.
+        // The node's estimate can leave out the accrual a later block has to do, and the queued
+        // requests that come due by then (see lib/gas.ts). A wallet's own margin does not cover
+        // either, so the limit is set here.
         const estimate = await estimateGas(config, {
           account,
           chainId: chain.id,
@@ -76,7 +77,7 @@ export function TxProvider({ children }: { children: ReactNode }) {
           data: encodeFunctionData({ abi: hashPerpAbi, ...call } as Parameters<typeof encodeFunctionData>[0]),
           value: "value" in call ? call.value : undefined,
         });
-        const hash = await writeContract(config, { ...request, gas: gasLimit(estimate) } as Parameters<typeof writeContract>[1]);
+        const hash = await writeContract(config, { ...request, gas: gasLimit(estimate, requestsExecutedBy(call.functionName, call.args)) } as Parameters<typeof writeContract>[1]);
         update(id, { status: "pending", hash });
         const receipt = await waitForTransactionReceipt(config, { hash, chainId: chain.id });
         const ok = receipt.status === "success";

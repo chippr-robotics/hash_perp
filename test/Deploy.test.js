@@ -32,6 +32,9 @@ describe("CREATE2 deployment", function () {
       const perp = await (await ethers.getContractFactory("HashPerpHarness")).deploy(params);
       expect(await perp.ERA_LENGTH()).to.equal(name === "mordor" ? 2_000_000n : 5_000_000n);
       expect(await perp.UNIT_HASHRATE()).to.equal(name === "mordor" ? 10n ** 3n : 10n ** 9n);
+      // About a day on ETC; about an hour on Mordor, where the deployment is a functional test.
+      expect(await perp.NOTICE_BLOCKS()).to.equal(name === "mordor" ? 300n : 6_600n);
+      expect(await perp.EXECUTION_BOUNTY()).to.equal(2n * 10n ** 15n);
     });
   }
 
@@ -39,21 +42,25 @@ describe("CREATE2 deployment", function () {
     const good = loadParams("etc");
     expect(checkParams(good)).to.deep.equal([]);
     const cases = {
-      "emaWindowBlocks is below 16": { emaWindowBlocks: 15n, emaSampleCapBlocks: 3n },
-      "emaSampleCapBlocks is above a quarter of the window": { emaSampleCapBlocks: good.emaWindowBlocks / 4n + 1n },
-      "minNotional is below 0.01 coin": { minNotional: 10n ** 16n - 1n },
-      "the penalty is above a quarter of maintenance": {
-        liquidationPenaltyRatio: good.maintenanceMarginRatio / 4n + 1n,
+      "noticeBlocks is below 100": { noticeBlocks: 99n },
+      "minNotional is below 0.01 coin": { minNotional: 10n ** 16n - 1n, executionBounty: 10n ** 14n },
+      "the close-out margin is above half of maintenance": {
+        closeoutMarginRatio: good.maintenanceMarginRatio / 2n + 1n,
+      },
+      "the close-out margin is below twice the penalty": {
+        closeoutMarginRatio: good.liquidationPenaltyRatio * 2n - 1n,
       },
       "initial margin is below notional: a short's loss is unbounded": { initialMarginRatio: 10n ** 18n - 1n },
-      "emaSampleCapBlocks is below a thirty-second of the window": { emaSampleCapBlocks: 8n },
       "the liquidation penalty is below 0.1%": { liquidationPenaltyRatio: 10n ** 15n - 1n },
       "maintenance margin is below 1% of notional": {
         maintenanceMarginRatio: 10n ** 16n - 1n,
+        closeoutMarginRatio: 4n * 10n ** 15n,
         liquidationPenaltyRatio: 10n ** 15n,
       },
       "fundingIntervalBlocks is below 100": { fundingIntervalBlocks: 99n },
       "fundingCap is above 10% per interval": { fundingCap: 10n ** 17n + 1n },
+      "executionBounty is zero": { executionBounty: 0n },
+      "executionBounty is above a tenth of minNotional": { executionBounty: good.minNotional / 10n + 1n },
     };
     for (const [problem, overrides] of Object.entries(cases)) {
       expect(checkParams({ ...good, ...overrides }), problem).to.deep.equal([problem]);
@@ -62,9 +69,10 @@ describe("CREATE2 deployment", function () {
     expect(
       checkParams({
         ...good,
-        emaWindowBlocks: 16n,
-        emaSampleCapBlocks: 4n,
+        noticeBlocks: 100n,
         minNotional: 10n ** 16n,
+        executionBounty: 10n ** 15n,
+        closeoutMarginRatio: good.maintenanceMarginRatio / 2n,
         liquidationPenaltyRatio: good.maintenanceMarginRatio / 4n,
         initialMarginRatio: 10n ** 18n,
         fundingIntervalBlocks: 100n,
@@ -74,10 +82,10 @@ describe("CREATE2 deployment", function () {
     expect(
       checkParams({
         ...good,
-        emaWindowBlocks: 288n,
-        emaSampleCapBlocks: 9n,
         maintenanceMarginRatio: 10n ** 16n,
+        closeoutMarginRatio: 5n * 10n ** 15n,
         liquidationPenaltyRatio: 10n ** 15n,
+        executionBounty: 1n,
       }),
     ).to.deep.equal([]);
   });
@@ -108,7 +116,7 @@ describe("CREATE2 deployment", function () {
     expect(await ethers.provider.getCode(p.address)).to.not.equal("0x");
     const stored = await perp.getParams();
     for (const key of PARAM_KEYS) expect(stored[key], key).to.equal(params[key]);
-    expect(await perp.emaDifficulty()).to.equal(3_000_000_000n);
+    expect(await perp.lastDifficulty()).to.equal(3_000_000_000n);
   });
 
   it("gives a different address for a different salt, factory or parameter", async function () {

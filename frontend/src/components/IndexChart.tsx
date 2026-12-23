@@ -42,7 +42,7 @@ export function IndexChart({ data }: { data: AppData }) {
       // Estimated from the mean block time; the header for this block has not been sampled yet.
       t: last.t + Math.max(1, (Number(market.blockNumber) - last.block) * Number(headers?.blockTimeMs || 13_000n)),
       block: Number(market.blockNumber),
-      spot: toNumber(hashprice(market.blockReward, market.spotDifficulty, unitHashrate)),
+      spot: toNumber(hashprice(market.blockReward, market.difficulty, unitHashrate)),
       index: toNumber(market.index),
       mark: toNumber(market.mark),
     });

@@ -1,5 +1,5 @@
 const { expect } = require("chai");
-const { ethers, network } = require("hardhat");
+const { ethers } = require("hardhat");
 const { loadFixture } = require("@nomicfoundation/hardhat-network-helpers");
 const {
   WAD,
@@ -9,7 +9,6 @@ const {
   params,
   deployPerp,
   mulDiv,
-  mulDivUp,
   blockReward,
   hashprice,
   fundingRateOf,
@@ -18,9 +17,12 @@ const {
   initialMargin,
   maintenanceMargin,
   penaltyOf,
-  entryFee,
-  nextEma,
+  eventsOf,
+  request,
+  mineToDue,
+  settleQueue,
   open,
+  close,
   paramsOf,
   balanceOf,
   mine,
@@ -29,6 +31,7 @@ const {
 const ETHER = WAD;
 // Rounding tolerance for a single position: a couple of wei.
 const DUST = 3n;
+const BOUNTY = 10n ** 15n;
 
 async function fixture(overrides = {}) {
   const [alice, bob, carol, keeper] = await ethers.getSigners();
@@ -38,16 +41,21 @@ async function fixture(overrides = {}) {
 
 const base = () => fixture();
 const noFunding = () => fixture({ fundingK: 0n });
+const withBounty = () => fixture({ fundingK: 0n, executionBounty: BOUNTY });
 
 /** Sets difficulty so the index becomes `numerator / denominator` of what it is at the default. */
 async function scaleIndex(perp, numerator, denominator) {
   await perp.setDifficulty((DEFAULT_DIFFICULTY * denominator) / numerator);
 }
 
+const latest = async () => BigInt(await ethers.provider.getBlockNumber());
+
+/** What the contract holds, and what it owes: balances, pots, margin not yet on a side, bounties. */
 async function solvency(perp) {
   const m = await perp.getMarket();
   const held = await balanceOf(await perp.getAddress());
-  return { held, accounted: m.totalMarginBalance + m.longPot + m.shortPot, m };
+  const escrow = m.queuedRequests * (await perp.EXECUTION_BOUNTY());
+  return { held, accounted: m.totalMarginBalance + m.longPot + m.shortPot + m.pendingMargin + escrow, m };
 }
 
 describe("HashPerp", function () {
@@ -55,36 +63,39 @@ describe("HashPerp", function () {
     it("stores the parameters and starts at the current index", async function () {
       const { perp, p } = await loadFixture(base);
       expect(await paramsOf(perp)).to.deep.equal(params());
-      const block = BigInt(await ethers.provider.getBlockNumber());
+      const block = await latest();
       const expected = hashprice(blockReward(block, p.eraLength), DEFAULT_DIFFICULTY, p.unitHashrate);
       expect(await perp.lastIndex()).to.equal(expected);
       expect(await perp.getIndex()).to.equal(expected);
-      expect(await perp.emaDifficulty()).to.equal(DEFAULT_DIFFICULTY);
+      expect(await perp.lastDifficulty()).to.equal(DEFAULT_DIFFICULTY);
       expect(await perp.nextPositionId()).to.equal(1);
       expect(await perp.MIN_SIZE()).to.equal(10n ** 12n);
       expect(await perp.MAX_OPEN_INTEREST()).to.equal(10n ** 30n);
+      expect(await perp.NOTICE_BLOCKS()).to.equal(5);
+      expect(await perp.EXECUTION_BOUNTY()).to.equal(0);
+      expect(await perp.REQUESTS_PER_CALL()).to.equal(2);
     });
 
     const invalid = {
       "zero era length": { eraLength: 0n },
       "zero unit": { unitHashrate: 0n },
       "unit above 1e18": { unitHashrate: 10n ** 18n + 1n },
-      "zero average window": { emaWindowBlocks: 0n },
-      "a sample that stands for no block": { emaSampleCapBlocks: 0n },
-      "average window above 1e6": { emaWindowBlocks: 1_000_001n },
+      "no notice": { noticeBlocks: 0n },
+      "notice above 1e6 blocks": { noticeBlocks: 1_000_001n },
       "zero funding interval": { fundingIntervalBlocks: 0n },
       "funding interval above 1e6": { fundingIntervalBlocks: 1_000_001n },
       "zero maintenance margin": { maintenanceMarginRatio: 0n },
       "maintenance margin above 100%": { maintenanceMarginRatio: WAD + 1n },
       "initial margin not above maintenance": { initialMarginRatio: (WAD * 85n) / 100n },
       "initial margin above 100x": { initialMarginRatio: 100n * WAD + 1n },
-      "penalty above maintenance": { liquidationPenaltyRatio: (WAD * 86n) / 100n },
-      "fee above 10%": { feeRatio: WAD / 10n + 1n },
+      "close-out margin not below maintenance": { closeoutMarginRatio: (WAD * 85n) / 100n },
+      "penalty above the close-out margin": { liquidationPenaltyRatio: WAD / 4n + 1n },
       "open interest cap below the smallest position": { maxOpenInterest: 10n ** 12n - 1n },
       "open interest cap above 1e30": { maxOpenInterest: 10n ** 30n + 1n },
       "premium scale of 100%": { premiumScale: WAD },
       "funding K above 1000": { fundingK: 1000n * WAD + 1n },
       "funding cap above 100%": { fundingCap: WAD + 1n },
+      "a bounty above one coin": { executionBounty: WAD + 1n },
     };
     for (const [name, override] of Object.entries(invalid)) {
       it(`rejects ${name}`, async function () {
@@ -96,19 +107,22 @@ describe("HashPerp", function () {
     it("accepts the boundary values", async function () {
       const perp = await deployPerp({
         unitHashrate: 10n ** 18n,
-        emaWindowBlocks: 1_000_000n,
+        noticeBlocks: 1_000_000n,
         fundingIntervalBlocks: 1_000_000n,
         initialMarginRatio: 100n * WAD,
         maintenanceMarginRatio: WAD,
-        liquidationPenaltyRatio: WAD,
+        closeoutMarginRatio: WAD - 1n,
+        liquidationPenaltyRatio: WAD - 1n,
         premiumScale: WAD - 1n,
         fundingK: 1000n * WAD,
         fundingCap: WAD,
         minNotional: 0n,
-        feeRatio: WAD / 10n,
         maxOpenInterest: 10n ** 12n,
+        executionBounty: WAD,
       });
       expect(await perp.getIndex()).to.be.gt(0);
+      const shortest = await deployPerp({ noticeBlocks: 1n });
+      expect(await shortest.NOTICE_BLOCKS()).to.equal(1);
     });
   });
 
@@ -155,11 +169,11 @@ describe("HashPerp", function () {
       const actor = await (await ethers.getContractFactory("ReentrantDepositor")).deploy(await perp.getAddress());
       await actor.deposit({ value: ETHER });
       const calls = {
-        poke: [],
+        poke: [1n],
         deposit: [],
         withdraw: [1n],
-        openPosition: [true, UNIT, ETHER / 2n, 0n, MAX_UINT, MAX_UINT],
-        closePosition: [1n, 0n],
+        requestOpen: [true, UNIT, ETHER / 2n],
+        requestClose: [1n],
         addMargin: [1n, 1n],
         removeMargin: [1n, 1n],
         liquidate: [1n],
@@ -174,7 +188,7 @@ describe("HashPerp", function () {
         expect(await actor.reentryResult(), name).to.equal(guard);
       }
       expect(await perp.marginBalance(await actor.getAddress())).to.equal(ETHER - 8000n);
-      expect(await perp.openPositionCount()).to.equal(0);
+      expect(await perp.positionCount()).to.equal(0);
     });
 
     it("reverts a withdrawal the receiver refuses and keeps the balance", async function () {
@@ -184,6 +198,16 @@ describe("HashPerp", function () {
       await actor.configure("0x", true);
       await expect(actor.withdraw(ETHER / 2n)).to.be.revertedWithCustomError(perp, "TransferFailed");
       expect(await perp.marginBalance(await actor.getAddress())).to.equal(ETHER);
+    });
+
+    it("does not execute requests on a deposit or a withdrawal", async function () {
+      const { perp, alice, bob } = await loadFixture(withBounty);
+      await request(perp, alice, true, UNIT);
+      await mine(10);
+      await perp.connect(bob).deposit({ value: ETHER });
+      await perp.connect(bob).withdraw(ETHER);
+      expect(await perp.queuedRequests()).to.equal(1);
+      expect(await perp.marginBalance(bob.address)).to.equal(0);
     });
 
     it("treats coin forced into the contract as unowned surplus", async function () {
@@ -197,104 +221,81 @@ describe("HashPerp", function () {
     });
   });
 
-  describe("openPosition", function () {
-    it("locks the margin, records the position and lists it", async function () {
-      const { perp, alice, p } = await loadFixture(base);
+  describe("requestOpen", function () {
+    it("locks the margin and the bounty, and records a position that is not yet active", async function () {
+      const { perp, alice, p } = await loadFixture(withBounty);
       const size = 10n * UNIT;
       const index = await perp.getIndex();
-      const notional = notionalOf(size, index);
       const margin = initialMargin(size, index, p);
+      const block = (await latest()) + 1n;
 
-      await expect(
-        perp.connect(alice).openPosition(true, size, margin, 0, MAX_UINT, MAX_UINT, { value: margin + ETHER }),
-      )
-        .to.emit(perp, "PositionOpened")
-        .withArgs(1, alice.address, true, size, margin, index, notional, 0, 0);
+      await expect(perp.connect(alice).requestOpen(true, size, margin, { value: margin + BOUNTY + ETHER }))
+        .to.emit(perp, "PositionRequested")
+        .withArgs(1, alice.address, true, size, margin, block + p.noticeBlocks);
 
       const stored = await perp.getPosition(1);
       expect(stored.owner).to.equal(alice.address);
       expect(stored.isLong).to.equal(true);
+      expect(stored.active).to.equal(false);
       expect(stored.size).to.equal(size);
       expect(stored.margin).to.equal(margin);
-      expect(stored.entryNotional).to.equal(notional);
-      expect(stored.openedAtBlock).to.equal(await ethers.provider.getBlockNumber());
+      expect(stored.activeFromBlock).to.equal(block + p.noticeBlocks);
+      expect(stored.closeFromBlock).to.equal(0);
       expect(await perp.marginBalance(alice.address)).to.equal(ETHER);
-      expect(await perp.openPositionCount()).to.equal(1);
+      expect(await perp.positionCount()).to.equal(1);
       expect(await perp.nextPositionId()).to.equal(2);
+      expect(await perp.pendingMargin()).to.equal(margin);
+      expect(await perp.queuedRequests()).to.equal(1);
 
+      // On no side yet: no open interest, nothing in a pot.
       const m = await perp.getMarket();
-      expect(m.longOpenInterest).to.equal(size);
-      expect(m.longPot).to.equal(margin);
-      expect(m.shortOpenInterest).to.equal(0);
+      expect(m.longOpenInterest).to.equal(0);
+      expect(m.longPending).to.equal(size);
+      expect(m.shortPending).to.equal(0);
+      expect(m.longPot).to.equal(0);
+      expect(m.pendingMargin).to.equal(margin);
+      expect(m.queuedRequests).to.equal(1);
+      expect(m.nextExecutableFromBlock).to.equal(block + p.noticeBlocks);
+      const { held, accounted } = await solvency(perp);
+      expect(held).to.equal(accounted);
+      expect(held).to.equal(margin + BOUNTY + ETHER);
     });
 
-    it("draws margin from the existing balance when no value is sent", async function () {
-      const { perp, alice, p } = await loadFixture(base);
-      const size = UNIT;
-      const margin = initialMargin(size, await perp.getIndex(), p);
-      await perp.connect(alice).deposit({ value: margin });
-      await perp.connect(alice).openPosition(false, size, margin, 0, MAX_UINT, MAX_UINT);
+    it("draws the margin and the bounty from the existing balance when no value is sent", async function () {
+      const { perp, alice, p } = await loadFixture(withBounty);
+      const margin = initialMargin(UNIT, await perp.getIndex(), p);
+      await perp.connect(alice).deposit({ value: margin + BOUNTY });
+      await perp.connect(alice).requestOpen(false, UNIT, margin);
       expect(await perp.marginBalance(alice.address)).to.equal(0);
-      expect((await perp.getMarket()).shortPot).to.equal(margin);
+      expect((await perp.getMarket()).shortPending).to.equal(UNIT);
     });
 
-    it("requires the initial margin, rounded up", async function () {
+    it("requires the initial margin at the index now, rounded up", async function () {
       const { perp, alice, p } = await loadFixture(base);
       const size = 3n * UNIT + 7n;
       const required = initialMargin(size, await perp.getIndex(), p);
-      await expect(
-        perp.connect(alice).openPosition(true, size, required - 1n, 0, MAX_UINT, MAX_UINT, { value: required }),
-      )
+      await expect(perp.connect(alice).requestOpen(true, size, required - 1n, { value: required }))
         .to.be.revertedWithCustomError(perp, "InsufficientMargin")
         .withArgs(required - 1n, required);
-      await perp.connect(alice).openPosition(true, size, required, 0, MAX_UINT, MAX_UINT, { value: required });
+      await perp.connect(alice).requestOpen(true, size, required, { value: required });
     });
 
-    it("reverts when the caller's balance does not cover the margin", async function () {
-      const { perp, alice, p } = await loadFixture(base);
+    it("reverts when the caller's balance does not cover the margin and the bounty", async function () {
+      const { perp, alice, p } = await loadFixture(withBounty);
       const margin = initialMargin(UNIT, await perp.getIndex(), p);
-      await expect(perp.connect(alice).openPosition(true, UNIT, margin, 0, MAX_UINT, MAX_UINT, { value: margin - 1n }))
+      await expect(perp.connect(alice).requestOpen(true, UNIT, margin, { value: margin + BOUNTY - 1n }))
         .to.be.revertedWithCustomError(perp, "InsufficientBalance")
-        .withArgs(margin - 1n, margin);
-    });
-
-    it("enforces the index band for both sides", async function () {
-      const { perp, alice, p } = await loadFixture(base);
-      const index = await perp.getIndex();
-      const margin = initialMargin(UNIT, index, p);
-      for (const isLong of [true, false]) {
-        await expect(perp.connect(alice).openPosition(isLong, UNIT, margin, 0, index - 1n, MAX_UINT, { value: margin }))
-          .to.be.revertedWithCustomError(perp, "IndexOutOfRange")
-          .withArgs(index, 0, index - 1n);
-        await expect(
-          perp.connect(alice).openPosition(isLong, UNIT, margin, index + 1n, MAX_UINT, MAX_UINT, { value: margin }),
-        )
-          .to.be.revertedWithCustomError(perp, "IndexOutOfRange")
-          .withArgs(index, index + 1n, MAX_UINT);
-        await perp.connect(alice).openPosition(isLong, UNIT, margin, index, index, MAX_UINT, { value: margin });
-      }
-    });
-
-    it("never asks for more margin than the top of the band implies", async function () {
-      const { perp, alice, p } = await loadFixture(base);
-      const index = await perp.getIndex();
-      const maxIndex = (index * 101n) / 100n;
-      const margin = initialMargin(UNIT, maxIndex, p);
-      // The index rises 0.9% before the order is mined: still inside the band, still covered.
-      await scaleIndex(perp, 1009n, 1000n);
-      await perp
-        .connect(alice)
-        .openPosition(false, UNIT, margin, (index * 99n) / 100n, maxIndex, MAX_UINT, { value: margin });
-      expect(await perp.getIndex()).to.be.gt(index);
+        .withArgs(margin + BOUNTY - 1n, margin + BOUNTY);
+      await perp.connect(alice).requestOpen(true, UNIT, margin, { value: margin + BOUNTY });
     });
 
     it("rejects sizes below the minimum and notionals below the floor", async function () {
       const { perp, alice } = await loadFixture(base);
       await expect(
-        perp.connect(alice).openPosition(true, 10n ** 12n - 1n, ETHER, 0, MAX_UINT, MAX_UINT, { value: ETHER }),
+        perp.connect(alice).requestOpen(true, 10n ** 12n - 1n, ETHER, { value: ETHER }),
       ).to.be.revertedWithCustomError(perp, "SizeTooSmall");
       await expect(
-        perp.connect(alice).openPosition(true, 10n ** 12n, ETHER, 0, MAX_UINT, MAX_UINT, { value: ETHER }),
+        perp.connect(alice).requestOpen(true, 10n ** 12n, ETHER, { value: ETHER }),
       ).to.be.revertedWithCustomError(perp, "NotionalTooSmall");
     });
 
@@ -304,19 +305,453 @@ describe("HashPerp", function () {
       const cap = await perp.MAX_OPEN_INTEREST();
       await open(perp, alice, true, cap);
       await expect(
-        perp.connect(bob).openPosition(true, 10n ** 12n, ETHER, 0, MAX_UINT, MAX_UINT, { value: ETHER }),
+        perp.connect(bob).requestOpen(true, 10n ** 12n, ETHER, { value: ETHER }),
       ).to.be.revertedWithCustomError(perp, "OpenInterestCap");
       await open(perp, bob, false, cap);
       await mine(1000);
-      await perp.poke();
+      await perp.poke(0);
     });
 
-    it("refuses to open while the index rounds to zero", async function () {
+    it("counts positions that are waiting against the cap", async function () {
+      const { perp, alice, bob } = await fixture({ maxOpenInterest: 5n * UNIT });
+      expect(await perp.MAX_OPEN_INTEREST()).to.equal(5n * UNIT);
+      await open(perp, alice, true, 3n * UNIT);
+      await request(perp, alice, true, 2n * UNIT); // waiting, and exactly at the limit
+      const margin = 10n * ETHER;
+      await expect(
+        perp.connect(alice).requestOpen(true, 10n ** 12n, margin, { value: margin }),
+      ).to.be.revertedWithCustomError(perp, "OpenInterestCap");
+      // The other side has its own allowance.
+      await request(perp, bob, false, 5n * UNIT);
+      await expect(
+        perp.connect(bob).requestOpen(false, 10n ** 12n, margin, { value: margin }),
+      ).to.be.revertedWithCustomError(perp, "OpenInterestCap");
+      // A close frees its size.
+      await close(perp, alice, 1n);
+      await perp.connect(alice).requestOpen(true, 3n * UNIT, margin, { value: margin });
+      await expect(
+        perp.connect(alice).requestOpen(true, 10n ** 12n, margin, { value: margin }),
+      ).to.be.revertedWithCustomError(perp, "OpenInterestCap");
+    });
+
+    it("refuses a request while the index rounds to zero", async function () {
       const { perp, alice } = await fixture({ unitHashrate: 1n, minNotional: 0n });
       await perp.setDifficulty(10n ** 30n);
-      await expect(
-        perp.connect(alice).openPosition(true, UNIT, ETHER, 0, MAX_UINT, MAX_UINT, { value: ETHER }),
-      ).to.be.revertedWithCustomError(perp, "IndexUnavailable");
+      await expect(perp.connect(alice).requestOpen(true, UNIT, ETHER, { value: ETHER })).to.be.revertedWithCustomError(
+        perp,
+        "IndexUnavailable",
+      );
+    });
+
+    it("gives a waiting position no exposure, no funding and nothing to liquidate", async function () {
+      const { perp, alice, bob, carol, keeper } = await fixture({ noticeBlocks: 50n });
+      const long = await open(perp, alice, true, 2n * UNIT);
+      const short = await open(perp, bob, false, UNIT);
+      const waiting = await request(perp, carol, false, UNIT);
+      const before = await perp.getMarket();
+      await scaleIndex(perp, 3n, 1n);
+      await mine(20);
+      await perp.poke(0);
+
+      const view = await perp.previewPosition(waiting.id);
+      expect(view.equity).to.equal(waiting.margin);
+      expect(view.closeValue).to.equal(waiting.margin);
+      expect(view.effectiveSize).to.equal(0);
+      // Its margin is under the maintenance level of the new index, and it still cannot be
+      // liquidated: it has nothing at stake yet.
+      expect(view.equity).to.be.lt(view.maintenanceMargin);
+      expect(view.liquidatable).to.equal(false);
+      expect(await perp.previewEquity(waiting.id)).to.equal(waiting.margin);
+      await expect(perp.connect(keeper).liquidate(waiting.id))
+        .to.be.revertedWithCustomError(perp, "NotActive")
+        .withArgs(waiting.id);
+
+      // The market is as skewed as it was: the waiting short does not count.
+      const m = await perp.getMarket();
+      expect(m.skew).to.equal(before.skew);
+      expect(m.shortOpenInterest).to.equal(UNIT);
+      expect((await perp.previewPosition(long.id)).effectiveSize).to.equal(UNIT);
+      expect(await perp.previewEquity(short.id)).to.be.lt(short.margin);
+    });
+
+    it("lets the owner add to a waiting position's margin, and nobody take from it", async function () {
+      const { perp, alice, bob } = await loadFixture(base);
+      const waiting = await request(perp, alice, true, UNIT, { margin: 5n * ETHER });
+      await expect(perp.connect(alice).addMargin(waiting.id, ETHER, { value: ETHER }))
+        .to.emit(perp, "MarginAdded")
+        .withArgs(waiting.id, ETHER);
+      expect(await perp.pendingMargin()).to.equal(6n * ETHER);
+      expect((await perp.getMarket()).longPot).to.equal(0);
+      await expect(perp.connect(alice).removeMargin(waiting.id, 1n))
+        .to.be.revertedWithCustomError(perp, "NotActive")
+        .withArgs(waiting.id);
+      await expect(perp.connect(alice).requestClose(waiting.id))
+        .to.be.revertedWithCustomError(perp, "NotActive")
+        .withArgs(waiting.id);
+      await expect(perp.connect(bob).addMargin(waiting.id, 1n, { value: 1n })).to.be.revertedWithCustomError(
+        perp,
+        "NotPositionOwner",
+      );
+      // The whole of it goes onto the side when the position becomes active.
+      await mineToDue(perp);
+      await perp.poke(1);
+      expect((await perp.getMarket()).longPot).to.equal(6n * ETHER);
+      expect(await perp.pendingMargin()).to.equal(0);
+      const { held, accounted } = await solvency(perp);
+      expect(held).to.equal(accounted);
+    });
+  });
+
+  describe("notice", function () {
+    it("makes a position active at the index of the block that executes the request", async function () {
+      const { perp, alice, keeper, p } = await loadFixture(withBounty);
+      const requested = await request(perp, alice, true, UNIT);
+      const asked = await perp.getIndex();
+
+      // The index moves while the request waits: the index it gets is the one of the block that
+      // executes it.
+      await mine(p.noticeBlocks - 3n);
+      await scaleIndex(perp, 11n, 10n);
+      const index = hashprice(5n * WAD, (DEFAULT_DIFFICULTY * 10n) / 11n, p.unitHashrate);
+      expect(index).to.be.gt(asked);
+
+      // Not before the notice has run out, whoever asks and for however many.
+      await expect(perp.connect(keeper).poke(5)).to.not.emit(perp, "RequestExecuted");
+      expect(await latest()).to.equal(requested.activeFromBlock - 1n);
+      expect(await perp.marginBalance(keeper.address)).to.equal(0);
+      expect((await perp.getPosition(requested.id)).active).to.equal(false);
+
+      await expect(perp.connect(keeper).poke(5))
+        .to.emit(perp, "PositionOpened")
+        .withArgs(requested.id, alice.address, true, UNIT, index)
+        .and.to.emit(perp, "RequestExecuted")
+        .withArgs(requested.id, false, keeper.address);
+      expect(await latest()).to.equal(requested.activeFromBlock);
+
+      const stored = await perp.getPosition(requested.id);
+      expect(stored.active).to.equal(true);
+      expect(stored.margin).to.equal(requested.margin);
+      const m = await perp.getMarket();
+      expect(m.longOpenInterest).to.equal(UNIT);
+      expect(m.longPending).to.equal(0);
+      expect(m.longPot).to.equal(requested.margin);
+      expect(m.pendingMargin).to.equal(0);
+      expect(m.queuedRequests).to.equal(0);
+      expect(m.nextExecutableFromBlock).to.equal(0);
+      // The executor is paid what the requester put up for it.
+      expect(await perp.marginBalance(keeper.address)).to.equal(BOUNTY);
+      const { held, accounted } = await solvency(perp);
+      expect(held).to.equal(accounted);
+    });
+
+    it("does not ask again for margin when the index has moved during the notice", async function () {
+      const { perp, alice, bob, keeper, p } = await loadFixture(noFunding);
+      const short = await request(perp, alice, false, UNIT);
+      const long = await request(perp, bob, true, UNIT);
+      // The index doubles while they wait: what was 150% of notional is 75% of it.
+      await scaleIndex(perp, 2n, 1n);
+      await settleQueue(perp, keeper);
+      const index = await perp.getIndex();
+      for (const requested of [short, long]) {
+        const view = await perp.previewPosition(requested.id);
+        expect(view.position.active).to.equal(true);
+        expect(view.equity).to.equal(requested.margin);
+        expect(view.maintenanceMargin).to.equal(maintenanceMargin(UNIT, index, p));
+        // Active, and under maintenance from its first block.
+        expect(view.liquidatable).to.equal(true);
+      }
+      // The owner can bring it back above the line before anyone liquidates it.
+      await perp.connect(alice).addMargin(short.id, ETHER, { value: ETHER });
+      expect((await perp.previewPosition(short.id)).liquidatable).to.equal(false);
+      // Otherwise anyone can give notice for it, and is paid out of it.
+      const bounty = penaltyOf(UNIT, index, p);
+      await expect(perp.connect(keeper).liquidate(long.id))
+        .to.emit(perp, "LiquidationNotice")
+        .withArgs(long.id, bob.address, keeper.address, long.margin, bounty, index);
+    });
+
+    it("executes requests in the order they were made, each only once", async function () {
+      const { perp, alice, bob, carol, keeper } = await loadFixture(withBounty);
+      const first = await request(perp, alice, true, UNIT);
+      const second = await request(perp, bob, false, UNIT);
+      const third = await request(perp, carol, true, UNIT);
+      await mine(20);
+
+      const one = await (await perp.connect(keeper).poke(1)).wait();
+      expect(eventsOf(perp, one, "RequestExecuted").map((e) => e.args.id)).to.deep.equal([first.id]);
+      expect(await perp.nextRequest()).to.equal(1);
+      expect((await perp.getRequests(0, 10)).map((r) => r.positionId)).to.deep.equal([second.id, third.id]);
+
+      const rest = await (await perp.connect(keeper).poke(10)).wait();
+      expect(eventsOf(perp, rest, "RequestExecuted").map((e) => e.args.id)).to.deep.equal([second.id, third.id]);
+      expect(await perp.marginBalance(keeper.address)).to.equal(3n * BOUNTY);
+      expect(await perp.queuedRequests()).to.equal(0);
+      await expect(perp.connect(keeper).poke(10)).to.not.emit(perp, "RequestExecuted");
+      expect(await perp.marginBalance(keeper.address)).to.equal(3n * BOUNTY);
+    });
+
+    it("stops at the first request that is not yet due", async function () {
+      const { perp, alice, bob, keeper, p } = await loadFixture(withBounty);
+      const first = await request(perp, alice, true, UNIT);
+      await mine(2);
+      const second = await request(perp, bob, false, UNIT);
+      expect(second.activeFromBlock).to.equal(first.activeFromBlock + 3n);
+      await mine(first.activeFromBlock - (await latest()));
+      expect(await perp.connect(keeper).poke.staticCall(10)).to.deep.equal([await perp.getIndex(), 1n]);
+      await perp.connect(keeper).poke(10);
+      expect((await perp.getPosition(first.id)).active).to.equal(true);
+      expect((await perp.getPosition(second.id)).active).to.equal(false);
+      expect((await perp.getMarket()).nextExecutableFromBlock).to.equal(second.activeFromBlock);
+      expect(p.noticeBlocks).to.equal(5n);
+    });
+
+    it("has every call that touches the market execute up to two requests before it acts", async function () {
+      const { perp, alice, bob, carol, keeper, p } = await loadFixture(withBounty);
+      // A long and a short for the calls to act on, and a balance for the keeper.
+      const long = await open(perp, alice, true, UNIT, { margin: 10n * ETHER, executor: carol });
+      const short = await open(perp, bob, false, UNIT, { margin: 10n * ETHER, executor: carol });
+      await perp.connect(keeper).deposit({ value: 100n * ETHER });
+      const margin = initialMargin(UNIT, await perp.getIndex(), p);
+
+      const calls = {
+        requestOpen: () => perp.connect(keeper).requestOpen(true, UNIT, margin),
+        requestClose: () => perp.connect(alice).requestClose(long.id, { value: BOUNTY }),
+        addMargin: () => perp.connect(bob).addMargin(short.id, 1n, { value: 1n }),
+        removeMargin: () => perp.connect(bob).removeMargin(short.id, 1n),
+        liquidate: () => perp.connect(keeper).liquidate(short.id),
+      };
+      for (const [name, call] of Object.entries(calls)) {
+        // Three requests fall due; the call executes the two oldest and is paid for them.
+        const ids = [];
+        for (let i = 0; i < 3; i++) ids.push((await request(perp, carol, i % 2 === 0, UNIT)).id);
+        await mine(10);
+        const signer = name === "requestClose" ? alice : name === "addMargin" || name === "removeMargin" ? bob : keeper;
+        const before = await perp.marginBalance(signer.address);
+        const cost = {
+          requestOpen: margin + BOUNTY,
+          requestClose: 0n,
+          addMargin: 0n,
+          removeMargin: -1n,
+          liquidate: 0n,
+        };
+
+        if (name === "liquidate") {
+          // The call fails for its own reasons, and what it executed on the way is undone with it.
+          await expect(call()).to.be.revertedWithCustomError(perp, "NotLiquidatable");
+          expect(await perp.queuedRequests(), name).to.equal(3);
+          await settleQueue(perp, keeper);
+          continue;
+        }
+        const receipt = await (await call()).wait();
+        expect(
+          eventsOf(perp, receipt, "RequestExecuted").map((e) => [e.args.id, e.args.executor]),
+          name,
+        ).to.deep.equal(ids.slice(0, 2).map((id) => [id, signer.address]));
+        expect(await perp.marginBalance(signer.address), name).to.equal(before + 2n * BOUNTY - cost[name]);
+        expect((await perp.getPosition(ids[2])).active, name).to.equal(false);
+        await settleQueue(perp, keeper);
+      }
+      const { held, accounted } = await solvency(perp);
+      expect(held).to.equal(accounted);
+    });
+
+    it("lets a request made in a call use the bounties the call has just earned", async function () {
+      const { perp, alice, bob, p } = await loadFixture(withBounty);
+      await request(perp, alice, true, UNIT);
+      await request(perp, alice, false, UNIT);
+      await mine(10);
+      const margin = initialMargin(UNIT, await perp.getIndex(), p);
+      // Two bounties in, one out: the caller sends the margin less one bounty.
+      await perp.connect(bob).requestOpen(true, UNIT, margin, { value: margin - BOUNTY });
+      expect(await perp.marginBalance(bob.address)).to.equal(0);
+    });
+
+    it("closes a position whose close is due before a liquidation aimed at it in the same call", async function () {
+      const { perp, alice, bob, keeper } = await loadFixture(withBounty);
+      await open(perp, alice, true, UNIT, { margin: 10n * ETHER, executor: keeper });
+      const short = await open(perp, bob, false, UNIT, { executor: keeper });
+      await perp.connect(bob).requestClose(short.id, { value: BOUNTY });
+      // More than double: the short is below its close-out margin and could be removed at once.
+      await scaleIndex(perp, 21n, 10n);
+      await mineToDue(perp);
+      await mine(1);
+      expect((await perp.previewPosition(short.id)).closeout).to.equal(true);
+      expect((await perp.previewPosition(short.id)).liquidatable).to.equal(true);
+      expect(await perp.dueRequests()).to.equal(1);
+      // The call executes the close on its way and finds nothing left to liquidate. It reverts,
+      // and the close with it: the position is still there for whoever executes the request.
+      await expect(perp.connect(keeper).liquidate(short.id))
+        .to.be.revertedWithCustomError(perp, "UnknownPosition")
+        .withArgs(short.id);
+      const before = await perp.marginBalance(bob.address);
+      const worth = (await perp.previewPosition(short.id)).closeValue;
+      await perp.connect(keeper).poke(1);
+      // The owner asked a notice ago and leaves by the close, with no penalty.
+      expect(await perp.marginBalance(bob.address)).to.equal(before + worth);
+    });
+
+    it("accounts for every bounty until it is paid", async function () {
+      const { perp, alice, bob, keeper } = await loadFixture(withBounty);
+      const long = await request(perp, alice, true, UNIT);
+      const short = await request(perp, bob, false, UNIT);
+      let state = await solvency(perp);
+      expect(state.held).to.equal(state.accounted);
+      expect(state.held).to.equal(long.margin + short.margin + 2n * BOUNTY);
+      await mineToDue(perp);
+      await perp.connect(keeper).poke(1);
+      state = await solvency(perp);
+      expect(state.held).to.equal(state.accounted);
+      expect(state.m.totalMarginBalance).to.equal(BOUNTY);
+      expect(state.m.longPot).to.equal(long.margin);
+      expect(state.m.pendingMargin).to.equal(short.margin);
+      await perp.connect(keeper).poke(1);
+      await perp.connect(keeper).withdraw(2n * BOUNTY);
+      state = await solvency(perp);
+      expect(state.held).to.equal(state.accounted);
+      expect(state.held).to.equal(long.margin + short.margin);
+    });
+  });
+
+  describe("requestClose", function () {
+    it("closes the position a notice later, at the index of that block, and pays the owner's balance", async function () {
+      const { perp, alice, bob, keeper, p } = await loadFixture(withBounty);
+      const long = await open(perp, alice, true, UNIT, { executor: keeper });
+      const short = await open(perp, bob, false, UNIT, { executor: keeper });
+      const entry = short.index;
+      const block = (await latest()) + 1n;
+
+      await expect(perp.connect(alice).requestClose(long.id, { value: BOUNTY }))
+        .to.emit(perp, "CloseRequested")
+        .withArgs(long.id, alice.address, block + p.noticeBlocks);
+      expect((await perp.getPosition(long.id)).closeFromBlock).to.equal(block + p.noticeBlocks);
+      expect((await perp.getPosition(long.id)).active).to.equal(true);
+      expect(await perp.marginBalance(alice.address)).to.equal(0);
+      expect(await perp.queuedRequests()).to.equal(1);
+
+      // The position keeps its exposure while it waits: this move is the owner's.
+      await scaleIndex(perp, 11n, 10n);
+      await mineToDue(perp);
+      const index = hashprice(5n * WAD, (DEFAULT_DIFFICULTY * 10n) / 11n, p.unitHashrate);
+      const equity = long.margin + (index - entry);
+      const before = await perp.marginBalance(keeper.address);
+      await expect(perp.connect(keeper).poke(1))
+        .to.emit(perp, "PositionClosed")
+        .withArgs(long.id, alice.address, equity, equity, index)
+        .and.to.emit(perp, "RequestExecuted")
+        .withArgs(long.id, true, keeper.address);
+
+      expect(await perp.marginBalance(alice.address)).to.equal(equity);
+      expect(await perp.marginBalance(keeper.address)).to.equal(before + BOUNTY);
+      expect(await perp.positionCount()).to.equal(1);
+      await expect(perp.getPosition(long.id)).to.be.revertedWithCustomError(perp, "UnknownPosition");
+      const m = await perp.getMarket();
+      expect(m.longOpenInterest).to.equal(0);
+      // What is left in the long pot is rounding dust.
+      expect(m.longPot).to.be.lte(DUST);
+      // The short now has no counterparty and stops moving.
+      const shortEquity = await perp.previewEquity(short.id);
+      await scaleIndex(perp, 2n, 1n);
+      await perp.poke(0);
+      expect(await perp.previewEquity(short.id)).to.equal(shortEquity);
+      const { held, accounted } = await solvency(perp);
+      expect(held).to.equal(accounted);
+    });
+
+    it("is binding: it cannot be made twice or taken back", async function () {
+      const { perp, alice, bob } = await loadFixture(withBounty);
+      const long = await open(perp, alice, true, UNIT);
+      await perp.connect(alice).requestClose(long.id, { value: BOUNTY });
+      await expect(perp.connect(alice).requestClose(long.id, { value: BOUNTY }))
+        .to.be.revertedWithCustomError(perp, "CloseAlreadyRequested")
+        .withArgs(long.id);
+      await expect(perp.connect(bob).requestClose(long.id, { value: BOUNTY })).to.be.revertedWithCustomError(
+        perp,
+        "NotPositionOwner",
+      );
+      expect(await perp.queuedRequests()).to.equal(1);
+    });
+
+    it("needs the bounty in the caller's balance", async function () {
+      const { perp, alice } = await loadFixture(withBounty);
+      const long = await open(perp, alice, true, UNIT);
+      await expect(perp.connect(alice).requestClose(long.id, { value: BOUNTY - 1n }))
+        .to.be.revertedWithCustomError(perp, "InsufficientBalance")
+        .withArgs(BOUNTY - 1n, BOUNTY);
+      await perp.connect(alice).deposit({ value: BOUNTY });
+      await perp.connect(alice).requestClose(long.id);
+      expect(await perp.marginBalance(alice.address)).to.equal(0);
+    });
+
+    it("leaves margin changes open while the close waits", async function () {
+      const { perp, alice, p } = await loadFixture(base);
+      const required = initialMargin(UNIT, await perp.getIndex(), p);
+      const long = await open(perp, alice, true, UNIT, { margin: required + ETHER });
+      await perp.connect(alice).requestClose(long.id);
+      await perp.connect(alice).removeMargin(long.id, ETHER);
+      await perp.connect(alice).addMargin(long.id, 2n * ETHER, { value: 2n * ETHER });
+      await expect(perp.connect(alice).requestClose(long.id)).to.be.revertedWithCustomError(
+        perp,
+        "CloseAlreadyRequested",
+      );
+      await mineToDue(perp);
+      await perp.poke(1);
+      expect(await perp.marginBalance(alice.address)).to.equal(required + 2n * ETHER + ETHER);
+    });
+
+    it("executes the close of a position liquidated while it waited, and does nothing", async function () {
+      const { perp, alice, bob, carol, keeper } = await loadFixture(withBounty);
+      await open(perp, alice, true, UNIT, { executor: carol });
+      const short = await open(perp, bob, false, UNIT, { executor: carol });
+      await perp.connect(bob).requestClose(short.id, { value: BOUNTY });
+      await scaleIndex(perp, 21n, 10n);
+      await perp.connect(keeper).liquidate(short.id);
+      expect(await perp.positionCount()).to.equal(1);
+      expect(await perp.queuedRequests()).to.equal(1);
+      let state = await solvency(perp);
+      expect(state.held).to.equal(state.accounted);
+
+      await mineToDue(perp);
+      const before = await perp.getMarket();
+      const balance = await perp.marginBalance(bob.address);
+      const receipt = await (await perp.connect(carol).poke(1)).wait();
+      expect(eventsOf(perp, receipt, "RequestExecuted").map((e) => e.args.id)).to.deep.equal([short.id]);
+      expect(eventsOf(perp, receipt, "PositionClosed")).to.deep.equal([]);
+      // The bounty is the executor's all the same: the queue has moved on.
+      expect(await perp.marginBalance(carol.address)).to.equal(3n * BOUNTY);
+      expect(await perp.marginBalance(bob.address)).to.equal(balance);
+      const after = await perp.getMarket();
+      expect(after.longPot).to.equal(before.longPot);
+      expect(after.shortPot).to.equal(before.shortPot);
+      expect(after.queuedRequests).to.equal(0);
+      state = await solvency(perp);
+      expect(state.held).to.equal(state.accounted);
+    });
+
+    it("keeps the position list consistent when positions close out of order", async function () {
+      const { perp, alice, bob, carol } = await loadFixture(base);
+      const ids = [];
+      for (const [signer, isLong] of [
+        [alice, true],
+        [bob, false],
+        [carol, true],
+        [alice, false],
+        [bob, true],
+      ]) {
+        ids.push((await open(perp, signer, isLong, UNIT)).id);
+      }
+      await close(perp, bob, ids[1]);
+      await close(perp, bob, ids[4]);
+      await close(perp, alice, ids[0]);
+
+      const page = await perp.getPositions(0, 10);
+      expect(page.map((v) => v.id).sort()).to.deep.equal([ids[2], ids[3]].sort());
+      for (const v of page) {
+        expect((await perp.getPosition(v.id)).listIndex).to.equal(page.findIndex((x) => x.id === v.id));
+      }
+      await close(perp, carol, ids[2]);
+      await close(perp, alice, ids[3]);
+      expect(await perp.positionCount()).to.equal(0);
+      expect(await perp.getPositions(0, 10)).to.deep.equal([]);
     });
   });
 
@@ -328,7 +763,7 @@ describe("HashPerp", function () {
       const entry = short.index;
 
       await scaleIndex(perp, 9n, 10n); // index falls 10%
-      await perp.poke();
+      await perp.poke(0);
       const index = await perp.getIndex();
       const move = entry - index;
       // Difficulty is an integer, so the move is 10% to within a few parts in 1e15.
@@ -350,7 +785,7 @@ describe("HashPerp", function () {
       const index = hashprice(5n * WAD, (DEFAULT_DIFFICULTY * 10n) / 11n, 10n ** 9n);
       const gain = 2n * (index - short.index);
       const block = (await ethers.provider.getBlockNumber()) + 1;
-      await expect(perp.poke())
+      await expect(perp.poke(0))
         .to.emit(perp, "Accrued")
         .withArgs(block, index, (DEFAULT_DIFFICULTY * 10n) / 11n, gain, false);
     });
@@ -363,7 +798,7 @@ describe("HashPerp", function () {
       const entry = b.index;
 
       await scaleIndex(perp, 12n, 10n); // +20%
-      await perp.poke();
+      await perp.poke(0);
       const move = (await perp.getIndex()) - entry;
 
       // One unit is matched. Longs hold four, so each long unit carries a quarter of the move.
@@ -381,7 +816,7 @@ describe("HashPerp", function () {
       const long = await open(perp, alice, true, 5n * UNIT);
       await scaleIndex(perp, 1n, 2n);
       await mine(500);
-      await perp.poke();
+      await perp.poke(0);
       expect(await perp.previewEquity(long.id)).to.equal(long.margin);
       expect((await perp.previewPosition(long.id)).effectiveSize).to.equal(0);
     });
@@ -397,7 +832,7 @@ describe("HashPerp", function () {
       expect(await perp.previewEquity(a.id)).to.be.closeTo(a.margin + first, DUST);
 
       await scaleIndex(perp, 15n, 10n);
-      await perp.poke();
+      await perp.poke(0);
       const second = (await perp.getIndex()) - c.index;
       // Two long units now share one matched unit.
       expect(await perp.previewEquity(c.id)).to.be.closeTo(c.margin + second / 2n, DUST);
@@ -407,19 +842,19 @@ describe("HashPerp", function () {
 
     it("steps the index down 20% at an era boundary and moves nothing between the sides", async function () {
       // Era 0 ends 20 blocks from now.
-      const boundary = BigInt(await ethers.provider.getBlockNumber()) + 20n;
+      const boundary = BigInt(await ethers.provider.getBlockNumber()) + 40n;
       const { perp, alice, bob } = await fixture({ eraLength: boundary, fundingK: 0n });
       const long = await open(perp, alice, true, UNIT);
       const short = await open(perp, bob, false, UNIT);
       const entry = short.index;
       await mine(boundary - BigInt(await ethers.provider.getBlockNumber()) - 1n);
-      await perp.poke();
+      await perp.poke(0);
       expect(await ethers.provider.getBlockNumber()).to.equal(boundary);
       expect(await perp.getIndex()).to.equal(entry);
       const pots = await solvency(perp);
 
       // Block boundary + 1 is the first block of era 1.
-      await expect(perp.poke())
+      await expect(perp.poke(0))
         .to.emit(perp, "Accrued")
         .withArgs(boundary + 1n, (entry * 4n) / 5n, DEFAULT_DIFFICULTY, 0, false);
       expect(await perp.getIndex()).to.equal((entry * 4n) / 5n);
@@ -434,7 +869,7 @@ describe("HashPerp", function () {
     });
 
     it("settles only the change in difficulty when an accrual spans an era boundary", async function () {
-      const boundary = BigInt(await ethers.provider.getBlockNumber()) + 20n;
+      const boundary = BigInt(await ethers.provider.getBlockNumber()) + 40n;
       const { perp, alice, bob, p } = await fixture({ eraLength: boundary, fundingK: 0n });
       const long = await open(perp, alice, true, UNIT);
       const short = await open(perp, bob, false, UNIT);
@@ -442,7 +877,7 @@ describe("HashPerp", function () {
       const difficulty = (DEFAULT_DIFFICULTY * 9n) / 10n;
       await perp.setDifficulty(difficulty);
       await mine(boundary - BigInt(await ethers.provider.getBlockNumber()) + 5n);
-      await perp.poke();
+      await perp.poke(0);
 
       const reward = blockReward(boundary + 1n, p.eraLength);
       expect(reward).to.equal(4n * WAD);
@@ -453,120 +888,6 @@ describe("HashPerp", function () {
       expect(gain).to.be.gt(0n);
       expect(await perp.previewEquity(long.id)).to.be.closeTo(long.margin + gain, DUST);
       expect(await perp.previewEquity(short.id)).to.be.closeTo(short.margin - gain, DUST);
-    });
-  });
-
-  describe("difficulty average", function () {
-    it("moves by 1 - (1 - 1/window)^elapsed towards the current difficulty", async function () {
-      const { perp } = await fixture({ emaWindowBlocks: 100n });
-      const start = await perp.emaDifficulty();
-      await perp.setDifficulty(start * 2n);
-      const last = await perp.lastAccrualBlock();
-      await mine(23);
-      await perp.poke();
-      const elapsed = BigInt(await ethers.provider.getBlockNumber()) - last;
-      const ema = await perp.emaDifficulty();
-      expect(ema).to.equal(nextEma(start, start * 2n, elapsed, 100n));
-      // 25 blocks at a window of 100: a little over a fifth of the way.
-      expect(ema - start).to.be.closeTo((start * 222n) / 1000n, start / 1000n);
-
-      await perp.setDifficulty(start / 2n);
-      await perp.poke();
-      expect(await perp.emaDifficulty()).to.equal(nextEma(ema, start / 2n, 2n, 100n));
-    });
-
-    it("never hands one block the whole average, however long the gap", async function () {
-      const { perp } = await fixture({ emaWindowBlocks: 100n });
-      await perp.setDifficulty(DEFAULT_DIFFICULTY * 3n);
-      const last = await perp.lastAccrualBlock();
-      await mine(250);
-      await perp.poke();
-      const elapsed = BigInt(await ethers.provider.getBlockNumber()) - last;
-      const ema = await perp.emaDifficulty();
-      expect(ema).to.equal(nextEma(DEFAULT_DIFFICULTY, DEFAULT_DIFFICULTY * 3n, elapsed, 100n));
-      // Two and a half windows: 92% of the way, not all of it.
-      expect(ema).to.be.lt(DEFAULT_DIFFICULTY * 3n);
-      expect(ema - DEFAULT_DIFFICULTY).to.be.closeTo((DEFAULT_DIFFICULTY * 2n * 92n) / 100n, DEFAULT_DIFFICULTY / 50n);
-    });
-
-    it("lets one sample stand for no more blocks than the deployment allows", async function () {
-      const { perp } = await fixture({ emaWindowBlocks: 100n, emaSampleCapBlocks: 8n });
-      expect(await perp.EMA_SAMPLE_CAP_BLOCKS()).to.equal(8n);
-      const high = DEFAULT_DIFFICULTY * 3n;
-      await perp.setDifficulty(high);
-      const last = await perp.lastAccrualBlock();
-
-      // Up to the cap, a gap counts in full.
-      await mine(6);
-      await perp.poke();
-      const first = await perp.emaDifficulty();
-      const elapsed = BigInt(await ethers.provider.getBlockNumber()) - last;
-      expect(elapsed).to.equal(8n);
-      expect(first).to.equal(nextEma(DEFAULT_DIFFICULTY, high, 8n, 100n));
-
-      // Beyond it, the call's block stands for eight blocks, whether nine have passed or 250.
-      await mine(8);
-      expect((await perp.getMarket()).emaDifficulty).to.equal(nextEma(first, high, 8n, 100n));
-      await mine(241);
-      expect((await perp.getMarket()).emaDifficulty).to.equal(nextEma(first, high, 8n, 100n));
-      await perp.poke();
-      const second = await perp.emaDifficulty();
-      expect(second).to.equal(nextEma(first, high, 8n, 100n));
-      // The average is left behind rather than handed to that block. The next calls bring it on.
-      expect(high - second).to.be.gt(((high - DEFAULT_DIFFICULTY) * 8n) / 10n);
-      await perp.poke();
-      expect(await perp.emaDifficulty()).to.equal(nextEma(second, high, 1n, 100n));
-    });
-
-    it("reaches the same average whether it is sampled every block or once", async function () {
-      const once = await fixture({ emaWindowBlocks: 100n });
-      await once.perp.setDifficulty(DEFAULT_DIFFICULTY * 2n);
-      const start = await once.perp.lastAccrualBlock();
-      await mine(60);
-      await once.perp.poke();
-      const elapsed = BigInt(await ethers.provider.getBlockNumber()) - start;
-
-      const every = await fixture({ emaWindowBlocks: 100n });
-      await every.perp.setDifficulty(DEFAULT_DIFFICULTY * 2n); // one block after deployment
-      for (let i = 1n; i < elapsed; i++) await every.perp.poke();
-      // Rounding differs by a few parts in 1e18 per step.
-      const a = await once.perp.emaDifficulty();
-      const b = await every.perp.emaDifficulty();
-      expect(a).to.be.closeTo(b, DEFAULT_DIFFICULTY / 10n ** 12n);
-    });
-
-    it("updates once per block and reports the pending value in views", async function () {
-      const { perp, p } = await fixture({ emaWindowBlocks: 10n });
-      await perp.setDifficulty(DEFAULT_DIFFICULTY * 2n);
-      const last = await perp.lastAccrualBlock();
-      // A view runs in the latest block: one block has passed since deployment.
-      const emaAt = (block) => nextEma(DEFAULT_DIFFICULTY, DEFAULT_DIFFICULTY * 2n, block - last, 10n);
-      const latest = BigInt(await ethers.provider.getBlockNumber());
-      expect(await perp.getIndex()).to.equal(hashprice(5n * WAD, emaAt(latest), p.unitHashrate));
-      expect((await perp.getMarket()).emaDifficulty).to.equal(emaAt(latest));
-      expect(await perp.emaDifficulty()).to.equal(DEFAULT_DIFFICULTY);
-
-      // Two calls in one block: the second leaves the average alone.
-      await network.provider.send("evm_setAutomine", [false]);
-      const tx1 = await perp.poke();
-      const tx2 = await perp.poke();
-      await network.provider.send("evm_mine");
-      await network.provider.send("evm_setAutomine", [true]);
-      const [r1, r2] = await Promise.all([tx1.wait(), tx2.wait()]);
-      expect(r1.blockNumber).to.equal(r2.blockNumber);
-      expect(r1.logs.length).to.equal(1);
-      expect(r2.logs.length).to.equal(0);
-      expect(await perp.emaDifficulty()).to.equal(emaAt(latest + 1n));
-    });
-
-    it("stays put while difficulty is unchanged", async function () {
-      const { perp } = await fixture({ emaWindowBlocks: 10n });
-      const before = await perp.emaDifficulty();
-      const index = await perp.getIndex();
-      await mine(37);
-      await perp.poke();
-      expect(await perp.emaDifficulty()).to.equal(before);
-      expect(await perp.getIndex()).to.equal(index);
     });
   });
 
@@ -585,7 +906,7 @@ describe("HashPerp", function () {
 
       const last = await perp.lastAccrualBlock();
       await mine(99);
-      await perp.poke();
+      await perp.poke(0);
       const elapsed = BigInt(await ethers.provider.getBlockNumber()) - last;
       expect(elapsed).to.equal(100n);
 
@@ -607,7 +928,7 @@ describe("HashPerp", function () {
 
       const last = await perp.lastAccrualBlock();
       await mine(49);
-      await perp.poke();
+      await perp.poke(0);
       const elapsed = BigInt(await ethers.provider.getBlockNumber()) - last;
       const paid = fundingOwed(UNIT, -rate, elapsed, short.index, p);
       expect(await perp.previewEquity(long.id)).to.be.closeTo(long.margin + paid, DUST);
@@ -630,7 +951,7 @@ describe("HashPerp", function () {
       expect(await perp.getFundingRate()).to.equal(0);
       expect(await perp.getMark()).to.equal(await perp.getIndex());
       await mine(1000);
-      await perp.poke();
+      await perp.poke(0);
       expect(await perp.previewEquity(long.id)).to.equal(long.margin);
       expect(await perp.previewEquity(short.id)).to.equal(short.margin);
     });
@@ -643,11 +964,12 @@ describe("HashPerp", function () {
       const last = await perp.lastAccrualBlock();
       await scaleIndex(perp, 11n, 10n);
       await mine(8);
-      await perp.poke();
+      await perp.poke(0);
       const elapsed = BigInt(await ethers.provider.getBlockNumber()) - last;
       const index = await perp.getIndex();
       const rate = fundingRateOf(2n * UNIT, UNIT, p);
-      const net = index - entry - fundingOwed(UNIT, rate, elapsed, index, p);
+      // Funding for the blocks behind is charged at the index they began with.
+      const net = index - entry - fundingOwed(UNIT, rate, elapsed, entry, p);
       expect(net).to.be.gt(0);
       expect(await perp.previewEquity(long.id)).to.be.closeTo(long.margin + net, DUST);
       expect(await perp.previewEquity(short.id)).to.be.closeTo(short.margin - net, DUST);
@@ -701,11 +1023,11 @@ describe("HashPerp", function () {
       const thin = await open(perp, alice, false, UNIT);
       await open(perp, bob, true, 2n * UNIT, { margin: 5n * ETHER });
       await scaleIndex(perp, 3n, 1n); // the index triples: each short unit loses twice its entry notional
-      await perp.poke();
+      await perp.poke(0);
       expect(await perp.previewEquity(thin.id)).to.be.lt(0);
       // The requirement is 150% of notional at the index now, three times what it was at entry.
       const required = initialMargin(UNIT, await perp.getIndex(), p);
-      expect(required).to.be.closeTo(3n * mulDivUp(thin.notional, (WAD * 150n) / 100n, WAD), thin.notional / 10n ** 9n);
+      expect(required).to.be.closeTo(3n * thin.margin, thin.margin / 10n ** 9n);
       await expect(perp.connect(alice).removeMargin(thin.id, 1n))
         .to.be.revertedWithCustomError(perp, "InsufficientMargin")
         .withArgs(0, required);
@@ -721,13 +1043,13 @@ describe("HashPerp", function () {
         "NotPositionOwner",
       );
       await expect(perp.connect(bob).removeMargin(pos.id, 1n)).to.be.revertedWithCustomError(perp, "NotPositionOwner");
-      await expect(perp.connect(bob).closePosition(pos.id, 0)).to.be.revertedWithCustomError(perp, "NotPositionOwner");
+      await expect(perp.connect(bob).requestClose(pos.id)).to.be.revertedWithCustomError(perp, "NotPositionOwner");
     });
 
     it("reverts for positions that do not exist", async function () {
       const { perp, alice } = await loadFixture(base);
       for (const call of [
-        () => perp.connect(alice).closePosition(7, 0),
+        () => perp.connect(alice).requestClose(7),
         () => perp.connect(alice).addMargin(7, 1n, { value: 1n }),
         () => perp.connect(alice).removeMargin(7, 1n),
         () => perp.connect(alice).liquidate(7),
@@ -740,72 +1062,13 @@ describe("HashPerp", function () {
     });
   });
 
-  describe("closePosition", function () {
-    it("pays equity to the owner's balance and removes the position", async function () {
-      const { perp, alice, bob } = await loadFixture(noFunding);
-      const long = await open(perp, alice, true, UNIT);
-      const short = await open(perp, bob, false, UNIT);
-      await scaleIndex(perp, 11n, 10n);
-      await perp.poke();
-      const index = await perp.getIndex();
-      const equity = await perp.previewEquity(long.id);
-      expect(equity).to.be.closeTo(long.margin + (index - short.index), DUST);
-      const before = await perp.marginBalance(alice.address);
-
-      expect(await perp.connect(alice).closePosition.staticCall(long.id, 0)).to.equal(equity);
-      await expect(perp.connect(alice).closePosition(long.id, 0))
-        .to.emit(perp, "PositionClosed")
-        .withArgs(long.id, alice.address, equity, equity, index, 0, 0);
-
-      expect(await perp.marginBalance(alice.address)).to.equal(before + equity);
-      expect(await perp.openPositionCount()).to.equal(1);
-      await expect(perp.getPosition(long.id)).to.be.revertedWithCustomError(perp, "UnknownPosition");
-      const m = await perp.getMarket();
-      expect(m.longOpenInterest).to.equal(0);
-      // What is left in the long pot is rounding dust.
-      expect(m.longPot).to.be.lte(DUST);
-      // The short now has no counterparty and stops moving.
-      const shortEquity = await perp.previewEquity(short.id);
-      await scaleIndex(perp, 2n, 1n);
-      await perp.poke();
-      expect(await perp.previewEquity(short.id)).to.equal(shortEquity);
-    });
-
-    it("keeps the open list consistent when positions close out of order", async function () {
-      const { perp, alice, bob, carol } = await loadFixture(base);
-      const ids = [];
-      for (const [signer, isLong] of [
-        [alice, true],
-        [bob, false],
-        [carol, true],
-        [alice, false],
-        [bob, true],
-      ]) {
-        ids.push((await open(perp, signer, isLong, UNIT)).id);
-      }
-      await perp.connect(bob).closePosition(ids[1], 0);
-      await perp.connect(bob).closePosition(ids[4], 0);
-      await perp.connect(alice).closePosition(ids[0], 0);
-
-      const page = await perp.getOpenPositions(0, 10);
-      expect(page.map((v) => v.id).sort()).to.deep.equal([ids[2], ids[3]].sort());
-      for (const v of page) {
-        expect((await perp.getPosition(v.id)).listIndex).to.equal(page.findIndex((x) => x.id === v.id));
-      }
-      await perp.connect(carol).closePosition(ids[2], 0);
-      await perp.connect(alice).closePosition(ids[3], 0);
-      expect(await perp.openPositionCount()).to.equal(0);
-      expect(await perp.getOpenPositions(0, 10)).to.deep.equal([]);
-    });
-  });
-
   describe("liquidate", function () {
     it("rejects healthy positions", async function () {
       const { perp, alice, bob, keeper, p } = await loadFixture(noFunding);
       const long = await open(perp, alice, true, UNIT);
       await open(perp, bob, false, UNIT);
       await scaleIndex(perp, 7n, 10n); // -30%: equity 1.2x entry notional, 1.71x notional now
-      await perp.poke();
+      await perp.poke(0);
       const equity = await perp.previewEquity(long.id);
       const maintenance = maintenanceMargin(UNIT, await perp.getIndex(), p);
       expect((await perp.previewPosition(long.id)).liquidatable).to.equal(false);
@@ -826,7 +1089,7 @@ describe("HashPerp", function () {
         [1n, 1000n],
       ]) {
         await scaleIndex(perp, numerator, denominator);
-        await perp.poke();
+        await perp.poke(0);
         const view = await perp.previewPosition(long.id);
         expect(view.equity).to.be.gte(view.notional);
         expect(view.liquidatable).to.equal(false);
@@ -834,13 +1097,80 @@ describe("HashPerp", function () {
       await expect(perp.connect(keeper).liquidate(long.id)).to.be.revertedWithCustomError(perp, "NotLiquidatable");
     });
 
-    it("closes a long whose margin fell behind a rising index, pays the bounty and returns the rest", async function () {
+    it("gives notice for a position below maintenance, which pays for it and stays until the notice is out", async function () {
+      const { perp, alice, bob, carol, keeper, p } = await loadFixture(withBounty);
+      await open(perp, alice, true, UNIT, { margin: 5n * ETHER, executor: carol });
+      const short = await open(perp, bob, false, UNIT, { executor: carol });
+      // +40%: the short has lost 40% of its entry notional and holds 110% of it, 79% of
+      // notional now. Below maintenance, far above the close-out margin.
+      await scaleIndex(perp, 14n, 10n);
+      await perp.poke(0);
+      const index = await perp.getIndex();
+      const before = await perp.previewPosition(short.id);
+      expect(before.liquidatable).to.equal(true);
+      expect(before.closeout).to.equal(false);
+      const penalty = penaltyOf(UNIT, index, p);
+      const pot = (await perp.getMarket()).shortPot;
+      const owner = await perp.marginBalance(bob.address);
+
+      expect(await perp.connect(keeper).liquidate.staticCall(short.id)).to.equal(penalty);
+      const block = (await latest()) + 1n;
+      await expect(perp.connect(keeper).liquidate(short.id))
+        .to.emit(perp, "CloseRequested")
+        .withArgs(short.id, bob.address, block + p.noticeBlocks)
+        .and.to.emit(perp, "LiquidationNotice")
+        .withArgs(short.id, bob.address, keeper.address, before.equity, penalty, index);
+
+      // The liquidator is paid now, out of the position. So is the request to close it.
+      expect(await perp.marginBalance(keeper.address)).to.equal(penalty);
+      expect(await perp.marginBalance(bob.address)).to.equal(owner);
+      const market = await perp.getMarket();
+      expect(market.shortPot).to.equal(pot - penalty - BOUNTY);
+      expect(market.queuedRequests).to.equal(1);
+      expect(market.shortOpenInterest).to.equal(UNIT);
+      // What it had gained and lost is now its margin: it starts again from here.
+      const after = await perp.previewPosition(short.id);
+      expect(after.position.active).to.equal(true);
+      expect(after.position.closeFromBlock).to.equal(block + p.noticeBlocks);
+      expect(after.position.margin).to.equal(before.equity - penalty - BOUNTY);
+      expect(after.position.entryAcc).to.equal((await perp.shortSide()).acc);
+      expect(after.equity).to.equal(before.equity - penalty - BOUNTY);
+      expect(after.effectiveSize).to.equal(UNIT);
+      let state = await solvency(perp);
+      expect(state.held).to.equal(state.accounted);
+
+      // Notice has been given once. Neither a liquidator nor the owner can give it again.
+      expect(after.liquidatable).to.equal(false);
+      await expect(perp.connect(keeper).liquidate(short.id))
+        .to.be.revertedWithCustomError(perp, "CloseAlreadyRequested")
+        .withArgs(short.id);
+      await expect(perp.connect(bob).requestClose(short.id, { value: BOUNTY }))
+        .to.be.revertedWithCustomError(perp, "CloseAlreadyRequested")
+        .withArgs(short.id);
+
+      // It is exposed until the notice is out: a further 10% of entry notional is its to lose.
+      await scaleIndex(perp, 15n, 10n);
+      await perp.poke(0);
+      const moved = mulDiv(UNIT, (await perp.getIndex()) - index, WAD);
+      expect(moved).to.be.closeTo(notionalOf(UNIT, short.index) / 10n, 1000n);
+      expect(await perp.previewEquity(short.id)).to.be.closeTo(after.equity - moved, DUST);
+
+      await mineToDue(perp);
+      const worth = (await perp.previewPosition(short.id)).closeValue;
+      await expect(perp.connect(carol).poke(1)).to.emit(perp, "PositionClosed");
+      expect(await perp.marginBalance(bob.address)).to.equal(owner + worth);
+      expect(await perp.positionCount()).to.equal(1);
+      state = await solvency(perp);
+      expect(state.held).to.equal(state.accounted);
+    });
+
+    it("removes a position below its close-out margin at once, pays the bounty and returns the rest", async function () {
       const { perp, alice, keeper, p } = await loadFixture(noFunding);
-      // Alone on its side, the long gains nothing as the index doubles, while what it could lose
-      // once matched doubles: 150% of entry notional is 75% of notional now.
+      // Alone on its side, the long gains nothing as the index rises sevenfold, while what it
+      // could lose once matched does: 150% of entry notional is 21% of notional now.
       const long = await open(perp, alice, true, UNIT);
-      await scaleIndex(perp, 2n, 1n);
-      await perp.poke();
+      await scaleIndex(perp, 7n, 1n);
+      await perp.poke(0);
       const index = await perp.getIndex();
 
       const view = await perp.previewPosition(long.id);
@@ -848,28 +1178,189 @@ describe("HashPerp", function () {
       expect(view.notional).to.equal((UNIT * index) / WAD);
       expect(view.maintenanceMargin).to.equal(maintenanceMargin(UNIT, index, p));
       expect(view.liquidatable).to.equal(true);
+      expect(view.closeout).to.equal(true);
       const bounty = penaltyOf(UNIT, index, p);
       const before = await perp.marginBalance(alice.address);
 
       expect(await perp.connect(keeper).liquidate.staticCall(long.id)).to.equal(bounty);
       await expect(perp.connect(keeper).liquidate(long.id))
         .to.emit(perp, "PositionLiquidated")
-        .withArgs(long.id, alice.address, keeper.address, view.equity, bounty, view.equity - bounty, index, 0, 0);
+        .withArgs(long.id, alice.address, keeper.address, view.equity, bounty, view.equity - bounty, index);
 
       expect(await perp.marginBalance(keeper.address)).to.equal(bounty);
       expect(await perp.marginBalance(alice.address)).to.equal(before + view.equity - bounty);
-      expect(await perp.openPositionCount()).to.equal(0);
+      expect(await perp.positionCount()).to.equal(0);
     });
 
-    it("closes a short below maintenance after the index rises", async function () {
-      const { perp, alice, bob, keeper } = await loadFixture(noFunding);
-      await open(perp, alice, true, UNIT);
-      const short = await open(perp, bob, false, UNIT);
-      await scaleIndex(perp, 14n, 10n);
-      await perp.poke();
-      expect((await perp.previewPosition(short.id)).liquidatable).to.equal(true);
-      await perp.connect(keeper).liquidate(short.id);
-      expect(await perp.marginBalance(keeper.address)).to.be.gt(0);
+    it("draws the line between notice and removal at the close-out margin exactly", async function () {
+      const { perp, alice, keeper, p } = await loadFixture(noFunding);
+      // An unmatched long is worth its margin whatever the index does, so the margin sets where
+      // it stands: one wei under a quarter of notional it is removed, at a quarter it is not.
+      const long = await open(perp, alice, true, UNIT);
+      await scaleIndex(perp, 8n, 1n);
+      await perp.poke(0);
+      const line = mulDiv(notionalOf(UNIT, await perp.getIndex()), p.closeoutMarginRatio, WAD);
+      await perp.connect(alice).addMargin(long.id, line - long.margin, { value: line - long.margin });
+      let view = await perp.previewPosition(long.id);
+      expect(view.equity).to.equal(line);
+      expect(view.liquidatable).to.equal(true);
+      expect(view.closeout).to.equal(false);
+
+      // A position that is closing has had its notice: at the line it cannot be touched.
+      await perp.connect(alice).requestClose(long.id);
+      view = await perp.previewPosition(long.id);
+      expect(view.liquidatable).to.equal(false);
+      expect(view.closeout).to.equal(false);
+      await expect(perp.connect(keeper).liquidate(long.id)).to.be.revertedWithCustomError(
+        perp,
+        "CloseAlreadyRequested",
+      );
+
+      // One step of difficulty further and it is under the line, closing or not.
+      await perp.setDifficulty((await perp.lastDifficulty()) - 1n);
+      await perp.poke(0);
+      view = await perp.previewPosition(long.id);
+      expect(view.equity).to.be.lt(mulDiv(view.notional, p.closeoutMarginRatio, WAD));
+      expect(view.liquidatable).to.equal(true);
+      expect(view.closeout).to.equal(true);
+      await expect(perp.connect(keeper).liquidate(long.id)).to.emit(perp, "PositionLiquidated");
+    });
+
+    describe("what a notice may take", function () {
+      // An unmatched long of one unit, worth its margin of 0.324 coin whatever the index does,
+      // in a market whose execution bounty is `bounty`. At `times` the starting index its
+      // notional is 0.216 coin times that, and its close-out margin a quarter of it.
+      const MARGIN = (324n * ETHER) / 1000n;
+      async function lone(bounty, times) {
+        const f = await fixture({ fundingK: 0n, executionBounty: bounty });
+        await f.perp.connect(f.alice).deposit({ value: ETHER });
+        const long = await open(f.perp, f.alice, true, UNIT, { executor: f.carol });
+        expect(long.margin).to.equal(MARGIN);
+        await scaleIndex(f.perp, times[0], times[1]);
+        await f.perp.poke(0);
+        const index = await f.perp.getIndex();
+        const line = mulDiv(notionalOf(UNIT, index), f.p.closeoutMarginRatio, WAD);
+        return { ...f, long, index, line, penalty: penaltyOf(UNIT, index, f.p) };
+      }
+      /** The close-out margin of that long at `times` the starting index. */
+      const lineAt = async (times) => (await lone(1n, times)).line;
+
+      it("takes the whole penalty while the position can spare it", async function () {
+        // Twice the index: 75% of notional, a penalty of 0.0216, and 0.116 above the close-out
+        // margin once the request is paid for.
+        const { perp, keeper, long, line, penalty } = await lone(ETHER / 10n, [2n, 1n]);
+        expect((await perp.previewPosition(long.id)).closeout).to.equal(false);
+        expect(MARGIN - line - ETHER / 10n).to.be.gt(penalty);
+        await perp.connect(keeper).liquidate(long.id);
+        expect(await perp.marginBalance(keeper.address)).to.equal(penalty);
+        expect((await perp.getPosition(long.id)).margin).to.equal(MARGIN - penalty - ETHER / 10n);
+      });
+
+      it("takes no more than the position holds above its close-out margin", async function () {
+        // Two and a half times: 60% of notional and a penalty of 0.027. A request costs 0.17,
+        // and 0.019 is all that is left above the close-out margin of 0.135 after that.
+        const price = (17n * ETHER) / 100n;
+        const { perp, alice, bob, keeper, long, index, line, penalty } = await lone(price, [5n, 2n]);
+        const view = await perp.previewPosition(long.id);
+        expect(view.liquidatable).to.equal(true);
+        expect(view.closeout).to.equal(false);
+        const spare = MARGIN - line - price;
+        expect(spare).to.be.gt(0n);
+        expect(spare).to.be.lt(penalty);
+        await expect(perp.connect(keeper).liquidate(long.id))
+          .to.emit(perp, "LiquidationNotice")
+          .withArgs(long.id, alice.address, keeper.address, MARGIN, spare, index);
+        expect(await perp.marginBalance(keeper.address)).to.equal(spare);
+
+        // The position is at its close-out margin to the wei, and not below it: the notice has
+        // not made it removable, by the liquidator again or by its owner's other account.
+        const after = await perp.previewPosition(long.id);
+        expect(after.equity).to.equal(line);
+        expect(after.position.closeFromBlock).to.be.gt(0);
+        expect(after.closeout).to.equal(false);
+        expect(after.liquidatable).to.equal(false);
+        for (const who of [keeper, bob]) {
+          await expect(perp.connect(who).liquidate(long.id)).to.be.revertedWithCustomError(
+            perp,
+            "CloseAlreadyRequested",
+          );
+        }
+        expect((await perp.getMarket()).queuedRequests).to.equal(1);
+        const { held, accounted } = await solvency(perp);
+        expect(held).to.equal(accounted);
+      });
+
+      it("gives notice for nothing when the request takes all the position holds above the margin", async function () {
+        const line = await lineAt([2n, 1n]);
+        const { perp, keeper, long } = await lone(MARGIN - line, [2n, 1n]);
+        expect((await perp.previewPosition(long.id)).closeout).to.equal(false);
+        // Nothing is left for the liquidator: the notice is all the call does.
+        expect(await perp.connect(keeper).liquidate.staticCall(long.id)).to.equal(0);
+        await perp.connect(keeper).liquidate(long.id);
+        expect((await perp.getPosition(long.id)).margin).to.equal(line);
+        expect(await perp.queuedRequests()).to.equal(1);
+      });
+
+      it("removes at once a position that cannot pay for a request and keep its close-out margin", async function () {
+        // One wei more a request than the position holds above the margin.
+        const line = await lineAt([2n, 1n]);
+        const { perp, alice, keeper, long, index, penalty } = await lone(MARGIN - line + 1n, [2n, 1n]);
+        const view = await perp.previewPosition(long.id);
+        // 75% of notional, well above the close-out margin, and yet no notice it could be given.
+        expect(view.equity).to.be.gt(line);
+        expect(view.liquidatable).to.equal(true);
+        expect(view.closeout).to.equal(true);
+        const before = await perp.marginBalance(alice.address);
+        await expect(perp.connect(keeper).liquidate(long.id))
+          .to.emit(perp, "PositionLiquidated")
+          .withArgs(long.id, alice.address, keeper.address, MARGIN, penalty, MARGIN - penalty, index);
+        expect(await perp.marginBalance(alice.address)).to.equal(before + MARGIN - penalty);
+        expect(await perp.queuedRequests()).to.equal(0);
+      });
+
+      it("takes no more than the side's pot can pay, and leaves a closing position alone after that", async function () {
+        const price = ETHER / 1000n;
+        const { perp, alice, bob, carol, keeper } = await fixture({ fundingK: 0n, executionBounty: price });
+        // A short of five units at the minimum and one of one unit with 0.6 coin, against a
+        // long of six. At 2.7 times the index the first is under water and has emptied most of
+        // the pot; the second is at 40% of notional, worth more than the pot holds.
+        const thin = await open(perp, alice, false, 5n * UNIT, { executor: keeper });
+        const fat = await open(perp, carol, false, UNIT, { margin: (6n * ETHER) / 10n, executor: keeper });
+        await open(perp, bob, true, 6n * UNIT, { margin: 20n * ETHER, executor: keeper });
+        await scaleIndex(perp, 27n, 10n);
+        await perp.poke(0);
+        expect(await perp.previewEquity(thin.id)).to.be.lt(0n);
+        const pot = (await perp.getMarket()).shortPot;
+        const view = await perp.previewPosition(fat.id);
+        const line = mulDiv(view.notional, (await paramsOf(perp)).closeoutMarginRatio, WAD);
+        expect(view.equity - line).to.be.gt(pot);
+        expect(view.closeValue).to.equal(pot);
+        expect(view.closeout).to.equal(false);
+        expect(pot - price).to.be.lt(penaltyOf(UNIT, await perp.getIndex(), await paramsOf(perp)));
+
+        const before = await perp.marginBalance(keeper.address);
+        await perp.connect(keeper).liquidate(fat.id);
+        expect((await perp.marginBalance(keeper.address)) - before).to.equal(pot - price);
+        expect((await perp.getMarket()).shortPot).to.equal(0n);
+        // It is closing, above its close-out margin, and its side has nothing to pay it with.
+        // It stays until its close; nobody can remove it for a bounty its neighbours would owe.
+        const after = await perp.previewPosition(fat.id);
+        expect(after.equity).to.equal(view.equity - pot);
+        expect(after.equity).to.be.gt(line);
+        expect(after.closeValue).to.equal(0n);
+        expect(after.liquidatable).to.equal(false);
+        await expect(perp.connect(keeper).liquidate(fat.id)).to.be.revertedWithCustomError(
+          perp,
+          "CloseAlreadyRequested",
+        );
+        const { held, accounted } = await solvency(perp);
+        expect(held).to.equal(accounted);
+        // The close goes through when it is due and pays what the pot holds: nothing.
+        await mineToDue(perp);
+        await expect(perp.connect(keeper).poke(1))
+          .to.emit(perp, "PositionClosed")
+          .withArgs(fat.id, carol.address, after.equity, 0n, await perp.getIndex());
+      });
     });
 
     it("lets funding alone push a position into liquidation", async function () {
@@ -887,10 +1378,10 @@ describe("HashPerp", function () {
       // The long pays 10% of the matched notional per block: the 65% of its notional that stands
       // between 150% and 85% takes 8 blocks.
       await mine(3);
-      await perp.poke();
+      await perp.poke(0);
       expect((await perp.previewPosition(long.id)).liquidatable).to.equal(false);
       await mine(5);
-      await perp.poke();
+      await perp.poke(0);
       expect((await perp.previewPosition(long.id)).liquidatable).to.equal(true);
       await perp.connect(keeper).liquidate(long.id);
     });
@@ -902,10 +1393,10 @@ describe("HashPerp", function () {
       await open(perp, bob, true, 3n * UNIT + 7n, { margin: 20n * ETHER });
       // +148% leaves the short about 2% of entry notional, under the bounty.
       await scaleIndex(perp, 248n, 100n);
-      await perp.poke();
+      await perp.poke(0);
       const equity = await perp.previewEquity(short.id);
       expect(equity).to.be.gt(0);
-      expect(equity).to.be.lt(mulDiv(short.notional, (WAD * 5n) / 100n, WAD));
+      expect(equity).to.be.lt(mulDiv(notionalOf(UNIT + 333n, short.index), (WAD * 5n) / 100n, WAD));
       const pot = (await perp.getMarket()).shortPot;
       expect(pot).to.be.gt(equity);
       const tx = await perp.connect(keeper).liquidate(short.id);
@@ -923,7 +1414,7 @@ describe("HashPerp", function () {
       const fat = await open(perp, carol, false, UNIT, { margin: 5n * ETHER });
       await open(perp, bob, true, 2n * UNIT, { margin: 5n * ETHER });
       await scaleIndex(perp, 248n, 100n);
-      await perp.poke();
+      await perp.poke(0);
       const index = await perp.getIndex();
       const equity = await perp.previewEquity(thin.id);
       const penalty = penaltyOf(UNIT, index, p);
@@ -937,12 +1428,47 @@ describe("HashPerp", function () {
         .to.emit(perp, "Mutualised")
         .withArgs(thin.id, false, equity - penalty)
         .and.to.emit(perp, "PositionLiquidated")
-        .withArgs(thin.id, alice.address, keeper.address, equity, penalty, 0, index, 0, 0);
+        .withArgs(thin.id, alice.address, keeper.address, equity, penalty, 0, index);
 
       expect(await perp.marginBalance(keeper.address)).to.equal(penalty);
       expect(await perp.marginBalance(alice.address)).to.equal(aliceBefore);
       expect((await perp.getMarket()).shortPot).to.equal(potBefore - penalty);
       // The rest of the side paid the difference.
+      expect(await perp.previewEquity(fat.id)).to.be.closeTo(fatBefore - (penalty - equity), DUST);
+      const { held, accounted } = await solvency(perp);
+      expect(held).to.equal(accounted);
+    });
+    it("tops up a long's bounty from the long pot in the same way", async function () {
+      // Leveraged, so that a fall in the index can leave a long with less than the penalty.
+      const f = await fixture({
+        fundingK: 0n,
+        initialMarginRatio: WAD / 5n,
+        maintenanceMarginRatio: WAD / 10n,
+        closeoutMarginRatio: WAD / 20n,
+        liquidationPenaltyRatio: WAD / 20n,
+      });
+      const { perp, alice, bob, carol, keeper, p } = f;
+      const thin = await open(perp, alice, true, UNIT);
+      const fat = await open(perp, carol, true, UNIT, { margin: 5n * ETHER });
+      await open(perp, bob, false, 2n * UNIT, { margin: 5n * ETHER });
+      await scaleIndex(perp, 81n, 100n); // -19% against 20% of margin
+      await perp.poke(0);
+      const index = await perp.getIndex();
+      const equity = await perp.previewEquity(thin.id);
+      const penalty = penaltyOf(UNIT, index, p);
+      expect(equity).to.be.gt(0);
+      expect(equity).to.be.lt(penalty);
+      const fatBefore = await perp.previewEquity(fat.id);
+      const potBefore = (await perp.getMarket()).longPot;
+
+      await expect(perp.connect(keeper).liquidate(thin.id))
+        .to.emit(perp, "Mutualised")
+        .withArgs(thin.id, true, equity - penalty)
+        .and.to.emit(perp, "PositionLiquidated")
+        .withArgs(thin.id, alice.address, keeper.address, equity, penalty, 0, index);
+
+      expect(await perp.marginBalance(keeper.address)).to.equal(penalty);
+      expect((await perp.getMarket()).longPot).to.equal(potBefore - penalty);
       expect(await perp.previewEquity(fat.id)).to.be.closeTo(fatBefore - (penalty - equity), DUST);
       const { held, accounted } = await solvency(perp);
       expect(held).to.equal(accounted);
@@ -957,7 +1483,7 @@ describe("HashPerp", function () {
       await scaleIndex(perp, 3n, 1n); // the short owes twice its notional but posted 1.5x
       const index = hashprice(5n * WAD, DEFAULT_DIFFICULTY / 3n, 10n ** 9n);
       const block = (await ethers.provider.getBlockNumber()) + 1;
-      await expect(perp.poke())
+      await expect(perp.poke(0))
         .to.emit(perp, "Accrued")
         .withArgs(block, index, DEFAULT_DIFFICULTY / 3n, short.margin, true);
 
@@ -981,11 +1507,11 @@ describe("HashPerp", function () {
       const f = await fixture({ fundingK: 0n });
       const { perp, alice, bob, carol } = f;
       const thin = await open(perp, alice, false, 10n * UNIT);
-      const fatMargin = 30n * thin.notional;
-      const fat = await open(perp, carol, false, UNIT, { margin: fatMargin });
-      const long = await open(perp, bob, true, 11n * UNIT, { margin: 40n * thin.notional });
+      const notional = notionalOf(10n * UNIT, thin.index);
+      const fat = await open(perp, carol, false, UNIT, { margin: 30n * notional });
+      const long = await open(perp, bob, true, 11n * UNIT, { margin: 40n * notional });
       await scaleIndex(perp, 3n, 1n);
-      await perp.poke();
+      await perp.poke(0);
       return { ...f, thin, fat, long };
     }
 
@@ -1022,9 +1548,13 @@ describe("HashPerp", function () {
       expect(fatView.closeValue).to.equal(pot);
       expect(fatView.equity - pot).to.be.closeTo(-thinBefore, DUST);
 
-      await expect(perp.connect(carol).closePosition(fat.id, 0))
+      await perp.connect(carol).requestClose(fat.id);
+      await mineToDue(perp);
+      await expect(perp.poke(1))
         .to.emit(perp, "Mutualised")
-        .withArgs(fat.id, false, fatView.equity - pot);
+        .withArgs(fat.id, false, fatView.equity - pot)
+        .and.to.emit(perp, "PositionClosed")
+        .withArgs(fat.id, carol.address, fatView.equity, pot, await perp.getIndex());
       expect(await perp.marginBalance(carol.address)).to.equal(pot);
       expect((await perp.getMarket()).shortPot).to.equal(0);
       // thin's shortfall has been covered by what fat left behind.
@@ -1045,549 +1575,11 @@ describe("HashPerp", function () {
       const short = await open(perp, alice, false, UNIT);
       await open(perp, bob, true, UNIT);
       await scaleIndex(perp, 3n, 1n);
-      await perp.poke();
-      const tx = await perp.connect(alice).closePosition(short.id, 0);
-      const receipt = await tx.wait();
+      await perp.poke(0);
+      const { receipt } = await close(perp, alice, short.id);
       const names = receipt.logs.map((l) => perp.interface.parseLog(l)?.name);
       expect(names).to.not.include("Mutualised");
       expect(await perp.marginBalance(alice.address)).to.be.lte(10n ** 12n);
-    });
-  });
-
-  describe("fees", function () {
-    const withFee = () => fixture({ feeRatio: WAD / 100n, fundingK: 0n });
-    const withFeeAndLag = () => fixture({ feeRatio: WAD / 100n, fundingK: 0n, emaWindowBlocks: 270n });
-    /** Opens with the exact margin and fee in msg.value, and returns what the event reports. */
-    async function openExact(perp, who, isLong, size, fee) {
-      const index = await perp.getIndex();
-      const margin = initialMargin(size, index, await paramsOf(perp));
-      const tx = perp.connect(who).openPosition(isLong, size, margin, 0, MAX_UINT, fee, { value: margin + fee });
-      return { tx, index, margin };
-    }
-
-    describe("on entry", function () {
-      it("is nothing when there is no position the entry is at the expense of", async function () {
-        const { perp, alice, bob } = await loadFixture(withFee);
-        const first = await open(perp, alice, true, UNIT);
-        expect(first.fee).to.equal(0n);
-        // A second long finds nobody on the other side: there is no exposure to take from the first.
-        expect(await perp.previewEntryFee(true, 5n * UNIT)).to.deep.equal([0n, 0n]);
-        const second = await open(perp, bob, true, 5n * UNIT);
-        expect(second.fee).to.equal(0n);
-        expect(await perp.previewEquity(first.id)).to.equal(first.margin);
-        expect((await perp.getMarket()).longPot).to.equal(first.margin + second.margin);
-      });
-
-      it("pays the other side for the exposure the entry adds to the match", async function () {
-        const { perp, alice, bob, carol, p } = await loadFixture(withFee);
-        const a = await open(perp, alice, true, 2n * UNIT);
-        const b = await open(perp, bob, true, UNIT);
-        const index = await perp.getIndex();
-        const fee = entryFee(UNIT, index, p);
-        expect(fee).to.equal(mulDivUp(notionalOf(UNIT, index), WAD / 100n, WAD));
-        const before = await perp.marginBalance(carol.address);
-        expect(await perp.previewEntryFee(false, UNIT)).to.deep.equal([fee, 0n]);
-
-        // Longs are waiting for a counterparty. The short that arrives pays them.
-        const { tx, margin } = await openExact(perp, carol, false, UNIT, fee);
-        await expect(tx)
-          .to.emit(perp, "PositionOpened")
-          .withArgs(3, carol.address, false, UNIT, margin, index, notionalOf(UNIT, index), fee, 0);
-        expect(await perp.marginBalance(carol.address)).to.equal(before);
-
-        const m = await perp.getMarket();
-        expect(m.shortPot).to.equal(margin);
-        expect(m.longPot).to.equal(a.margin + b.margin + fee);
-        // Shared by size among the longs already there.
-        expect(await perp.previewEquity(a.id)).to.be.closeTo(a.margin + (fee * 2n) / 3n, DUST);
-        expect(await perp.previewEquity(b.id)).to.be.closeTo(b.margin + fee / 3n, DUST);
-        expect(await perp.previewEquity(3)).to.equal(margin);
-        const { held, accounted } = await solvency(perp);
-        expect(held).to.equal(accounted);
-      });
-
-      it("pays the entrant's own side for the share of the match it takes from them", async function () {
-        const { perp, alice, bob, carol, p } = await loadFixture(withFee);
-        const long = await open(perp, alice, true, UNIT);
-        const short = await open(perp, bob, false, UNIT); // pays the long for the unit it brings
-        expect(short.feeToLongs).to.equal(short.fee);
-        const longBefore = await perp.previewEquity(long.id);
-        const index = await perp.getIndex();
-        // The sides are level, so another long of three adds nothing to the match and takes three
-        // quarters of the first long's unit of it.
-        const fee = entryFee((3n * UNIT) / 4n, index, p);
-        expect(await perp.previewEntryFee(true, 3n * UNIT)).to.deep.equal([fee, 0n]);
-        const { tx, margin } = await openExact(perp, carol, true, 3n * UNIT, fee);
-        await expect(tx)
-          .to.emit(perp, "PositionOpened")
-          .withArgs(3, carol.address, true, 3n * UNIT, margin, index, notionalOf(3n * UNIT, index), fee, 0);
-
-        expect(await perp.previewEquity(long.id)).to.be.closeTo(longBefore + fee, DUST);
-        // The entrant has no share in its own fee, and the short side none at all.
-        expect(await perp.previewEquity(3)).to.equal(margin);
-        expect(await perp.previewEquity(short.id)).to.equal(short.margin);
-        expect((await perp.previewPosition(long.id)).effectiveSize).to.equal(UNIT / 4n);
-      });
-
-      it("charges a short that joins the heavier short side for the same thing", async function () {
-        const { perp, alice, bob, carol, p } = await loadFixture(withFee);
-        await open(perp, alice, true, UNIT);
-        const short = await open(perp, bob, false, 2n * UNIT);
-        const index = await perp.getIndex();
-        // The short of two held the whole unit of match and keeps two thirds of it, rounded down.
-        const taken = UNIT - (UNIT * 2n) / 3n;
-        const fee = entryFee(taken, index, p);
-        const { tx, margin } = await openExact(perp, carol, false, UNIT, fee);
-        await expect(tx)
-          .to.emit(perp, "PositionOpened")
-          .withArgs(3, carol.address, false, UNIT, margin, index, notionalOf(UNIT, index), 0, fee);
-        // What the first short paid on its own way in went to the long.
-        expect(await perp.previewEquity(short.id)).to.be.closeTo(short.margin + fee, DUST);
-      });
-
-      for (const isLong of [true, false]) {
-        it(`splits the fee of a ${isLong ? "long" : "short"} that crosses the book between the sides it costs`, async function () {
-          const { perp, alice, bob, carol, p } = await loadFixture(withFee);
-          // One unit on the entrant's side, three on the other.
-          const own = await open(perp, alice, isLong, UNIT);
-          const other = await open(perp, bob, !isLong, 3n * UNIT);
-          const [ownBefore, otherBefore] = [await perp.previewEquity(own.id), await perp.previewEquity(other.id)];
-          const index = await perp.getIndex();
-          // Five units: the match grows from one to three, and the unit already there keeps a
-          // sixth of that, half a unit.
-          const toOther = entryFee(2n * UNIT, index, p);
-          const toOwn = entryFee(UNIT / 2n, index, p);
-          const [toLongs, toShorts] = isLong ? [toOwn, toOther] : [toOther, toOwn];
-          expect(await perp.previewEntryFee(isLong, 5n * UNIT)).to.deep.equal([toLongs, toShorts]);
-
-          const entry = await open(perp, carol, isLong, 5n * UNIT);
-          expect([entry.feeToLongs, entry.feeToShorts]).to.deep.equal([toLongs, toShorts]);
-          expect(await perp.previewEquity(own.id)).to.be.closeTo(ownBefore + toOwn, DUST);
-          expect(await perp.previewEquity(other.id)).to.be.closeTo(otherBefore + toOther, DUST);
-          expect(await perp.previewEquity(entry.id)).to.equal(entry.margin);
-          expect((await perp.previewPosition(own.id)).effectiveSize).to.equal(UNIT / 2n);
-          const { held, accounted } = await solvency(perp);
-          expect(held).to.equal(accounted);
-        });
-      }
-
-      it("takes nothing from its own side when it exactly closes the gap, and a wei's worth one wei beyond", async function () {
-        const { perp, alice, bob, p } = await loadFixture(withFee);
-        await open(perp, alice, true, UNIT);
-        await open(perp, bob, false, 3n * UNIT);
-        const index = await perp.getIndex();
-        expect(await perp.previewEntryFee(true, 2n * UNIT)).to.deep.equal([0n, entryFee(2n * UNIT, index, p)]);
-        expect(await perp.previewEntryFee(true, 2n * UNIT + 1n)).to.deep.equal([
-          entryFee(1n, index, p),
-          entryFee(2n * UNIT, index, p),
-        ]);
-        // On the heavier side there is no gap: a short of one takes a quarter of the three's unit.
-        expect(await perp.previewEntryFee(false, UNIT)).to.deep.equal([0n, entryFee(UNIT / 4n, index, p)]);
-      });
-
-      it("does not let a dust position collect a fee for exposure nobody gets", async function () {
-        const { perp, alice, bob } = await loadFixture(withFee);
-        // A speck on an empty side, opened for nothing, in the way of the first real entrant.
-        const dust = await open(perp, alice, false, UNIT / 100n);
-        expect(await perp.previewEntryFee(false, 1000n * UNIT)).to.deep.equal([0n, 0n]);
-        const real = await open(perp, bob, false, 1000n * UNIT);
-        expect(real.fee).to.equal(0n);
-        expect(await perp.previewEquity(dust.id)).to.equal(dust.margin);
-      });
-
-      it("adds the lead when the index is about to move the entrant's way", async function () {
-        const { perp, alice, bob, carol, p } = await loadFixture(withFeeAndLag);
-        await open(perp, alice, true, UNIT, { margin: 5n * WAD });
-        await open(perp, bob, false, UNIT, { margin: 5n * WAD });
-        // Difficulty falls 10%. The index has hardly moved; at this difficulty it would be a ninth higher.
-        const low = (DEFAULT_DIFFICULTY * 9n) / 10n;
-        await perp.setDifficulty(low);
-        const index = await perp.getIndex();
-        const spot = hashprice(blockReward(1n, p.eraLength), low, p.unitHashrate);
-        expect(spot).to.be.gt(index);
-        // Either entrant would take half the unit of match from the position beside it.
-        const flat = entryFee(UNIT / 2n, index, p);
-        const lead = mulDivUp(UNIT / 2n, spot - index, WAD);
-        // A long would gain the difference as the average catches up, and pays it now. A short
-        // would lose it, and pays the flat fee alone.
-        expect(await perp.previewEntryFee(true, UNIT)).to.deep.equal([flat + lead, 0n]);
-        expect(await perp.previewEntryFee(false, UNIT)).to.deep.equal([0n, flat]);
-
-        // The other way round once difficulty is above the average.
-        await perp.setDifficulty(DEFAULT_DIFFICULTY * 2n);
-        const now = await perp.getIndex();
-        const below = hashprice(blockReward(1n, p.eraLength), DEFAULT_DIFFICULTY * 2n, p.unitHashrate);
-        expect(await perp.previewEntryFee(false, UNIT)).to.deep.equal([
-          0n,
-          entryFee(UNIT / 2n, now, p) + mulDivUp(UNIT / 2n, now - below, WAD),
-        ]);
-        expect(await perp.previewEntryFee(true, UNIT)).to.deep.equal([entryFee(UNIT / 2n, now, p), 0n]);
-
-        // The fee charged is the fee for the block the entry is mined in.
-        await mine(1);
-        const before = await perp.marginBalance(carol.address);
-        const margin = 5n * WAD;
-        await perp.connect(carol).deposit({ value: 10n * WAD });
-        await perp.connect(carol).openPosition(false, UNIT, margin, 0, MAX_UINT, MAX_UINT);
-        const charged = before + 10n * WAD - margin - (await perp.marginBalance(carol.address));
-        const at = await perp.lastIndex();
-        expect(charged).to.equal(entryFee(UNIT / 2n, at, p) + mulDivUp(UNIT / 2n, at - below, WAD));
-      });
-
-      it("refuses an entry whose fee is above the caller's maximum", async function () {
-        const { perp, alice, bob, p } = await loadFixture(withFee);
-        await open(perp, alice, true, UNIT);
-        const index = await perp.getIndex();
-        const fee = entryFee(UNIT, index, p);
-        const margin = initialMargin(UNIT, index, p);
-        await expect(
-          perp.connect(bob).openPosition(false, UNIT, margin, 0, MAX_UINT, fee - 1n, { value: margin + fee }),
-        )
-          .to.be.revertedWithCustomError(perp, "FeeAboveMaximum")
-          .withArgs(fee, fee - 1n);
-        await perp.connect(bob).openPosition(false, UNIT, margin, 0, MAX_UINT, fee, { value: margin + fee });
-        expect(await perp.marginBalance(bob.address)).to.equal(0n);
-      });
-
-      it("needs the fee in the balance on top of the margin", async function () {
-        const { perp, alice, bob, p } = await loadFixture(withFee);
-        await open(perp, alice, true, UNIT);
-        const index = await perp.getIndex();
-        const fee = entryFee(UNIT, index, p);
-        const margin = initialMargin(UNIT, index, p);
-        await expect(
-          perp.connect(bob).openPosition(false, UNIT, margin, 0, MAX_UINT, MAX_UINT, { value: margin + fee - 1n }),
-        )
-          .to.be.revertedWithCustomError(perp, "InsufficientBalance")
-          .withArgs(margin + fee - 1n, margin + fee);
-        await perp.connect(bob).openPosition(false, UNIT, margin, 0, MAX_UINT, MAX_UINT, { value: margin + fee });
-        expect(await perp.marginBalance(bob.address)).to.equal(0n);
-      });
-    });
-
-    describe("on exit", function () {
-      it("pays the other side for the exposure the exit removes from the match", async function () {
-        const { perp, alice, bob, p } = await loadFixture(withFee);
-        const long = await open(perp, alice, true, UNIT);
-        const short = await open(perp, bob, false, UNIT);
-        const index = await perp.getIndex();
-        const fee = entryFee(UNIT, index, p);
-        const longBefore = await perp.previewEquity(long.id);
-        const view = await perp.previewPosition(short.id);
-        expect(view.closeValue).to.equal(short.margin);
-        expect(view.exitFee).to.equal(fee);
-
-        const before = await perp.marginBalance(bob.address);
-        expect(await perp.connect(bob).closePosition.staticCall(short.id, 0)).to.equal(short.margin - fee);
-        await expect(perp.connect(bob).closePosition(short.id, short.margin - fee))
-          .to.emit(perp, "PositionClosed")
-          .withArgs(short.id, bob.address, short.margin, short.margin - fee, index, fee, 0);
-        expect(await perp.marginBalance(bob.address)).to.equal(before + short.margin - fee);
-        // The long was paid on the way in and is paid again for losing its counterparty.
-        expect(await perp.previewEquity(long.id)).to.equal(longBefore + fee);
-        const m = await perp.getMarket();
-        expect(m.longPot).to.equal(longBefore + fee);
-        expect(m.shortPot).to.equal(0n);
-        const { held, accounted } = await solvency(perp);
-        expect(held).to.equal(accounted);
-      });
-
-      it("goes to the leaver's own side for the exposure they inherit", async function () {
-        const { perp, alice, bob, carol, p } = await loadFixture(withFee);
-        const long = await open(perp, alice, true, UNIT);
-        const big = await open(perp, bob, false, 2n * UNIT);
-        const small = await open(perp, carol, false, UNIT);
-        const longBefore = await perp.previewEquity(long.id);
-        const smallBefore = await perp.previewEquity(small.id);
-        const index = await perp.getIndex();
-        // Three shorts face one long. The short of two can go and the long is still fully
-        // matched: the two thirds of a unit it carried pass to the short that stays. It was paid
-        // for carrying them, and pays the one that carries them now.
-        const fee = entryFee((2n * UNIT) / 3n, index, p);
-        expect((await perp.previewPosition(big.id)).exitFee).to.equal(fee);
-        const worth = await perp.previewEquity(big.id);
-        await expect(perp.connect(bob).closePosition(big.id, worth - fee))
-          .to.emit(perp, "PositionClosed")
-          .withArgs(big.id, bob.address, worth, worth - fee, index, 0, fee);
-        expect(await perp.previewEquity(long.id)).to.equal(longBefore);
-        expect(await perp.previewEquity(small.id)).to.be.closeTo(smallBefore + fee, DUST);
-        expect((await perp.previewPosition(small.id)).effectiveSize).to.equal(UNIT);
-      });
-
-      it("is split when an exit both takes the match down and passes exposure on", async function () {
-        const { perp, alice, bob, carol, p } = await loadFixture(withFee);
-        const long = await open(perp, alice, true, 2n * UNIT);
-        const big = await open(perp, bob, false, 2n * UNIT);
-        const small = await open(perp, carol, false, UNIT);
-        const index = await perp.getIndex();
-        // Shorts of three face longs of two, and the short of two carries four thirds of a unit.
-        // When it goes, one unit is left facing the longs: the match falls by one, and the other
-        // third of a unit passes to the short that stays.
-        const toLongs = entryFee(UNIT, index, p);
-        const toShorts = entryFee((4n * UNIT) / 3n - UNIT, index, p);
-        expect((await perp.previewPosition(big.id)).exitFee).to.equal(toLongs + toShorts);
-        const longBefore = await perp.previewEquity(long.id);
-        const smallBefore = await perp.previewEquity(small.id);
-        const worth = await perp.previewEquity(big.id);
-        await expect(perp.connect(bob).closePosition(big.id, 0))
-          .to.emit(perp, "PositionClosed")
-          .withArgs(big.id, bob.address, worth, worth - toLongs - toShorts, index, toLongs, toShorts);
-        expect(await perp.previewEquity(long.id)).to.be.closeTo(longBefore + toLongs, DUST);
-        expect(await perp.previewEquity(small.id)).to.be.closeTo(smallBefore + toShorts, DUST);
-      });
-
-      it("leaves nothing to an account that is paid for exposure and hands it to its neighbours", async function () {
-        const { perp, alice, bob, carol, p } = await loadFixture(withFee);
-        // A miner's short rests unmatched. An account parks nine times its size beside it: free
-        // to open, with nothing matched, and free to hold.
-        const miner = await open(perp, alice, false, UNIT);
-        const parked = await open(perp, bob, false, 9n * UNIT);
-        expect(parked.fee).to.equal(0n);
-        // A long arrives and pays the shorts for the exposure. Nine tenths goes to the parked size.
-        const taker = await open(perp, carol, true, UNIT);
-        const index = await perp.getIndex();
-        const fee = entryFee(UNIT, index, p);
-        expect(taker.feeToShorts).to.equal(fee);
-        expect(await perp.previewEquity(parked.id)).to.be.closeTo(parked.margin + (fee * 9n) / 10n, DUST);
-
-        // It leaves. The nine tenths of a unit it carried pass to the miner, and so does the fee.
-        const view = await perp.previewPosition(parked.id);
-        expect(view.exitFee).to.equal(entryFee((9n * UNIT) / 10n, index, p));
-        const before = await perp.marginBalance(bob.address);
-        await perp.connect(bob).closePosition(parked.id, 0);
-        expect((await perp.marginBalance(bob.address)) - before).to.be.lte(parked.margin);
-        expect(await perp.previewEquity(miner.id)).to.be.closeTo(miner.margin + fee, DUST);
-        expect((await perp.previewPosition(miner.id)).effectiveSize).to.equal(UNIT);
-      });
-
-      it("is not charged to a position with no exposure", async function () {
-        const { perp, alice } = await loadFixture(withFee);
-        const lone = await open(perp, alice, true, UNIT);
-        expect((await perp.previewPosition(lone.id)).exitFee).to.equal(0n);
-        await perp.connect(alice).closePosition(lone.id, lone.margin);
-        expect(await perp.marginBalance(alice.address)).to.be.gte(lone.margin);
-      });
-
-      it("adds the lead when the position is leaving ahead of a move against it", async function () {
-        const { perp, alice, bob, p } = await loadFixture(withFeeAndLag);
-        const long = await open(perp, alice, true, UNIT, { margin: 5n * WAD });
-        const short = await open(perp, bob, false, UNIT, { margin: 5n * WAD });
-        // Difficulty doubles: the index is about to fall, which a long would rather not be there for.
-        const high = DEFAULT_DIFFICULTY * 2n;
-        await perp.setDifficulty(high);
-        const index = await perp.getIndex();
-        const spot = hashprice(blockReward(1n, p.eraLength), high, p.unitHashrate);
-        const flat = entryFee(UNIT, index, p);
-        const lead = mulDivUp(UNIT, index - spot, WAD);
-        expect((await perp.previewPosition(long.id)).exitFee).to.equal(flat + lead);
-        // The short is leaving a move in its favour, and pays the flat fee alone.
-        expect((await perp.previewPosition(short.id)).exitFee).to.equal(flat);
-
-        const shortBefore = await perp.previewEquity(short.id);
-        const receipt = await (await perp.connect(alice).closePosition(long.id, 0)).wait();
-        const closed = receipt.logs.map((l) => perp.interface.parseLog(l)).find((l) => l?.name === "PositionClosed");
-        const at = closed.args.index;
-        const charged = entryFee(UNIT, at, p) + mulDivUp(UNIT, at - spot, WAD);
-        expect([closed.args.feeToLongs, closed.args.feeToShorts]).to.deep.equal([0n, charged]);
-        expect(closed.args.paid).to.equal(closed.args.equity - charged);
-        // The short keeps what it would have made from the fall the long escaped.
-        expect(await perp.previewEquity(short.id)).to.be.gte(shortBefore + charged);
-      });
-
-      it("adds the lead to what the leaver's own side is paid for the exposure it leaves them", async function () {
-        const { perp, alice, bob, carol, p } = await loadFixture(withFeeAndLag);
-        const first = await open(perp, alice, true, UNIT, { margin: 5n * WAD });
-        const second = await open(perp, bob, true, UNIT, { margin: 5n * WAD });
-        await open(perp, carol, false, UNIT, { margin: 5n * WAD });
-        await perp.setDifficulty(DEFAULT_DIFFICULTY * 2n);
-        const spot = hashprice(blockReward(1n, p.eraLength), DEFAULT_DIFFICULTY * 2n, p.unitHashrate);
-        // Two longs share one unit of match. If the first leaves, the short is still fully
-        // matched and the second long carries the first's half unit into the fall: the fee on
-        // half a unit, lead included, to the second long.
-        const secondBefore = await perp.previewEquity(second.id);
-        const receipt = await (await perp.connect(alice).closePosition(first.id, 0)).wait();
-        const closed = receipt.logs.map((l) => perp.interface.parseLog(l)).find((l) => l?.name === "PositionClosed");
-        const lead = entryFee(UNIT / 2n, closed.args.index, p) + mulDivUp(UNIT / 2n, closed.args.index - spot, WAD);
-        expect(lead).to.be.gt(notionalOf(UNIT, closed.args.index) / 5n);
-        expect([closed.args.feeToLongs, closed.args.feeToShorts]).to.deep.equal([lead, 0n]);
-        expect(closed.args.paid).to.equal(closed.args.equity - lead);
-        // One block of the fall on half a unit is the second long's own; the rest is the lead.
-        const after = await perp.previewEquity(second.id);
-        expect(after).to.be.closeTo(secondBefore + lead, lead / 100n);
-        expect((await perp.previewPosition(second.id)).effectiveSize).to.equal(UNIT);
-      });
-
-      it("takes no more than the position is paid", async function () {
-        const { perp, alice, bob, p } = await loadFixture(withFee);
-        const long = await open(perp, alice, true, UNIT, { margin: 10n * WAD });
-        const short = await open(perp, bob, false, UNIT);
-        // The index rises until the short has less left than the fee on its notional.
-        await scaleIndex(perp, 249n, 100n);
-        await perp.poke();
-        const index = await perp.getIndex();
-        const view = await perp.previewPosition(short.id);
-        expect(view.closeValue).to.be.gt(0n);
-        expect(view.closeValue).to.be.lt(entryFee(UNIT, index, p));
-        expect(view.exitFee).to.equal(view.closeValue);
-        const longBefore = await perp.previewEquity(long.id);
-        await expect(perp.connect(bob).closePosition(short.id, 0))
-          .to.emit(perp, "PositionClosed")
-          .withArgs(short.id, bob.address, view.equity, 0, index, view.closeValue, 0);
-        expect(await perp.previewEquity(long.id)).to.equal(longBefore + view.closeValue);
-      });
-
-      it("takes no more than the position is paid when the lead is owed to its own side", async function () {
-        // A leveraged market, so that a position can be worth less than the lead on its exposure.
-        const { perp, alice, bob, carol } = await fixture({
-          feeRatio: WAD / 100n,
-          fundingK: 0n,
-          emaWindowBlocks: 270n,
-          initialMarginRatio: WAD / 5n,
-          maintenanceMarginRatio: WAD / 10n,
-          liquidationPenaltyRatio: WAD / 50n,
-        });
-        const first = await open(perp, alice, true, UNIT);
-        const second = await open(perp, bob, true, UNIT, { margin: 5n * WAD });
-        await open(perp, carol, false, UNIT, { margin: 5n * WAD });
-        // Difficulty triples: the index is about to lose two thirds. The first long would pass
-        // half a unit of that to the second, a lead of a third of its notional, with a fifth held.
-        await perp.setDifficulty(DEFAULT_DIFFICULTY * 3n);
-        const view = await perp.previewPosition(first.id);
-        expect(view.closeValue).to.be.gt(0n);
-        expect(view.exitFee).to.equal(view.closeValue);
-        const secondBefore = await perp.previewEquity(second.id);
-
-        const receipt = await (await perp.connect(alice).closePosition(first.id, 0)).wait();
-        const closed = receipt.logs.map((l) => perp.interface.parseLog(l)).find((l) => l?.name === "PositionClosed");
-        expect(closed.args.paid).to.equal(0n);
-        expect(closed.args.equity).to.be.gt(0n);
-        expect([closed.args.feeToLongs, closed.args.feeToShorts]).to.deep.equal([closed.args.equity, 0n]);
-        // The second long has all of it, and a block of the fall on its own half unit.
-        expect(await perp.previewEquity(second.id)).to.be.closeTo(
-          secondBefore + closed.args.equity,
-          first.notional / 100n,
-        );
-        const { held, accounted } = await solvency(perp);
-        expect(held).to.equal(accounted);
-      });
-
-      it("counts the caller's minimum after the fee", async function () {
-        const { perp, alice, bob, p } = await loadFixture(withFee);
-        await open(perp, alice, true, UNIT);
-        const short = await open(perp, bob, false, UNIT);
-        const fee = entryFee(UNIT, await perp.getIndex(), p);
-        await expect(perp.connect(bob).closePosition(short.id, short.margin - fee + 1n))
-          .to.be.revertedWithCustomError(perp, "PaidBelowMinimum")
-          .withArgs(short.margin - fee, short.margin - fee + 1n);
-        await perp.connect(bob).closePosition(short.id, short.margin - fee);
-      });
-
-      it("is charged on a liquidation too, after the bounty", async function () {
-        const { perp, alice, bob, keeper, p } = await loadFixture(withFee);
-        const long = await open(perp, alice, true, UNIT, { margin: 10n * WAD });
-        const short = await open(perp, bob, false, UNIT);
-        await scaleIndex(perp, 15n, 10n);
-        await perp.poke();
-        const view = await perp.previewPosition(short.id);
-        expect(view.liquidatable).to.equal(true);
-        const index = await perp.getIndex();
-        const fee = entryFee(UNIT, index, p);
-        const penalty = penaltyOf(UNIT, index, p);
-        expect(view.exitFee).to.equal(fee);
-        const longBefore = await perp.previewEquity(long.id);
-        const before = await perp.marginBalance(bob.address);
-
-        // Being liquidated is not a cheaper way out than closing: the long is paid for losing
-        // its counterparty either way.
-        await expect(perp.connect(keeper).liquidate(short.id))
-          .to.emit(perp, "PositionLiquidated")
-          .withArgs(
-            short.id,
-            bob.address,
-            keeper.address,
-            view.equity,
-            penalty,
-            view.equity - penalty - fee,
-            index,
-            fee,
-            0,
-          );
-        expect(await perp.marginBalance(keeper.address)).to.equal(penalty);
-        expect(await perp.marginBalance(bob.address)).to.equal(before + view.closeValue - penalty - fee);
-        expect(await perp.previewEquity(long.id)).to.equal(longBefore + fee);
-      });
-
-      it("leaves the bounty whole when a liquidated position cannot pay both", async function () {
-        const { perp, alice, bob, keeper, p } = await loadFixture(withFee);
-        const long = await open(perp, alice, true, UNIT, { margin: 10n * WAD });
-        const short = await open(perp, bob, false, UNIT);
-        // +137.5%: the short is left about 5.3% of its notional, more than the bounty of 5% and
-        // less than the bounty and the fee of 1%.
-        await scaleIndex(perp, 2375n, 1000n);
-        await perp.poke();
-        const view = await perp.previewPosition(short.id);
-        const index = await perp.getIndex();
-        const penalty = penaltyOf(UNIT, index, p);
-        expect(view.equity).to.be.gt(penalty);
-        expect(view.equity).to.be.lt(penalty + entryFee(UNIT, index, p));
-        const longBefore = await perp.previewEquity(long.id);
-        const before = await perp.marginBalance(bob.address);
-
-        await expect(perp.connect(keeper).liquidate(short.id))
-          .to.emit(perp, "PositionLiquidated")
-          .withArgs(short.id, bob.address, keeper.address, view.equity, penalty, 0, index, view.equity - penalty, 0);
-        expect(await perp.marginBalance(keeper.address)).to.equal(penalty);
-        expect(await perp.marginBalance(bob.address)).to.equal(before);
-        expect(await perp.previewEquity(long.id)).to.equal(longBefore + view.equity - penalty);
-      });
-    });
-  });
-
-  describe("limits", function () {
-    it("caps open interest on each side at the deployment's limit", async function () {
-      const { perp, alice, bob } = await fixture({ maxOpenInterest: 5n * UNIT });
-      expect(await perp.MAX_OPEN_INTEREST()).to.equal(5n * UNIT);
-      await open(perp, alice, true, 3n * UNIT);
-      await open(perp, alice, true, 2n * UNIT); // exactly at the limit
-      const margin = 10n * ETHER;
-      await expect(
-        perp.connect(alice).openPosition(true, 10n ** 12n, margin, 0, MAX_UINT, MAX_UINT, { value: margin }),
-      ).to.be.revertedWithCustomError(perp, "OpenInterestCap");
-      // The other side has its own allowance.
-      await open(perp, bob, false, 5n * UNIT);
-      await expect(
-        perp.connect(bob).openPosition(false, 10n ** 12n, margin, 0, MAX_UINT, MAX_UINT, { value: margin }),
-      ).to.be.revertedWithCustomError(perp, "OpenInterestCap");
-    });
-
-    it("refuses to close for less than the caller's minimum", async function () {
-      const { perp, alice, bob } = await loadFixture(noFunding);
-      const long = await open(perp, alice, true, UNIT);
-      await open(perp, bob, false, UNIT);
-      await scaleIndex(perp, 9n, 10n);
-      await perp.poke();
-      const worth = (await perp.previewPosition(long.id)).closeValue;
-      await expect(perp.connect(alice).closePosition(long.id, worth + 1n))
-        .to.be.revertedWithCustomError(perp, "PaidBelowMinimum")
-        .withArgs(worth, worth + 1n);
-      expect(await perp.connect(alice).closePosition.staticCall(long.id, worth)).to.equal(worth);
-      await perp.connect(alice).closePosition(long.id, worth);
-      expect(await perp.marginBalance(alice.address)).to.be.gte(worth);
-    });
-
-    it("protects a closing position from a pot that cannot pay it", async function () {
-      const { perp, alice, bob, carol } = await loadFixture(noFunding);
-      const thin = await open(perp, alice, false, 10n * UNIT);
-      const fat = await open(perp, carol, false, UNIT, { margin: 30n * thin.notional });
-      await open(perp, bob, true, 11n * UNIT, { margin: 40n * thin.notional });
-      await scaleIndex(perp, 3n, 1n);
-      await perp.poke();
-      // The thin short is under water, so the pot holds less than the fat one's equity.
-      const view = await perp.previewPosition(fat.id);
-      expect(view.closeValue).to.be.lt(view.equity);
-      await expect(perp.connect(carol).closePosition(fat.id, view.equity))
-        .to.be.revertedWithCustomError(perp, "PaidBelowMinimum")
-        .withArgs(view.closeValue, view.equity);
     });
   });
 
@@ -1605,7 +1597,7 @@ describe("HashPerp", function () {
       const difficulty = (DEFAULT_DIFFICULTY * 4n) / 5n;
       const index = hashprice(5n * WAD, difficulty, p.unitHashrate);
       const rate = fundingRateOf(3n * UNIT, UNIT, p);
-      const net = index - entry - fundingOwed(UNIT, rate, latest - last, index, p);
+      const net = index - entry - fundingOwed(UNIT, rate, latest - last, entry, p);
 
       const m = await perp.getMarket();
       expect(m.blockNumber).to.equal(latest);
@@ -1613,14 +1605,13 @@ describe("HashPerp", function () {
       expect(m.mark).to.equal(index + index / 20n);
       expect(m.fundingRate).to.equal(rate);
       expect(m.skew).to.equal(WAD / 2n);
-      expect(m.spotDifficulty).to.equal(difficulty);
-      expect(m.emaDifficulty).to.equal(difficulty);
+      expect(m.difficulty).to.equal(difficulty);
       expect(m.blockReward).to.equal(5n * WAD);
       expect(m.longOpenInterest).to.equal(3n * UNIT);
       expect(m.shortOpenInterest).to.equal(UNIT);
       expect(m.longPot).to.equal(long.margin + net);
       expect(m.shortPot).to.equal(short.margin - net);
-      expect(m.openPositionCount).to.equal(2);
+      expect(m.positionCount).to.equal(2);
       expect(m.lastAccrualBlock).to.equal(last);
       expect(m.totalMarginBalance).to.equal(await perp.totalMarginBalance());
       expect(await perp.previewEquity(long.id)).to.be.closeTo(long.margin + net, DUST);
@@ -1629,27 +1620,57 @@ describe("HashPerp", function () {
       expect(await perp.lastIndex()).to.equal(entry);
 
       // Once written, views and storage agree exactly.
-      await perp.poke();
+      await perp.poke(0);
       const after = await perp.getMarket();
       expect((await perp.longSide()).pot).to.equal(after.longPot);
       expect((await perp.shortSide()).pot).to.equal(after.shortPot);
       expect((await perp.longSide()).openInterest).to.equal(after.longOpenInterest);
       expect(await perp.lastIndex()).to.equal(after.index);
-      expect(await perp.emaDifficulty()).to.equal(after.emaDifficulty);
-      const page = await perp.getOpenPositions(0, 10);
+      expect(await perp.lastDifficulty()).to.equal(after.difficulty);
+      const page = await perp.getPositions(0, 10);
       expect(page[0].equity).to.equal(await perp.previewEquity(long.id));
       expect(page[1].equity).to.equal((await perp.previewPosition(short.id)).equity);
       expect(page[0].position.owner).to.equal(alice.address);
     });
 
-    it("pages through open positions", async function () {
+    it("pages through the queue, oldest first", async function () {
+      const { perp, alice, p } = await loadFixture(base);
+      expect(await perp.getRequests(0, 10)).to.deep.equal([]);
+      const made = [];
+      for (let i = 0; i < 3; i++) made.push(await request(perp, alice, i % 2 === 0, UNIT));
+      const all = await perp.getRequests(0, 10);
+      expect(all.map((r) => [r.positionId, r.executableFromBlock, r.isClose])).to.deep.equal(
+        made.map((r) => [r.id, r.activeFromBlock, false]),
+      );
+      expect((await perp.getRequests(1, 1)).map((r) => r.positionId)).to.deep.equal([2n]);
+      expect((await perp.getRequests(2, 5)).map((r) => r.positionId)).to.deep.equal([3n]);
+      expect(await perp.getRequests(3, 5)).to.deep.equal([]);
+      expect((await perp.getRequests(0, 0)).length).to.equal(0);
+
+      // Executed requests drop off the front; a close joins at the back. The call that asks for
+      // the close executes the second request on its way.
+      await mineToDue(perp);
+      await perp.poke(1);
+      await perp.connect(alice).requestClose(1);
+      const block = await latest();
+      const queue = await perp.getRequests(0, 10);
+      expect(queue.map((r) => [r.positionId, r.isClose])).to.deep.equal([
+        [3n, false],
+        [1n, true],
+      ]);
+      expect(queue[1].executableFromBlock).to.equal(block + p.noticeBlocks);
+      expect(await perp.queuedRequests()).to.equal(2);
+      expect(await perp.nextRequest()).to.equal(2);
+    });
+
+    it("pages through positions", async function () {
       const { perp, alice } = await loadFixture(base);
       for (let i = 0; i < 5; i++) await open(perp, alice, i % 2 === 0, UNIT);
-      expect((await perp.getOpenPositions(0, 2)).map((v) => v.id)).to.deep.equal([1n, 2n]);
-      expect((await perp.getOpenPositions(2, 2)).map((v) => v.id)).to.deep.equal([3n, 4n]);
-      expect((await perp.getOpenPositions(4, 2)).map((v) => v.id)).to.deep.equal([5n]);
-      expect(await perp.getOpenPositions(5, 2)).to.deep.equal([]);
-      expect((await perp.getOpenPositions(0, 0)).length).to.equal(0);
+      expect((await perp.getPositions(0, 2)).map((v) => v.id)).to.deep.equal([1n, 2n]);
+      expect((await perp.getPositions(2, 2)).map((v) => v.id)).to.deep.equal([3n, 4n]);
+      expect((await perp.getPositions(4, 2)).map((v) => v.id)).to.deep.equal([5n]);
+      expect(await perp.getPositions(5, 2)).to.deep.equal([]);
+      expect((await perp.getPositions(0, 0)).length).to.equal(0);
     });
   });
 
@@ -1667,14 +1688,14 @@ describe("HashPerp", function () {
       const long = await open(perp, alice, true, 2n * UNIT);
       const short = await open(perp, bob, false, UNIT);
       await mine(50_000_000);
-      await perp.poke();
+      await perp.poke(0);
       // Fifty million blocks of capped funding is far more than the long pot holds: the transfer
       // is capped at the pot, not reverted.
       const m = await perp.getMarket();
       expect(m.longPot).to.equal(0);
       expect(m.shortPot).to.equal(long.margin + short.margin);
-      await perp.connect(alice).closePosition(long.id, 0);
-      await perp.connect(bob).closePosition(short.id, 0);
+      await close(perp, alice, long.id);
+      await close(perp, bob, short.id);
       const balance = await perp.marginBalance(bob.address);
       expect(balance).to.be.closeTo(long.margin + short.margin, 10n ** 12n + DUST);
       await perp.connect(bob).withdraw(balance);
@@ -1687,7 +1708,7 @@ describe("HashPerp", function () {
       await open(perp, bob, false, 10n ** 12n);
       for (const difficulty of [1n, 2n ** 128n - 1n, 2n ** 255n, MAX_UINT, 1n, DEFAULT_DIFFICULTY]) {
         await perp.setDifficulty(difficulty);
-        await perp.poke();
+        await perp.poke(0);
         const { held, accounted } = await solvency(perp);
         expect(held).to.equal(accounted);
       }

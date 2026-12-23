@@ -9,11 +9,14 @@ import type { Params } from "../lib/perp";
 
 export type Market = ContractFunctionReturnType<typeof hashPerpAbi, "view", "getMarket">;
 export type PositionView = ContractFunctionReturnType<typeof hashPerpAbi, "view", "previewPosition">;
+export type QueuedRequest = ContractFunctionReturnType<typeof hashPerpAbi, "view", "getRequests">[number];
 
 /** Every query that reads contract state shares this prefix, so one invalidation refreshes them all. */
 export const STATE_KEY = ["hashperp", chain.id, deployment.address ?? "none"] as const;
 
 const PAGE_SIZE = 100n;
+/** Requests read from the front of the queue. Enough to count what is due; the total comes from the market. */
+export const REQUESTS_READ = 100n;
 const POLL_MS = 10_000;
 
 export type DeployState = "checking" | "none" | "empty" | "live" | "unreachable";
@@ -71,31 +74,25 @@ export function useMarket(enabled: boolean) {
   });
 }
 
-/**
- * What opening `size` on a side would cost on top of margin in the latest block. The contract
- * works it out from the index, this block's difficulty and which side is heavier, so it is asked
- * rather than mirrored.
- */
-export function useEntryFee(isLong: boolean, size: bigint | null, enabled: boolean) {
+/** The oldest requests waiting to be executed, oldest first: at most `REQUESTS_READ` of them. */
+export function useRequests(enabled: boolean) {
   const client = usePublicClient({ chainId: chain.id });
   return useQuery({
-    queryKey: [...STATE_KEY, "entry-fee", isLong, size?.toString()],
-    enabled: enabled && Boolean(client) && size !== null && size > 0n,
+    queryKey: [...STATE_KEY, "requests"],
+    enabled: enabled && Boolean(client),
     refetchInterval: POLL_MS,
-    placeholderData: (previous) => previous,
-    queryFn: async (): Promise<bigint> => {
-      const [toLongs, toShorts] = await client!.readContract({
+    queryFn: async (): Promise<QueuedRequest[]> => [
+      ...(await client!.readContract({
         abi: hashPerpAbi,
         address: deployment.address as Address,
-        functionName: "previewEntryFee",
-        args: [isLong, size as bigint],
-      });
-      return toLongs + toShorts;
-    },
+        functionName: "getRequests",
+        args: [0n, REQUESTS_READ],
+      })),
+    ],
   });
 }
 
-/** Every open position, read in pages. */
+/** Every position, waiting to open or open, read in pages. */
 export function usePositions(enabled: boolean) {
   const client = usePublicClient({ chainId: chain.id });
   return useQuery({
@@ -109,7 +106,7 @@ export function usePositions(enabled: boolean) {
         const page = await client!.readContract({
           abi: hashPerpAbi,
           address,
-          functionName: "getOpenPositions",
+          functionName: "getPositions",
           args: [offset, PAGE_SIZE],
         });
         all.push(...page);

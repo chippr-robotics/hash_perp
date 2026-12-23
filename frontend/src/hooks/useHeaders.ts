@@ -72,7 +72,7 @@ async function loadHistory(
       withHistory ? contractAt(client, contract!, blockNumber) : Promise.resolve(undefined),
     ]);
     // A development chain reports zero header difficulty; the test contract carries its own.
-    const difficulty = block.difficulty > 0n ? block.difficulty : (market?.spotDifficulty ?? 0n);
+    const difficulty = block.difficulty > 0n ? block.difficulty : (market?.difficulty ?? 0n);
     return {
       block: blockNumber,
       timestamp: block.timestamp,

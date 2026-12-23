@@ -9,27 +9,27 @@ real funds.
 Every pull request and every push to `main` runs the following. Each gate fails the build; none is
 advisory.
 
-| Gate                                             | Tool                                             | Fails on                                                    |
-| ------------------------------------------------ | ------------------------------------------------ | ----------------------------------------------------------- |
-| Solidity lint                                    | solhint                                          | any warning                                                 |
-| Script lint, formatting                          | eslint, prettier                                 | any finding                                                 |
-| Unit, boundary, real-opcode and deployment tests | Hardhat                                          | any failure                                                 |
-| Review regression tests                          | Hardhat, deployment parameters                   | any attack from a past review paying again                  |
-| Gas bounds                                       | Hardhat                                          | accrual adding more than 130,000 gas to any call            |
-| Randomised stateful invariants                   | Hardhat, 12 seeds × 200 actions                  | any violated invariant                                      |
-| Nothing to gain inside a block                   | Hardhat, 24 seeds                                | an account better off for what it opened and closed         |
-| Differential test against a model                | Hardhat, 12 seeds × 200 actions                  | any difference in state, views or revert reason             |
-| Coverage                                         | solidity-coverage                                | below 100% lines, statements, functions; below 98% branches |
-| Static analysis                                  | Slither 0.11.6                                   | any finding, informational included                         |
-| Stateful fuzzing                                 | Medusa 1.5.1, 150,000 calls                      | any failed property or assertion                            |
-| Contract size                                    | EIP-170 check                                    | runtime bytecode over 24,576 bytes                          |
-| Generated ABI                                    | diff                                             | frontend ABI out of date                                    |
-| Frontend                                         | eslint, tsc, vitest, production build            | any failure                                                 |
-| End to end                                       | Playwright against a local chain                 | any failed step                                             |
-| Secrets                                          | gitleaks, full history                           | any finding                                                 |
-| Dependencies                                     | `npm audit` on the dapp's whole tree             | high severity                                               |
-| Dependency changes                               | dependency review (off until enabled, see below) | high severity introduced by a pull request                  |
-| JavaScript and TypeScript analysis               | CodeQL, security-extended                        | any alert (reported to code scanning)                       |
+| Gate                                             | Tool                                             | Fails on                                                              |
+| ------------------------------------------------ | ------------------------------------------------ | --------------------------------------------------------------------- |
+| Solidity lint                                    | solhint                                          | any warning                                                           |
+| Script lint, formatting                          | eslint, prettier                                 | any finding                                                           |
+| Unit, boundary, real-opcode and deployment tests | Hardhat                                          | any failure                                                           |
+| Review regression tests                          | Hardhat, deployment parameters                   | any attack from a past review paying again                            |
+| Gas bounds                                       | Hardhat                                          | accrual adding more than 130,000 gas to a call, or a request 110,000  |
+| Randomised stateful invariants                   | Hardhat, 12 seeds × 200 actions                  | any violated invariant                                                |
+| Nothing changes within the notice                | Hardhat, 24 seeds                                | an account's wealth differing from what doing nothing would have left |
+| Differential test against a model                | Hardhat, 12 seeds × 200 actions                  | any difference in state, views or revert reason                       |
+| Coverage                                         | solidity-coverage                                | below 100% lines, statements, functions; below 98% branches           |
+| Static analysis                                  | Slither 0.11.6                                   | any finding, informational included                                   |
+| Stateful fuzzing                                 | Medusa 1.5.1, 150,000 calls                      | any failed property or assertion                                      |
+| Contract size                                    | EIP-170 check                                    | runtime bytecode over 24,576 bytes                                    |
+| Generated ABI                                    | diff                                             | frontend ABI out of date                                              |
+| Frontend                                         | eslint, tsc, vitest, production build            | any failure                                                           |
+| End to end                                       | Playwright against a local chain                 | any failed step                                                       |
+| Secrets                                          | gitleaks, full history                           | any finding                                                           |
+| Dependencies                                     | `npm audit` on the dapp's whole tree             | high severity                                                         |
+| Dependency changes                               | dependency review (off until enabled, see below) | high severity introduced by a pull request                            |
+| JavaScript and TypeScript analysis               | CodeQL, security-extended                        | any alert (reported to code scanning)                                 |
 
 A nightly workflow (`torture-test.yml`) runs a five-million-call Medusa campaign, 150 invariant
 seeds and 150 differential seeds of 400 actions from a seed that changes every night, and mutation
@@ -39,39 +39,64 @@ testing.
 
 `test/model.js` is a second implementation of the whole contract, in plain integer arithmetic,
 written from [mechanism.md](mechanism.md). `test/HashPerp.differential.test.js` drives both with
-the same random actions and requires, after every one, that every stored value, every view and
-every revert reason agrees to the wei. Invariants say what must never happen; this says exactly
-what must happen. About one step in five is a burst of two to four actions mined in one block, in
-order, so that what one transaction leaves is what the next in the same block finds; inside a
-burst each action must be mined or reverted as the model says. Half the seeds use a leveraged
-parameter set so that liquidations, bad debt and exhausted pots are reached; the fee, the sample
-cap, the open interest limit and an era boundary vary with the seed; and the default run fails if
-liquidations, shortfalls, capped transfers, bounties topped up from a pot, entry fees split between
-the sides, exit fees, fees paid to a leaver's own side, an era crossing or reverts inside a burst
-are not reached.
+the same random actions and requires, after every one, that every stored value, every view, the
+whole request queue and every revert reason agree to the wei. Invariants say what must never
+happen; this says exactly what must happen. About one step in five is a burst of two to four
+actions mined in one block, in order, so that what one transaction leaves is what the next in the
+same block finds; inside a burst each action must be mined or reverted as the model says. Half the
+seeds use a leveraged parameter set so that liquidations, bad debt and exhausted pots are reached;
+the notice, the bounty, the open interest limit and an era boundary vary with the seed; and the
+default run fails if liquidations, shortfalls, capped transfers, bounties topped up from a pot,
+positions made active, closes, closes of positions liquidated while they waited, an era crossing
+or reverts inside a burst are not reached.
 
 The model is written by the same author from the same specification, so it shares the
 specification's mistakes: it finds where the contract departs from the rules, not where the rules
 are wrong. The review regression tests and the property below are aimed at the rules.
 
-### Nothing to gain inside a block
+### Nothing changes within the notice
 
-Fees are paid for exposure, and an account acting alone carries nothing inside one block. The second suite in
-`test/HashPerp.invariant.test.js` builds a random market with a lead in one direction or the other,
-then compares two versions of the next block: one with only a keeper's call, and one in which an
-account also opens and closes two to six positions on either side, beside whatever it already
-holds. Its margin balance plus the equity of its positions must be no higher in the second. The
-block holds nobody else's transactions: with two exits by others in it the property does not hold
-(third review, M-1), and `test/HashPerp.review.test.js` pins that case as it stands.
+The notice exists so that nothing an account does takes effect on the information it has when it
+does it. The second suite in `test/HashPerp.invariant.test.js` builds a random market with
+positions active, waiting and closing, then compares two versions of the next stretch of blocks,
+shorter than the notice, over the same path of difficulty: one in which an account does nothing,
+and one in which it requests positions on either side, asks to close what it holds, adds margin
+and withdraws. Its margin balance, plus the equity of its positions, plus what it withdrew must
+be the same in both, to the wei, less one bounty for each request it made.
+
+The positions in that suite are kept far from their margins, so it says nothing about
+liquidation. That a liquidation is no way round the notice is tested on its own: a notice leaves
+the position where it was, exposed as it was and at or above its close-out margin, and a second
+call in the same block reverts (`test/HashPerp.test.js`, `test/HashPerp.review.test.js` and the
+fuzzing handler, each from the rule as written and not from the model).
+
+### Fuzzing
+
+`contracts/fuzz/HashPerpFuzz.sol` gives Medusa fourteen handlers (deposit, withdraw, request,
+request a close, execute the oldest request, add and remove margin, liquidate a position picked at
+random with the queue emptied first and behind it, liquidate the first position a keeper would be
+paid for, move difficulty by a large step and by a small one, poke) across four accounts, with assertions on what each call must
+do, and seven properties checked after every call: the solvency identity, conservation across
+accrual, the sum of balances, pots covering their positions and waiting positions worth exactly
+their margin, the queue in order with one opening request for each waiting position, `poke` never
+reverting with the whole queue executed, and the bounds on funding and mark. After a liquidation
+that gave notice the handler requires the position to be where it was, exposed as it was, worth
+what it was less the bounty and the price of its request, and due to close a notice later. A run
+with a counter on each path confirmed that the campaign reaches activation, a request to close, a
+liquidation that gives notice, one whose bounty is less than the penalty, a removal below
+close-out, the removal of a position that was already closing, a bounty topped up from the pot
+and more than two requests due at once. The first such run of this version showed that it did not
+reach a notice at all: difficulty moved only in large steps and positions jumped over the band
+between maintenance and close-out. The small step and the keeper's handler were added for that.
 
 ### Mutation testing
 
 `npm run test:mutation` changes the two production files one operator or one statement at a time
-(351 mutants: arithmetic, comparisons, rounding direction, removed checks, removed re-entrancy
+(365 mutants: arithmetic, comparisons, rounding direction, removed checks, removed re-entrancy
 guards, removed state writes) and requires the test suite to fail for each. A mutant the suite
-passes is a line no test pins down. The current result is 333 killed, 1 that does not compile and 19 that cannot change behaviour (18 distinct changes); those are listed with
-the argument for each in `scripts/audit/mutation-accepted.json`. Anything else that survives fails
-the nightly run.
+passes is a line no test pins down. The current result is 348 killed, 1 that does not compile and
+16 that cannot change behaviour (15 distinct changes); those are listed with the argument for
+each in `scripts/audit/mutation-accepted.json`. Anything else that survives fails the nightly run.
 
 Two things the pipeline does not gate, and why:
 
@@ -89,67 +114,234 @@ binaries by SHA-256.
 
 Checked after every action in the randomised tests and as Medusa properties:
 
-1. `address(this).balance == totalMarginBalance + longPot + shortPot` (≥ if coin is force-sent).
+1. `address(this).balance == totalMarginBalance + longPot + shortPot + pendingMargin +
+queuedRequests × executionBounty` (≥ if coin is force-sent).
 2. Accrual conserves the pots: what one pot loses the other gains, to the wei.
 3. `totalMarginBalance` equals the sum of all margin balances.
-4. Each pot covers what its positions would be paid if they all closed, to within rounding dust in
-   the pot's favour.
-5. `poke()` never reverts, for any difficulty and any gap in blocks.
-6. The funding rate stays within the cap and the mark within `index × (1 ± premiumScale)`.
-7. After every position is closed and every balance withdrawn, the contract holds only dust.
+4. Each pot covers what its active positions would be paid if they all closed, to within rounding
+   dust in the pot's favour. A waiting position is worth exactly its margin and is on neither side.
+5. The queue is in the order its requests fall due, `dueRequests()` counts those that are, and
+   every waiting position has exactly one request to make it active.
+6. `poke(n)` never reverts, for any difficulty, any gap in blocks and any `n`.
+7. The funding rate stays within the cap and the mark within `index × (1 ± premiumScale)`.
+8. After every request is executed, every position closed and every balance withdrawn, the
+   contract holds only dust.
+
+## The assumptions behind the notice
+
+The notice is sized on a model of ETC's difficulty rule, `scripts/research/assumptions.js`:
+block intervals are exponential at the rate hashrate and difficulty give, and difficulty follows
+the rule block by block. The figures in [mechanism.md](mechanism.md#4-notice) come from it. In
+short, for a notice of 6,600 blocks:
+
+- After hashrate changes by 20%, 0.18% of the index's 22% move is left for a trader who asks 100
+  blocks after the change.
+- At constant hashrate, a trader who knows equilibrium exactly and trades difficulty's reversion
+  to it gains 1.55% of notional a trade with no notice and −0.02% with it.
+- Whoever executes a due request can pick the block. Picking the best of the next 100 with
+  hindsight is worth 0.52% of notional on average, the best of 8 is worth 0.11%.
+
+These are a model's figures. `test/HashPerp.review.test.js` replays the attack the notice answers
+through the contract itself, at ETC's parameters, on the rule's expected path.
+
+### Against the chain
+
+The same statistics were taken from 200,001 consecutive headers of each chain, about 31 days,
+ending 23 December 2026 (ETC blocks 25,783,750 to 25,983,750; Mordor 17,452,265 to 17,652,265).
+
+**ETC: the rule is modelled correctly, and hashrate moves more than the model's noise.** The
+equilibrium block time is 13.5 s (model 13.45 s). Difficulty never moved by less than −44/2048
+or more than +2/2048 in a block, and no block took 900 s (the longest gap was 411 s). The
+standard deviation of difficulty's move over W blocks:
+
+| W blocks                  | 1     | 8     | 32    | 100   | 270   | 1,000 | 1,640 | 3,300 | 6,600 |
+| ------------------------- | ----- | ----- | ----- | ----- | ----- | ----- | ----- | ----- | ----- |
+| Model, no hashrate change | 0.07% | 0.20% | 0.41% | 0.72% | 1.14% | 1.97% | 2.29% | 2.60% | 2.62% |
+| ETC headers               | 0.07% | 0.21% | 0.45% | 0.86% | 1.59% | 3.55% | 4.33% | 4.82% | 3.64% |
+
+Up to 32 blocks the two agree, which is the rule and its noise. Beyond that the chain carries
+real changes of hashrate, about twice the model's noise at a thousand blocks and more. Over a
+notice of 6,600 blocks the index moved by between −12% and +16% in the month (99% of moves within
+−9% and +11%), against a rise of 35% that takes a short at the minimum to its maintenance margin
+and 100% to close-out.
+
+**What a notice leaves.** The correlation between difficulty's move over the last 1,640 blocks
+and its move over the 6,600 blocks that begin a notice later is −0.09. A month holds about
+thirty independent windows of that length, so this is not distinguishable from nothing, and it is
+not evidence of nothing either.
+
+**The hour of the day is not hidden by a notice. This is open, and it rules out ETC with these
+parameters.** The chain's figure is larger at 3,300 blocks than at 6,600, which a series without
+a cycle does not do, and the cycle is there: by UTC hour, difficulty runs from 2.2% above its
+daily mean at 01:00 to 3.4% below it at 18:00, 5.6% from high to low, each hour's mean known to
+about half a percent from 26 days. The autocorrelation of difficulty about its trend is −0.22
+at half a day and +0.37 at a day. Miners follow the price of power, and the index follows them.
+
+A notice stops a trade on what has just become known. The hour is known a year ahead. A position
+held for exactly one notice, 24.75 hours, opens and closes at nearly the same hour and gains
+nothing from it: on the chain, the mean move over 6,600 blocks is within a standard error or
+two of the month's drift at every hour. Held 9,900 blocks it is half a cycle off: a long opened at
+05:00 gained 5.0% of notional on average and one opened at 18:00 lost 3.7%, each four to five
+standard errors from nothing. Replayed through the contract with the measured profile
+(`test/HashPerp.review.test.js`), a long that asks a day ahead to open at 01:00, and asks at
+17:00 to close at 18:00 the next day, makes 5.1% of its notional in 41 hours when it is small,
+and 2.5% when it is as large as the long that was already there, which makes 2.5% over those hours
+where alone it would have made 5.8%. The short side of the same trade runs from 18:00 to 01:00.
+Funding does not price it: the most the heavier side pays is 1% of notional a day.
+
+Whoever holds a position through the day gives this up to whoever times theirs, on every cycle,
+and the more of the market is timed the less of it is matched when it matters. A month is one
+sample, and a longer one has been asked for; nothing about the mechanism suggests the cycle is
+an accident of that month. Until the index is one that does not carry the hour, such as a
+day's average with a notice long enough to cover the average's own lag, this contract should
+not hold value on ETC.
+
+**What would answer it (modelled, not built).** `scripts/research/assumptions.js`, section 6,
+gives hashrate a daily cycle sized to the chain's and settles the same timed trade two ways. At
+the block's own index it gains 5.6% of notional. At the mean of the last day's blocks it gains
+nothing, and 0.3% if the window is 5% off a true day. An average brings back the trade against
+its own lag, so the notice has to outlast the window: after a 20% change in hashrate, 3.7% of
+notional is left with a notice of 6,600 blocks, 0.35% with 9,900 and 0.03% with 13,200. The same
+average takes most of the miner's pause away: 30% of hashrate stopped for 300 blocks moves the
+block's own index by 7.9% and the day's mean by 0.45%. The cost is a notice of two days, an
+index half a day behind hashrate, and a mean that is only as good as how often the contract is
+called: one reading every 270 blocks keeps it within 0.1%.
+
+**The limit.** At the last block of the sample difficulty was 2.09e15 and the reward 1.6384, so
+one GH/s earned 0.0678 coin a day and network hashrate was about 155 TH/s. The draft limit of
+10,000 units a side is 6.5% of that hashrate, 678 coin of notional, 414 block rewards.
+
+**Mordor is not ETC.** In the same month Mordor's difficulty fell by a factor of 200 and rose by
+a factor of 81 inside 6,600 blocks, 46 blocks took more than 900 s, and the rule's largest fall
+of 99/2048 occurred 46 times: what one mining machine joining and leaving the network does.
+Every line a position has can be crossed there in minutes by whoever controls such a machine. A
+market on Mordor tests that the contract works. It says nothing about prices or about anyone's
+safety.
 
 ## Trust assumptions
 
 - **The difficulty opcode reports proof-of-work difficulty.** True on ETC and Mordor. The
   constructor refuses to deploy where it does not.
-- **Miners do not find it profitable to move difficulty.** Raising the index means withholding
-  hashrate and forgoing block rewards for as long as the average is to stay moved. The profit from
-  doing so is bounded by the matched size the miner holds. With thin network hashrate (Mordor)
+- **Miners do not find it profitable to move difficulty.** A request settles at the index of one
+  block, and a miner can move that index by pausing hashrate before its own close falls due. On
+  the rule's expected path, pausing 10% of network hashrate for the last 300 blocks of the notice
+  lifts the index at the close by 2.1%; 30% for 300 blocks lifts it 8.2%, and for 1,000 blocks
+  21.8% (review of v0.3.0, M-2). What the miner gains is that displacement times the notional it
+  holds; what it gives up is the revenue of the paused hashrate, about 123 block rewards in the
+  second case. Nothing in the contract prevents this. What bounds it is `maxOpenInterest`: the
+  attack pays only on a notional above roughly 1,500 block rewards if the paused hashrate earns
+  nothing meanwhile, and proportionally less if it can earn elsewhere. A side's limit, in block
+  rewards, is `86400 × unitHashrate × maxOpenInterest / difficulty`; the draft limit for ETC was
+  414 block rewards at block 25,983,750, where the gain from an 8.2% move is at most 56 coin
+  against about 200 coin of revenue given up. The limit
+  has to be set with this in mind and kept well below the break-even. A block producer can also
+  move its own block's difficulty by one or two 2048ths through the timestamp, 0.05% to 0.1% of
+  the index, and orders the transactions in its block. With thin network hashrate (Mordor) all of
   this is cheap; do not read anything into testnet prices.
-- **Someone calls the contract.** The moving average is sampled when the contract is touched. One
-  call stands for at most `emaSampleCapBlocks` blocks, so whoever ends a quiet stretch moves the
-  average by at most 11% of its gap to that block's difficulty, and an untouched market has a
-  stale index until it has been touched a few dozen times. A keeper that calls `poke()` every 32
-  blocks or less keeps the average what it would be if sampled in every block, and liquidations
-  need a caller in any case. Nobody is paid to be that keeper. When there is none, the cost falls
-  on whoever closes a winning position into the stale index, and a keeper slower than the cap
-  leaves an edge to an account that touches the contract only in blocks whose difficulty suits it
-  (second review, M-2).
+- **Nobody knows hashrate's future better than a notice ahead.** A miner who plans a large change
+  more than `noticeBlocks` out can be positioned for it. The notice covers what block times make
+  public, not what an insider knows.
+- **Someone executes requests when they fall due.** Every request has paid a bounty to whoever
+  executes it, and any call that touches the market executes up to two. If nobody does, a request
+  waits, and its owner can execute it in a block of its choosing (below).
+- **Someone liquidates.** Below maintenance anyone is paid 5% of a position's notional to give
+  notice for it, and it then leaves from the queue. A position that nobody gives notice for can
+  fall further, and one left until it is under water is charged to its side when it goes.
 
 ## Known limitations
 
-- A position has exposure only while matched; exposure on the heavier side floats.
-- Losses beyond a liquidated position's margin, and the bounty for removing it, are borne by the
-  rest of its own side.
-- Margin follows the current index. A long that is not fully matched can fall below maintenance as
-  the index rises, without having lost anything.
-- The lead is measured from this block's difficulty. It does not see where difficulty itself is
-  heading, which block times foretell for hours after hashrate moves. A position can enter or
-  leave on that information for the flat fee and a small part of the move (finding H-1 below).
-- Fees are paid to whoever is on the receiving side when they fall due. An account that opens
-  beside the first of two positions leaving opposite sides in one block is paid by both and leaves
-  for nothing (third review, M-1). A liquidation is such an exit, and anyone can call it.
-- The index is only as fresh as the last calls. Nobody is paid to call `poke()`, and a position
-  that closes into a stale index leaves the rest of its gain with the other side (second review,
-  M-2).
-- One account can hold both sides up to the open interest limit at no cost but locked margin, and
-  nobody else can then open (finding M-2 below).
+- **The executor chooses the block.** A due request is executed at the index of whichever block a
+  call arrives in. Where nobody else executes, the requester can wait for a block it prefers.
+  Anyone can take the choice away by executing first and is paid to. Pinned as open in
+  `test/HashPerp.review.test.js`.
+- **A close is paid at most what its side holds.** It is binding and carries no minimum. If a
+  position on the same side is under water when the close is executed, the close can be paid
+  short; the remainder is credited to those who stay on the side. Liquidating the position under
+  water first avoids it. Pinned in the same file.
+- **A close that is due beats a removal.** A liquidation aimed at a position whose own close is
+  among the next two due requests reverts, and the position leaves by its close.
+- **No way out before the notice, liquidation included.** A position is exposed for at least one
+  notice after it becomes active, and two notices pass between a request to open and the earliest
+  close. A position below maintenance is given notice, not removed, and rides the move for a
+  notice like any other. Only below the close-out margin, 25% of notional, is a position removed
+  at once; a short at the minimum reaches it after losing its whole entry notional.
+- **A collapse of hashrate still lets a prepared pair in mid-move.** A long and a short held by
+  one owner are flat until the short is removed at its close-out margin, where the index has
+  doubled from the level at which that leg held only its initial margin. If hashrate falls by
+  more than about a third within hours, that happens while difficulty is still catching up, and
+  the pair is a long for the rest: up to 26% of a leg's notional when hashrate halves and 51%
+  when it falls by 60%, taken from what the longs who were there would have gained and not from anyone's margin
+  (mechanism.md, section 5). Holding the pair costs four bounties and the use of its margin.
+- **A position left under water is charged to whoever is on its side when it goes,** by size,
+  including positions that became active after the loss was made and whose requests were binding
+  before it. Once a side's pot is empty nobody is paid to remove its positions, and they stay
+  matched: they have nothing more to lose and can regain what the index gives back. Both need a
+  position to go unliquidated from 85% of notional to nothing. Whoever is about to join a side, or
+  is matched against it, has the reason to remove such a position, and can. Pinned in
+  `test/HashPerp.review.test.js`.
+- **The penalty for notice is paid only by an owner who lets someone else give it.** An owner
+  below maintenance who asks to close first pays the price of the request and no penalty, also in
+  the same block as a liquidator's call, which then reverts. The position leaves a notice later
+  either way, which is what the penalty is for; a liquidator's reward in that band is not certain.
+  Removal below close-out always pays.
+- **One block's index decides a liquidation.** A position within a 2048th or two of its
+  maintenance line can be put under it for one block by that block's producer, who collects the
+  penalty. The position is given notice, not removed.
+- **Views do not execute the queue.** While `dueRequests()` is not zero, `getMarket`,
+  `getFundingRate` and `previewPosition` describe the market before those requests are executed.
+- **The daily cycle of hashrate is public more than a notice ahead,** and a position timed to it
+  takes about 5% of its notional from the other positions on its side every day and a half (the
+  assumptions above). Pinned as open.
+- **Events public more than a notice ahead** are not in the index until they happen. Positions
+  requested before such an event are paid by whoever is still on the other side.
+- **A quiet market settles late.** Profit, loss and funding move when the contract is touched.
+  The first call after a long silence settles the whole move at once, and funding for the silence
+  is charged at the index it began with. A difficulty move that nobody accrued before an era
+  boundary is settled at the new era's reward, four fifths of what it would have been.
+- **A position has exposure only while matched;** exposure on the heavier side floats, and funding
+  is what the heavier side pays for it.
+- **Losses beyond a liquidated position's margin, and the bounty for removing it, are borne by the
+  rest of its own side,** including when the liquidator is the position's owner.
+- **Margin follows the current index.** A long that is not fully matched can fall below
+  maintenance as the index rises, without having lost anything. A position the index outran
+  during its notice becomes active below its requirement and can be liquidated at once.
+- **One account can fill a side, or both.** The open interest limit counts waiting positions, so
+  an account can take a side's whole allowance for the cost of locked margin and bounties. Holding
+  both sides at the limit is a flat position that pays no funding: it costs four bounties and the
+  use of three times one side's notional.
+- **The queue can be padded.** Requests ahead of yours must be executed first. Each costs its
+  sender a bounty paid to the executor and cannot fail or be reordered; a hundred execute in
+  under two million gas.
 - The index excludes fees and uncle rewards.
 - No partial close, no partial liquidation, no transfer of positions.
-- `getOpenPositions` enumerates all positions; a production interface needs an indexer.
+- `getPositions` and `getRequests` enumerate; a production interface needs an indexer.
+- Mordor's notice of 300 blocks is a functional-test setting and leaves most of a move to whoever
+  asks first.
 
 ## Gas
 
-Every state-changing call first brings the market forward to the current block, once per block.
-`eth_estimateGas` runs against the latest block, so when the contract was already touched there
-the estimate leaves that work out, and the transaction, mined a block later, needs more than was
-estimated. `test/HashPerp.gas.test.js` measures the difference for every function: about 45,000 gas in a
-running market, more the first time value moves between the sides of a new market (71,000 measured
-locally, 91,000 seen on Mordor), and the test fails above 130,000. Position count does not change
-it. A transaction that runs out this way costs its fee and moves nothing else.
+Every state-changing call first brings the market forward to the current block, once per block,
+and every call but `deposit` and `withdraw` then executes up to two due requests.
+`eth_estimateGas` runs against the latest block, so it can leave both out: the accrual when the
+contract was already touched in that block, the requests when they fall due a block later.
+`test/HashPerp.gas.test.js` measures what each adds:
 
-The dapp sets its own limit of `estimate × 1.2 + 150,000`. Anything else that sends transactions
-must do the same; see [Integrating](../README.md#integrating).
+- Accrual: 31,000 to 45,000 gas in a running market, 78,000 the first time value moves between the
+  sides of a new one (91,000 was seen on Mordor with v0.1.0). The test fails above 130,000.
+- A request: 49,000 gas to make a position active, 46,000 to close one, 13,000 for the close of a
+  position already liquidated, after refunds. Before refunds, which is what a gas limit has to
+  cover, the two dearest requests there are (the first position on each side of a new market,
+  executed by an account with no balance) need 202,000 together. The test fails above 110,000 a
+  request either way.
+- A queue of 100 due requests executes in 1.95 million gas, under 18,000 a request once the
+  storage they share is warm. ETC's block gas limit is 8 million.
+
+Position count and queue length change none of these. A transaction that runs out of gas costs its
+fee and moves nothing else.
+
+The dapp sets its own limit of `estimate × 1.2 + 150,000 + 110,000 × requests`, where `requests`
+is 2 for an ordinary call and `n` for `poke(n)`. Anything else that sends transactions must do the
+same; see [Integrating](../README.md#integrating).
 
 ## Before real funds
 
@@ -158,26 +350,32 @@ are not evidence that the mechanism is safe to put money behind, and they do not
 someone who did not write it. Before a deployment that holds funds of value:
 
 1. **An independent audit.** Everything here was written and checked by the same author.
-2. **A capped launch.** The contract has no owner and no pause. `maxOpenInterest` bounds each
+2. **An index that does not carry the hour of the day.** A month of headers confirms the model
+   of the rule and shows a daily cycle of 5.6% in difficulty that a timed position collects (see
+   the assumptions above). This version does not answer it. A longer sample is also needed
+   before the correlation a notice leaves can be called zero.
+3. **A capped launch.** The contract has no owner and no pause. `maxOpenInterest` bounds each
    side's open interest for the life of a deployment; the draft value for ETC is a placeholder to
    be set against what a first deployment should be allowed to hold. Raising it is a new
    deployment at a new address.
-3. **A keeper.** Someone must call `poke()` regularly and liquidate; see the trust assumptions.
-4. **The open findings below, fixed or accepted.** They are properties of the design, not defects
-   in the code. H-1 in particular should be settled before a deployment that holds value.
+4. **An executor.** Someone must run `poke(n)` when requests fall due, give notice for positions
+   below maintenance and remove those below close-out; the bounties pay for all three, but only if
+   somebody is there to collect them. Removal is the one that cannot wait: a position at its
+   close-out margin covers a further rise of a fifth in the index and no more.
+5. **The open items above, accepted.** They are properties of the design, not defects in the code.
 
 ## Reviews
 
-Four adversarial reviews have been run, one of v0.1.0 and three of v0.2.0 as it changed, each by a
-reviewer that had no part in writing the code and each with a runnable proof of concept for every
-finding. All were commissioned by the author with the author's tooling. None replaces a
-third-party audit.
+Adversarial reviews have been run of every version: one of v0.1.0, three of v0.2.0 as it changed
+and those of v0.3.0 below, each by a reviewer that had no part in writing the code and each with a
+runnable proof of concept for every finding. All were commissioned by the author with the author's
+tooling. None replaces a third-party audit.
 
 None found a defect in arithmetic, accounting, access control or re-entrancy: no way to make the
 contract insolvent, to strand funds or to take principal. Each found weaknesses in the mechanism,
 and each fix was the next review's subject. `test/HashPerp.review.test.js` replays the attacks
 that have been fixed, at the parameters in `scripts/deploy/params/etc.json`, and requires that
-they no longer pay; it also pins one that is open.
+they no longer pay; it also pins those that are open.
 
 ### Review of v0.1.0
 
@@ -274,6 +472,51 @@ After three reviews the contract has no known way to lose, strand or misdirect p
 open is who ends up with fees and with moves the index has not yet made: H-1, the second review's
 M-2 and this M-1. None is closed by a parameter. They are the reason this version is for a test
 network with capped open interest, and the agenda for the next one.
+
+### Reviews of v0.3.0
+
+v0.3.0 does not repair what the reviews of v0.2.0 left open. It removes what they attacked: there
+is no average to lag (the second review's M-2), no fee for anyone to be paid (the third review's
+M-1), and a trade asked for on a public trend is executed a notice later (H-1; replayed, the
+attacker ends 0.15% of notional behind where v0.2.0 left it 18.4% ahead).
+
+Two reviewers then took v0.3.0 as first written, one as a trader, miner and keeper looking for
+value, one reading the code for states it should not reach. The second found no way to break the
+solvency identity, the position list or the queue, to strand a wei, or to make `poke`, `withdraw`,
+a due close or a liquidation revert, at sizes near 1e30, margins near 2^128, funding of 100% a
+block, any difficulty and gaps of a billion blocks. The first found the mechanism's remaining gap.
+
+| #   | Finding                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Since                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| M-1 | **Liquidation was an exit without notice that an owner controls.** A long and a short of equal size are no position; the short, brought next to its maintenance line by removing margin while the index was low, was liquidated by its owner as hashrate fell, and the pair was a long for the rest of the move: 11.5% of a leg's notional on a 20% fall of hashrate (6.4% when a keeper took the penalty), and 31.5% on a halving with no preparation at all. The longs who were there lost half their gain. | **Fixed for falls of hashrate up to about a third; open beyond.** A liquidation below maintenance gives notice and removes nothing; a position is removed at once only below a close-out margin of 25% (mechanism.md, section 5). Replayed: −0.002% and −5.1% for the prepared pair on a 20% fall; −0.12%, −0.05% and −0.003% for the unprepared pair on falls of 50%, 40% and 30%. A prepared pair is still closed out mid-move when the index doubles from where its short leg was set: up to +9.9% of a leg's notional on a 40% fall and +26.3% on a halving, out of the other longs' gain. Pinned. |
+| M-2 | **A miner can move the index its own close settles at** by pausing hashrate for the last blocks of the notice: 8.2% for 30% of hashrate over 300 blocks, at the cost of about 123 block rewards.                                                                                                                                                                                                                                                                                                              | Open, and not closable in code short of settling on an average. Bounded by `maxOpenInterest`; see the trust assumptions.                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| L-1 | **A side emptied or left in deficit charges whoever joins it.** A position left under water is charged by size to the positions on its side when it goes, the bounty with it, including one that became active after the loss; and once the pot is empty nobody is paid to remove it.                                                                                                                                                                                                                         | Open; needs a position unliquidated from 85% of notional to nothing. Pinned, and the comment that said otherwise corrected.                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| L-2 | **One block's difficulty decides a liquidation.** A producer's timestamp is worth a 2048th or two in its own block, enough to put a position that close to its line under it.                                                                                                                                                                                                                                                                                                                                 | Open. It now costs the position a penalty and a notice, not its place.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| L-3 | **Both sides of the limit can be held flat** for four bounties, with no exposure and no funding, for as long as the owner likes.                                                                                                                                                                                                                                                                                                                                                                              | Open; see the known limitations.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| I-1 | Views bring accrual forward but not the queue.                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Documented on the views and in the README.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| I-2 | The constructor accepts parameters that make a dead or unsafe market: a limit below the dust floor, no bounties, a penalty equal to maintenance.                                                                                                                                                                                                                                                                                                                                                              | The deployment script refuses them; the constructor checks arithmetic only, and says so.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+
+Ideas the first reviewer tried that did not pay: stuffing the queue to delay a close (a request
+costs more gas to make than to execute, and pays its executor); farming or starving bounties;
+the era boundary; making a binding request a no-op; liquidating oneself above maintenance; wash
+size to farm or flip funding; sandwiching an activation or a close; choosing the accrual sample;
+rounding and dust.
+
+### Review of the liquidation rule
+
+The fix for M-1 was written after those two reviews, so a third reviewer took it alone: the
+accounting of a notice, liveness of the queue behind it, and whether it leaves any cheaper way
+out. Nothing above low. The solvency identity and each pot against its positions held through a
+notice with equity above the pot, with the pot nearly empty, on a partly exposed position with
+funding owed and across an era boundary; a due close of a position given notice cannot revert;
+the views agree with the call.
+
+| #   | Finding                                                                                                                                                                                                                                                                                                                                                                                           | Since                                                                                                                                                                                                                                                                                                                                                                    |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| L-1 | **A notice could itself put a position below its close-out margin.** The penalty and the price of the request were taken without regard to where that left the position. One within the penalty of the line could be given notice and removed in the same block: two penalties for a liquidator, and for an owner with a second account a way out on the day from 30% of notional instead of 25%. | **Fixed.** The bounty for a notice is at most what the position holds above its close-out margin after paying for its request; a position that cannot pay for the request and stay at the margin is removed, and one that is closing is removed only below the margin itself. Replayed at four index levels in `test/HashPerp.review.test.js`.                           |
+| L-2 | **The figures given for the pair assumed a keeper took the penalty for the notice.** The owner's second account can give it, or the owner can ask to close the leg before it reaches maintenance.                                                                                                                                                                                                 | The figures above and in mechanism.md are now the pair at its best. The limit is the same in kind.                                                                                                                                                                                                                                                                       |
+| I-1 | The suite that checks that nothing changes within the notice never liquidates; the differential run reached few notices and none that paid less than the penalty; the model mirrors the contract's liquidation line for line; the fuzzing handler tolerated L-1; one boundary test depended on the order of the files.                                                                            | The differential run now aims at positions between their margins and fails if no notice pays less than the penalty; the fuzzing handler requires a position to be at or above its close-out margin and not liquidatable after a notice; unit tests cover the bounty at, above and below each limit from the rule as written; the boundary test reads the era it runs in. |
+| I-2 | In the last block of an era a position can be given notice that would be above maintenance one block later, when notional steps down by a fifth and its equity does not.                                                                                                                                                                                                                          | Open. The era's block is known years ahead; a position near its line then should add margin or ask to close.                                                                                                                                                                                                                                                             |
 
 ## Reporting
 

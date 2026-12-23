@@ -4,7 +4,11 @@ import { formatCoin, formatPercent, formatSize } from "../lib/format";
 import { WAD, max, min, sideScale } from "../lib/perp";
 import { Card, Row } from "./ui";
 
-/** The mechanism in one card: how much of each side is matched, and so how much carries exposure. */
+/**
+ * The mechanism in one card: how much of each side is matched, and so how much carries exposure.
+ * Open interest counts open positions only; what has been requested and is waiting out its notice
+ * is shown beside it.
+ */
 export function OpenInterest({ data }: { data: AppData }) {
   const { market, unit } = data;
   if (!market) return null;
@@ -16,13 +20,20 @@ export function OpenInterest({ data }: { data: AppData }) {
   const longScale = sideScale(long, short);
   const shortScale = sideScale(short, long);
 
+  const longPending = market.longPending;
+  const shortPending = market.shortPending;
+  const waiting =
+    longPending + shortPending === 0n
+      ? ""
+      : ` Waiting out their notice, and not yet counted: ${formatSize(longPending)} ${unit} long and ${formatSize(shortPending)} ${unit} short.`;
+
   let summary: string;
   if (long === 0n && short === 0n) {
-    summary = "No positions are open. The first position carries no exposure until someone takes the other side.";
+    summary = waiting === "" ? "No positions are open. The first position carries no exposure until someone takes the other side." : "No positions are open yet.";
   } else if (short === 0n) {
-    summary = "No shorts are open, so longs carry no index exposure and no funding moves. A short opened now is fully matched.";
+    summary = "No shorts are open, so longs carry no index exposure and no funding moves. A short would be fully matched.";
   } else if (long === 0n) {
-    summary = "No longs are open, so shorts carry no index exposure and no funding moves. A long opened now is fully matched.";
+    summary = "No longs are open, so shorts carry no index exposure and no funding moves. A long would be fully matched.";
   } else if (long === short) {
     summary = "Both sides are fully matched. Every unit carries full index exposure and no funding is due.";
   } else if (long > short) {
@@ -30,6 +41,7 @@ export function OpenInterest({ data }: { data: AppData }) {
   } else {
     summary = `Shorts are the heavier side and are scaled to ${formatPercent(shortScale, 1)}: each short unit carries that share of the index move and pays funding on that share. Longs are fully matched and receive it.`;
   }
+  summary += waiting;
 
   return (
     <Card title="Open interest and matching">
@@ -43,6 +55,9 @@ export function OpenInterest({ data }: { data: AppData }) {
       <dl className="mt-3 grid gap-1 font-mono text-sm">
         <Row k="Matched" v={`${formatSize(matched)} ${unit}`} />
         <Row k="Skew" v={formatPercent(market.skew, 1, true)} />
+        <Row k="Long waiting to open" v={<span data-testid="long-pending">{`${formatSize(longPending)} ${unit}`}</span>} />
+        <Row k="Short waiting to open" v={<span data-testid="short-pending">{`${formatSize(shortPending)} ${unit}`}</span>} />
+        <Row k="Margin waiting to open" v={`${formatCoin(market.pendingMargin)} ${symbol}`} />
         <Row k="Long pot" v={`${formatCoin(market.longPot)} ${symbol}`} />
         <Row k="Short pot" v={`${formatCoin(market.shortPot)} ${symbol}`} />
       </dl>

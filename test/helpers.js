@@ -7,25 +7,22 @@ const UNIT = WAD; // one hashrate unit of size
 const DEFAULT_DIFFICULTY = 2_000_000_000_000_000n;
 const MAX_UINT = ethers.MaxUint256;
 
-/** Mainnet-shaped parameters with a one-block average, so the index follows difficulty exactly. */
+/** Mainnet-shaped parameters with a short notice and no bounty, so that tests see round numbers. */
 const BASE_PARAMS = Object.freeze({
   eraLength: 5_000_000n,
   unitHashrate: 10n ** 9n,
-  emaWindowBlocks: 1n,
-  // No cap on what one sample stands for by default, so that a test can let the average settle
-  // with one call.
-  emaSampleCapBlocks: 2n ** 32n,
+  noticeBlocks: 5n,
   fundingIntervalBlocks: 100n,
   initialMarginRatio: (WAD * 150n) / 100n,
   maintenanceMarginRatio: (WAD * 85n) / 100n,
+  closeoutMarginRatio: WAD / 4n,
   liquidationPenaltyRatio: (WAD * 5n) / 100n,
   premiumScale: WAD / 10n,
   fundingK: WAD / 8n,
   fundingCap: WAD / 100n,
   minNotional: 10n ** 15n,
-  // No fee by default, so that tests of everything else see round numbers.
-  feeRatio: 0n,
   maxOpenInterest: 10n ** 30n,
+  executionBounty: 0n,
 });
 
 function params(overrides = {}) {
@@ -95,54 +92,66 @@ function penaltyOf(size, index, p) {
   return (((size * index) / WAD) * p.liquidationPenaltyRatio) / WAD;
 }
 
-/** The flat part of the fee on `size` units of exposure at `index`. */
-function entryFee(size, index, p) {
-  return mulDivUp(notionalOf(size, index), p.feeRatio, WAD);
+/** The events of one name in a receipt, parsed. */
+function eventsOf(perp, receipt, name) {
+  return receipt.logs.map((l) => perp.interface.parseLog(l)).filter((l) => l && l.name === name);
 }
 
-/** (1 - 1/window)^n at 18 decimals, as the contract computes it. */
-function decay(n, window) {
-  let base = WAD - WAD / window;
-  let result = WAD;
-  while (n !== 0n && result !== 0n) {
-    if (n & 1n) result = (result * base) / WAD;
-    base = (base * base) / WAD;
-    n >>= 1n;
-  }
-  return result;
-}
-
-/** The average after `elapsed` blocks at `difficulty`. */
-function nextEma(ema, difficulty, elapsed, window) {
-  if (difficulty === 0n) return ema;
-  const weight = WAD - decay(elapsed, window);
-  return difficulty >= ema ? ema + ((difficulty - ema) * weight) / WAD : ema - ((ema - difficulty) * weight) / WAD;
-}
-
-/** Opens a position, paying its margin and its entry fee in msg.value. */
-async function open(perp, signer, isLong, size, { margin } = {}) {
-  // The transaction is mined one block ahead, so price the margin generously and let the
-  // remainder stay in the margin balance.
+/** Requests a position, paying its margin and the execution bounty in msg.value. */
+async function request(perp, signer, isLong, size, { margin } = {}) {
+  // The transaction is mined one block ahead. Difficulty only changes when a test sets it, so the
+  // index it will see is the one a view shows now.
   const index = await perp.getIndex();
   const p = await paramsOf(perp);
-  const locked = margin ?? initialMargin(size, index, p) + 10n ** 12n;
-  // The fee is quoted a block early and can move with the average, so allow a little more. What
-  // is not charged stays in the margin balance.
-  const [toLongs, toShorts] = await perp.previewEntryFee(isLong, size);
-  const value = locked + ((toLongs + toShorts) * 51n) / 50n;
-  const tx = await perp.connect(signer).openPosition(isLong, size, locked, 0n, MAX_UINT, MAX_UINT, { value });
+  const locked = margin ?? initialMargin(size, index, p);
+  const tx = await perp.connect(signer).requestOpen(isLong, size, locked, { value: locked + p.executionBounty });
   const receipt = await tx.wait();
-  const event = receipt.logs.map((l) => perp.interface.parseLog(l)).find((l) => l && l.name === "PositionOpened");
-  return {
-    id: event.args.id,
-    margin: locked,
-    index: event.args.index,
-    notional: event.args.entryNotional,
-    fee: event.args.feeToLongs + event.args.feeToShorts,
-    feeToLongs: event.args.feeToLongs,
-    feeToShorts: event.args.feeToShorts,
-    receipt,
-  };
+  const [event] = eventsOf(perp, receipt, "PositionRequested");
+  return { id: event.args.id, margin: locked, activeFromBlock: event.args.activeFromBlock, receipt };
+}
+
+/** Mines up to the block before the one the oldest request falls due in, so the next call executes it. */
+async function mineToDue(perp) {
+  const market = await perp.getMarket();
+  if (market.queuedRequests === 0n) return;
+  const latest = BigInt(await ethers.provider.getBlockNumber());
+  const blocks = market.nextExecutableFromBlock - 1n - latest;
+  if (blocks > 0n) await mine(blocks);
+}
+
+/** Waits out the notice of every queued request and executes them all. */
+async function settleQueue(perp, executor) {
+  let receipt = null;
+  for (;;) {
+    const queued = await perp.queuedRequests();
+    if (queued === 0n) return receipt;
+    const requests = await perp.getRequests(queued - 1n, 1n);
+    const latest = BigInt(await ethers.provider.getBlockNumber());
+    const blocks = requests[0].executableFromBlock - 1n - latest;
+    if (blocks > 0n) await mine(blocks);
+    const caller = executor ?? (await ethers.getSigners())[19];
+    receipt = await (await perp.connect(caller).poke(queued)).wait();
+  }
+}
+
+/**
+ * Requests a position and waits out its notice, so that it is active when this returns. Every
+ * other queued request is executed on the way.
+ */
+async function open(perp, signer, isLong, size, options = {}) {
+  const requested = await request(perp, signer, isLong, size, options);
+  const receipt = await settleQueue(perp, options.executor);
+  const event = eventsOf(perp, receipt, "PositionOpened").find((e) => e.args.id === requested.id);
+  return { ...requested, index: event.args.index, receipt };
+}
+
+/** Requests the close of a position and waits out its notice. Returns what the close paid. */
+async function close(perp, signer, id, options = {}) {
+  const p = await paramsOf(perp);
+  await (await perp.connect(signer).requestClose(id, { value: p.executionBounty })).wait();
+  const receipt = await settleQueue(perp, options.executor);
+  const event = eventsOf(perp, receipt, "PositionClosed").find((e) => e.args.id === id);
+  return { paid: event.args.paid, equity: event.args.equity, index: event.args.index, receipt };
 }
 
 async function paramsOf(perp) {
@@ -150,18 +159,18 @@ async function paramsOf(perp) {
   return {
     eraLength: p.eraLength,
     unitHashrate: p.unitHashrate,
-    emaWindowBlocks: p.emaWindowBlocks,
-    emaSampleCapBlocks: p.emaSampleCapBlocks,
+    noticeBlocks: p.noticeBlocks,
     fundingIntervalBlocks: p.fundingIntervalBlocks,
     initialMarginRatio: p.initialMarginRatio,
     maintenanceMarginRatio: p.maintenanceMarginRatio,
+    closeoutMarginRatio: p.closeoutMarginRatio,
     liquidationPenaltyRatio: p.liquidationPenaltyRatio,
     premiumScale: p.premiumScale,
     fundingK: p.fundingK,
     fundingCap: p.fundingCap,
     minNotional: p.minNotional,
-    feeRatio: p.feeRatio,
     maxOpenInterest: p.maxOpenInterest,
+    executionBounty: p.executionBounty,
   };
 }
 
@@ -189,10 +198,12 @@ module.exports = {
   initialMargin,
   maintenanceMargin,
   penaltyOf,
-  entryFee,
-  decay,
-  nextEma,
+  eventsOf,
+  request,
+  mineToDue,
+  settleQueue,
   open,
+  close,
   paramsOf,
   balanceOf,
   mine,

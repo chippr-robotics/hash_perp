@@ -1,16 +1,16 @@
 {
   "eraLength": "2000000",
   "unitHashrate": "1000",
-  "emaWindowBlocks": "270",
-  "emaSampleCapBlocks": "32",
+  "noticeBlocks": "300",
   "fundingIntervalBlocks": "6600",
   "initialMarginRatio": "1500000000000000000",
   "maintenanceMarginRatio": "850000000000000000",
+  "closeoutMarginRatio": "250000000000000000",
   "liquidationPenaltyRatio": "50000000000000000",
   "premiumScale": "100000000000000000",
   "fundingK": "125000000000000000",
   "fundingCap": "10000000000000000",
-  "minNotional": "10000000000000000",
-  "feeRatio": "5000000000000000",
-  "maxOpenInterest": "1000000000000000000000"
+  "minNotional": "20000000000000000",
+  "maxOpenInterest": "1000000000000000000000",
+  "executionBounty": "2000000000000000"
 }

@@ -3,19 +3,29 @@ const hre = require("hardhat");
 
 const { ethers, network } = hre;
 const { loadFixture, mine, takeSnapshot } = require("@nomicfoundation/hardhat-network-helpers");
-const { WAD, MAX_UINT, UNIT, DEFAULT_DIFFICULTY, deployPerp, open } = require("./helpers");
+const { WAD, UNIT, DEFAULT_DIFFICULTY, deployPerp, open, request, settleQueue } = require("./helpers");
 
 const ETHER = WAD;
+const BOUNTY = 2n * 10n ** 15n;
 
-// A gas estimate is made against the latest block. If someone already touched the contract in
-// that block the estimate skips accrual, and the transaction, mined a block later, does not. A
-// caller has to add the difference to its gas limit. These tests measure that difference and pin
-// the bound the dapp's reserve has to cover (ACCRUAL_GAS_RESERVE in frontend/src/lib/gas.ts).
+// A gas estimate is made against the latest block, and the transaction is mined in a later one.
+// Two things can make the transaction do work the estimate did not see, and a caller has to add
+// both to its gas limit. These tests measure them and pin the bounds the dapp's reserve has to
+// cover (frontend/src/lib/gas.ts).
 //
-// Accrual writes seven storage slots. In a market that has already moved they are all non-zero and
-// it costs about 45,000 gas. The first transfer of a new market, and any transfer into an empty pot,
-// turns zero slots into non-zero ones at 20,000 gas more each: four at worst.
+// Accrual. If someone already touched the contract in the block the estimate ran against, the
+// estimate skips accrual and the transaction does not. Accrual writes seven storage slots. In a
+// market that has already moved they are all non-zero and it costs about 45,000 gas. The first
+// transfer of a new market, and any transfer into an empty pot, turns zero slots into non-zero
+// ones at 20,000 gas more each: four at worst.
 const ACCRUAL_GAS_BOUND = 130_000n;
+// Requests. Every call that touches the market first executes up to two requests that are due,
+// and a request can fall due between the estimate and the block the transaction is mined in.
+// Making a position active writes the position, its side and the caller's balance; a close also
+// removes the position from the list. The bound also covers what a gas limit must allow before
+// refunds, which is more than is finally charged. REQUEST_GAS_RESERVE in the dapp is this figure.
+const REQUEST_GAS_BOUND = 110_000n;
+const REQUESTS_PER_CALL = 2n;
 
 describe("HashPerp gas", function () {
   before(function () {
@@ -25,14 +35,14 @@ describe("HashPerp gas", function () {
 
   async function market() {
     const [, alice, bob, carol, keeper] = await ethers.getSigners();
-    // Production-shaped smoothing and funding, so accrual does its full work.
-    const perp = await deployPerp({ emaWindowBlocks: 270n, fundingIntervalBlocks: 270n });
+    // Production-shaped funding and bounty, so accrual and the queue do their full work.
+    const perp = await deployPerp({ fundingIntervalBlocks: 6600n, noticeBlocks: 20n, executionBounty: BOUNTY });
     for (const who of [alice, bob, carol, keeper]) await perp.connect(who).deposit({ value: 1_000n * ETHER });
     // The index starts at 216 coin per unit. Both sides are well collateralised.
-    const long = await open(perp, alice, true, (3n * UNIT) / 10n, { margin: 200n * ETHER });
-    const short = await open(perp, bob, false, (2n * UNIT) / 10n, { margin: 200n * ETHER });
+    const long = await open(perp, alice, true, (3n * UNIT) / 10n, { margin: 200n * ETHER, executor: keeper });
+    const short = await open(perp, bob, false, (2n * UNIT) / 10n, { margin: 200n * ETHER, executor: keeper });
     // A thin short at the minimum margin, which the index rise below makes liquidatable.
-    const thin = await open(perp, carol, false, UNIT / 10n);
+    const thin = await open(perp, carol, false, UNIT / 10n, { executor: keeper });
     return { perp, alice, bob, carol, keeper, long, short, thin };
   }
 
@@ -44,7 +54,7 @@ describe("HashPerp gas", function () {
 
     await network.provider.send("evm_setAutomine", [false]);
     try {
-      const poke = await perp.connect(keeper).poke({ gasLimit: 500_000 });
+      const poke = await perp.connect(keeper).poke(0, { gasLimit: 500_000 });
       const tx = await call({ gasLimit: 800_000 });
       await network.provider.send("evm_mine");
       const [pokeReceipt, second] = await Promise.all([poke.wait(), tx.wait()]);
@@ -58,23 +68,21 @@ describe("HashPerp gas", function () {
 
   it("bounds what accrual adds to every state-changing call", async function () {
     const { perp, alice, bob, carol, keeper, long, thin } = await loadFixture(market);
-    // The index rises 40% over the smoothing window: profit, loss and funding all move, and the
-    // thin short falls below maintenance.
+    // The index rises 40%: profit, loss and funding all move, and the thin short falls below
+    // maintenance.
     await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 140n);
     await mine(2_000);
     const index = await perp.getIndex();
 
     const calls = {
-      poke: (o = {}) => perp.connect(carol).poke(o),
+      poke: (o = {}) => perp.connect(carol).poke(5, o),
       deposit: (o = {}) => perp.connect(alice).deposit({ value: ETHER, ...o }),
       withdraw: (o = {}) => perp.connect(alice).withdraw(ETHER, o),
-      openPosition: (o = {}) =>
-        perp
-          .connect(bob)
-          .openPosition(true, UNIT / 10n, (index * 2n) / 10n, 0, MAX_UINT, MAX_UINT, { value: ETHER, ...o }),
+      requestOpen: (o = {}) =>
+        perp.connect(bob).requestOpen(true, UNIT / 10n, (index * 2n) / 10n, { value: ETHER, ...o }),
       addMargin: (o = {}) => perp.connect(alice).addMargin(long.id, ETHER, { value: ETHER, ...o }),
       removeMargin: (o = {}) => perp.connect(alice).removeMargin(long.id, ETHER, o),
-      closePosition: (o = {}) => perp.connect(alice).closePosition(long.id, 0, o),
+      requestClose: (o = {}) => perp.connect(alice).requestClose(long.id, o),
       liquidate: (o = {}) => perp.connect(alice).liquidate(thin.id, o),
     };
 
@@ -98,10 +106,10 @@ describe("HashPerp gas", function () {
 
   it("bounds the first accrual of a new market, which initialises the accumulators", async function () {
     const [, alice, bob, , keeper] = await ethers.getSigners();
-    const perp = await deployPerp({ emaWindowBlocks: 270n, fundingIntervalBlocks: 270n });
+    const perp = await deployPerp({ fundingIntervalBlocks: 6600n, executionBounty: BOUNTY });
     for (const who of [alice, bob, keeper]) await perp.connect(who).deposit({ value: 1_000n * ETHER });
-    await open(perp, alice, true, (3n * UNIT) / 10n, { margin: 200n * ETHER });
-    await open(perp, bob, false, (2n * UNIT) / 10n, { margin: 200n * ETHER });
+    await open(perp, alice, true, (3n * UNIT) / 10n, { margin: 200n * ETHER, executor: keeper });
+    await open(perp, bob, false, (2n * UNIT) / 10n, { margin: 200n * ETHER, executor: keeper });
     expect((await perp.longSide()).acc).to.equal(0n);
     expect((await perp.shortSide()).acc).to.equal(0n);
     await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 101n);
@@ -109,27 +117,152 @@ describe("HashPerp gas", function () {
 
     const index = await perp.getIndex();
     const call = (o = {}) =>
-      perp
-        .connect(bob)
-        .openPosition(true, UNIT / 10n, (index * 2n) / 10n, 0, MAX_UINT, MAX_UINT, { value: ETHER, ...o });
+      perp.connect(bob).requestOpen(true, UNIT / 10n, (index * 2n) / 10n, { value: ETHER, ...o });
     const { withAccrual, withoutAccrual } = await measure(perp, keeper, call);
     const added = withAccrual - withoutAccrual;
-    if (process.env.REPORT_GAS) console.log(`      first accrual adds ${added} gas to openPosition (${withAccrual})`);
+    if (process.env.REPORT_GAS) console.log(`      first accrual adds ${added} gas to requestOpen (${withAccrual})`);
     // More than the steady state, which is why a percentage margin alone is not enough.
     expect(added).to.be.gt(60_000n);
     expect(added).to.be.lte(ACCRUAL_GAS_BOUND);
   });
 
-  it("keeps accrual's cost independent of the number of open positions", async function () {
-    const { perp, alice, bob, keeper } = await loadFixture(market);
-    const before = (await (await perp.connect(keeper).poke()).wait()).gasUsed;
-    for (let i = 0; i < 30; i++) {
-      await open(perp, i % 2 ? alice : bob, i % 2 === 0, UNIT / 100n);
+  // Three kinds of request: a position made active, a position closed, and the close of a
+  // position that was liquidated while it waited.
+  const kinds = {
+    async activation({ perp, carol }) {
+      for (let i = 0; i < 2; i++) await request(perp, carol, i === 0, UNIT / 10n);
+    },
+    async close({ perp, alice, bob, long, short }) {
+      await perp.connect(alice).requestClose(long.id);
+      await perp.connect(bob).requestClose(short.id);
+    },
+    async "close of a liquidated position"({ perp, alice, bob, carol, keeper, long, short, thin }) {
+      const second = await open(perp, carol, false, UNIT / 10n, { executor: keeper });
+      await perp.connect(carol).requestClose(thin.id);
+      await perp.connect(carol).requestClose(second.id);
+      // A closing position is removed only below its close-out margin. Shorts are the heavier
+      // side here and carry three quarters of the move each, so it takes a large one.
+      await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 250n);
+      await perp.connect(keeper).liquidate(thin.id);
+      await perp.connect(keeper).liquidate(second.id);
+      // Keep the fixture's own positions out of the way of the measured call.
+      expect((await perp.getPosition(long.id)).active && (await perp.getPosition(short.id)).active).to.equal(true);
+      expect(alice.address).to.not.equal(bob.address);
+    },
+  };
+
+  for (const [kind, prepare] of Object.entries(kinds)) {
+    it(`bounds what executing a request adds to a call: ${kind}`, async function () {
+      const f = await loadFixture(market);
+      const { perp, keeper } = f;
+      await prepare(f);
+      await mine(30);
+      expect(await perp.queuedRequests()).to.equal(REQUESTS_PER_CALL);
+      // A call that does nothing to the market but touch it, by an account whose balance slot
+      // is already in use, as an executor's usually is.
+      const call = () => perp.connect(keeper).poke(REQUESTS_PER_CALL);
+
+      const snapshot = await takeSnapshot();
+      const receipt = await (await call()).wait();
+      expect(await perp.queuedRequests()).to.equal(0n);
+      const withRequests = receipt.gasUsed;
+      await snapshot.restore();
+
+      // The same call in the same block with nothing to execute.
+      const idle = (await (await perp.connect(keeper).poke(0)).wait()).gasUsed;
+      await snapshot.restore();
+      const each = (withRequests - idle) / REQUESTS_PER_CALL;
+      if (process.env.REPORT_GAS) console.log(`      ${kind}: ${each} gas a request`);
+      expect(each, "a request costs gas").to.be.gt(0n);
+      expect(each, "within the bound").to.be.lte(REQUEST_GAS_BOUND);
+    });
+  }
+
+  it("bounds a call that both accrues and executes two requests", async function () {
+    const { perp, alice, carol, keeper, long } = await loadFixture(market);
+    for (let i = 0; i < 2; i++) await request(perp, carol, i === 0, UNIT / 10n);
+    await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 110n);
+    await mine(30);
+    const snapshot = await takeSnapshot();
+    const busy = (await (await perp.connect(alice).addMargin(long.id, ETHER)).wait()).gasUsed;
+    await snapshot.restore();
+
+    // The same call when another has accrued and emptied the queue earlier in its block: what
+    // a gas estimate can see at best.
+    await network.provider.send("evm_setAutomine", [false]);
+    let quiet;
+    try {
+      await perp.connect(keeper).poke(5, { gasLimit: 800_000 });
+      const tx = await perp.connect(alice).addMargin(long.id, ETHER, { gasLimit: 800_000 });
+      await network.provider.send("evm_mine");
+      quiet = (await tx.wait()).gasUsed;
+    } finally {
+      await network.provider.send("evm_setAutomine", [true]);
     }
+    const added = busy - quiet;
+    if (process.env.REPORT_GAS) console.log(`      accrual and two requests add ${added} gas to addMargin (${busy})`);
+    expect(added).to.be.gt(0n);
+    expect(added).to.be.lte(ACCRUAL_GAS_BOUND + REQUESTS_PER_CALL * REQUEST_GAS_BOUND);
+    expect(busy).to.be.lt(600_000n);
+  });
+
+  it("bounds the gas limit two requests need at their dearest, before refunds", async function () {
+    // The dearest requests there are: the first position on each side of a new market, executed
+    // by an account that has never held a balance. A gas limit has to cover what a call uses
+    // before refunds, which is what an estimate reports.
+    const [, alice, bob, , , stranger] = await ethers.getSigners();
+    const perp = await deployPerp({ fundingIntervalBlocks: 6600n, noticeBlocks: 20n, executionBounty: BOUNTY });
+    await request(perp, alice, true, UNIT / 10n);
+    await request(perp, bob, false, UNIT / 10n);
+    await mine(30);
+    expect(await perp.marginBalance(stranger.address)).to.equal(0n);
+    const snapshot = await takeSnapshot();
+    const busy = await perp.connect(stranger).poke.estimateGas(REQUESTS_PER_CALL);
+    const idle = await perp.connect(stranger).poke.estimateGas(0);
+    await snapshot.restore();
+    const added = busy - idle;
+    if (process.env.REPORT_GAS) console.log(`      two first requests need ${added} gas of limit (${busy})`);
+    expect(added).to.be.gt(0n);
+    expect(added).to.be.lte(REQUESTS_PER_CALL * REQUEST_GAS_BOUND);
+  });
+
+  it("executes a long queue at a steady cost a request, a hundred well inside a block", async function () {
+    const [, alice, bob, , keeper] = await ethers.getSigners();
+    // A notice longer than the queue, so that no request executes another on its way in.
+    const perp = await deployPerp({ fundingIntervalBlocks: 6600n, noticeBlocks: 200n, executionBounty: BOUNTY });
+    for (const who of [alice, bob, keeper]) await perp.connect(who).deposit({ value: 1_000n * ETHER });
+    for (let i = 0; i < 100; i++) await request(perp, i % 2 ? alice : bob, i % 2 === 0, UNIT / 100n);
+    await mine(200);
+    expect(await perp.dueRequests()).to.equal(100n);
+    const few = (await (await perp.connect(keeper).poke(10)).wait()).gasUsed;
+    expect(await perp.queuedRequests()).to.equal(90n);
+    const many = (await (await perp.connect(keeper).poke(90)).wait()).gasUsed;
+    expect(await perp.queuedRequests()).to.equal(0n);
+    if (process.env.REPORT_GAS) {
+      console.log(`      poke(10) ${few} gas, poke(90) ${many} gas, ${many / 90n} a request`);
+    }
+    expect(many / 90n).to.be.lte(REQUEST_GAS_BOUND);
+    expect(few / 10n).to.be.lte(REQUEST_GAS_BOUND + ACCRUAL_GAS_BOUND / 10n);
+    // ETC's block gas limit is 8,000,000.
+    expect(few + many).to.be.lt(8_000_000n);
+    // The bounty covers the gas at any price a transaction is likely to pay.
+    expect((BOUNTY * 90n) / many).to.be.gte(20n * 10n ** 9n);
+  });
+
+  it("keeps accrual's cost independent of the number of positions and of the queue", async function () {
+    const { perp, alice, bob, keeper } = await loadFixture(market);
+    const before = (await (await perp.connect(keeper).poke(0)).wait()).gasUsed;
+    for (let i = 0; i < 30; i++) {
+      await open(perp, i % 2 ? alice : bob, i % 2 === 0, UNIT / 100n, { executor: keeper });
+    }
+    for (let i = 0; i < 30; i++) await request(perp, i % 2 ? alice : bob, i % 2 === 0, UNIT / 100n);
     await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 103n);
-    await mine(50);
-    const after = (await (await perp.connect(keeper).poke()).wait()).gasUsed;
+    await mine(5);
+    const after = (await (await perp.connect(keeper).poke(0)).wait()).gasUsed;
+    // The later requests executed some of the earlier ones on their way; most are still queued.
+    expect(await perp.queuedRequests()).to.be.gte(20n);
     expect(after).to.be.lt(before + ACCRUAL_GAS_BOUND);
     expect(after).to.be.lt(150_000n);
+    await settleQueue(perp, keeper);
   });
 });

@@ -27,7 +27,7 @@ export function AccountCard({ data }: { data: AppData }) {
         <Row k="Margin balance" v={<span data-testid="margin-balance">{margin === undefined ? "—" : `${formatCoin(margin)} ${symbol}`}</span>} />
       </dl>
       <p className="mt-2 text-xs text-muted">
-        The margin balance is what you can withdraw or lock into positions. Closed positions and liquidation bounties are paid into it.
+        The margin balance is what you can withdraw or lock into positions. Closed positions, execution bounties and liquidation penalties you earn are paid into it.
       </p>
 
       <form
