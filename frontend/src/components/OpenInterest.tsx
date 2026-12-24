@@ -2,7 +2,7 @@ import { symbol } from "../config/chains";
 import type { AppData } from "../hooks/useAppData";
 import { formatCoin, formatPercent, formatSize } from "../lib/format";
 import { WAD, max, min, sideScale } from "../lib/perp";
-import { Card, Row } from "./ui";
+import { Card, Disclosure, Row } from "./ui";
 
 /**
  * The mechanism in one card: how much of each side is matched, and so how much carries exposure.
@@ -27,6 +27,20 @@ export function OpenInterest({ data }: { data: AppData }) {
       ? ""
       : ` Waiting out their notice, and not yet counted: ${formatSize(longPending)} ${unit} long and ${formatSize(shortPending)} ${unit} short.`;
 
+  // The state in a few words, for the line that stays in view; the sentence that explains it is folded below.
+  const state =
+    long === 0n && short === 0n
+      ? "no positions open"
+      : short === 0n
+        ? "no shorts open"
+        : long === 0n
+          ? "no longs open"
+          : long === short
+            ? "fully matched"
+            : long > short
+              ? `longs heavier, scaled to ${formatPercent(longScale, 1)}`
+              : `shorts heavier, scaled to ${formatPercent(shortScale, 1)}`;
+
   let summary: string;
   if (long === 0n && short === 0n) {
     summary = waiting === "" ? "No positions are open. The first position carries no exposure until someone takes the other side." : "No positions are open yet.";
@@ -49,18 +63,38 @@ export function OpenInterest({ data }: { data: AppData }) {
         <Bar label="Long" tone="jade" openInterest={long} matched={matched} widest={widest} scale={longScale} unit={unit} />
         <Bar label="Short" tone="copper" openInterest={short} matched={matched} widest={widest} scale={shortScale} unit={unit} />
       </div>
-      <p className="mt-3 text-sm text-muted" data-testid="oi-summary">
-        {summary}
-      </p>
       <dl className="mt-3 grid gap-1 font-mono text-sm">
-        <Row k="Matched" v={`${formatSize(matched)} ${unit}`} />
-        <Row k="Skew" v={formatPercent(market.skew, 1, true)} />
-        <Row k="Long waiting to open" v={<span data-testid="long-pending">{`${formatSize(longPending)} ${unit}`}</span>} />
-        <Row k="Short waiting to open" v={<span data-testid="short-pending">{`${formatSize(shortPending)} ${unit}`}</span>} />
-        <Row k="Margin waiting to open" v={`${formatCoin(market.pendingMargin)} ${symbol}`} />
-        <Row k="Long pot" v={`${formatCoin(market.longPot)} ${symbol}`} />
-        <Row k="Short pot" v={`${formatCoin(market.shortPot)} ${symbol}`} />
+        <Row k="Matched" v={`${formatSize(matched)} ${unit}`} info="The smaller of the two sides. Only matched size carries exposure to the index: the heavier side is scaled down to it." />
+        <Row
+          k="Skew"
+          v={formatPercent(market.skew, 1, true)}
+          info="How far the two sides are apart, as a share of both: positive when longs are heavier. It sets the mark and the funding the heavier side pays."
+        />
+        <Row
+          k="Long waiting to open"
+          v={<span data-testid="long-pending">{`${formatSize(longPending)} ${unit}`}</span>}
+          info="Long size that has been requested and is waiting out its notice. It is on neither side and carries no exposure until it opens."
+        />
+        <Row
+          k="Short waiting to open"
+          v={<span data-testid="short-pending">{`${formatSize(shortPending)} ${unit}`}</span>}
+          info="Short size that has been requested and is waiting out its notice. It is on neither side and carries no exposure until it opens."
+        />
+        <Row k="Margin waiting to open" v={`${formatCoin(market.pendingMargin)} ${symbol}`} info="The margin of positions that are waiting to open. It is held apart and joins its side's pot when the position opens." />
+        <Row
+          k="Long pot"
+          v={`${formatCoin(market.longPot)} ${symbol}`}
+          info="What the contract holds for all longs: their margin and what they have gained or lost. A long is paid out of it, and a loss a long cannot cover is charged to it."
+        />
+        <Row
+          k="Short pot"
+          v={`${formatCoin(market.shortPot)} ${symbol}`}
+          info="What the contract holds for all shorts: their margin and what they have gained or lost. A short is paid out of it, and a loss a short cannot cover is charged to it."
+        />
       </dl>
+      <Disclosure name="matching" title="What matching means now" summary={<span data-testid="oi-state">{state}</span>} className="mt-2">
+        <p data-testid="oi-summary">{summary}</p>
+      </Disclosure>
     </Card>
   );
 }

@@ -3,7 +3,7 @@ import { symbol } from "../config/chains";
 import type { AppData } from "../hooks/useAppData";
 import { useTx } from "../hooks/useTx";
 import { formatCoin, parseAmount } from "../lib/format";
-import { Button, Card, Field, Row } from "./ui";
+import { Button, Card, Disclosure, Field, Row } from "./ui";
 
 export function AccountCard({ data }: { data: AppData }) {
   const { send, busy } = useTx();
@@ -23,15 +23,21 @@ export function AccountCard({ data }: { data: AppData }) {
   return (
     <Card title="Margin account">
       <dl className="grid gap-1 font-mono text-sm">
-        <Row k="Wallet" v={wallet === undefined ? "—" : `${formatCoin(wallet)} ${symbol}`} />
-        <Row k="Margin balance" v={<span data-testid="margin-balance">{margin === undefined ? "—" : `${formatCoin(margin)} ${symbol}`}</span>} />
+        <Row k="Wallet" v={wallet === undefined ? "—" : `${formatCoin(wallet)} ${symbol}`} info={`What your wallet holds on this network. Deposits come from it, and it pays the gas of every transaction.`} />
+        <Row
+          k="Margin balance"
+          v={<span data-testid="margin-balance">{margin === undefined ? "—" : `${formatCoin(margin)} ${symbol}`}</span>}
+          info="What the contract holds for you and no position has locked. You can withdraw it or lock it into a position."
+        />
       </dl>
-      <p className="mt-2 text-xs text-muted">
-        The margin balance is what you can withdraw or lock into positions. Closed positions, and the execution bounties, reading bounties and liquidation penalties you earn, are paid into it.
-      </p>
+      <Disclosure name="margin-balance" title="What the margin balance is" className="mt-1">
+        <p className="text-xs" data-testid="margin-balance-note">
+          The margin balance is what you can withdraw or lock into positions. Closed positions, and the execution bounties, reading bounties and liquidation penalties you earn, are paid into it.
+        </p>
+      </Disclosure>
 
       <form
-        className="mt-4 flex items-end gap-2"
+        className="mt-2 flex items-end gap-2"
         onSubmit={(event) => {
           event.preventDefault();
           if (depositProblem || depositAmount === null) return;

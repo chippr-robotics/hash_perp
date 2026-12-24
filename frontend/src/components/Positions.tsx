@@ -21,9 +21,9 @@ import {
   type PositionStatus,
   windowBlocks,
 } from "../lib/perp";
-import { FundReadings, ReadingStrip, TakeReading, bucketNote, potNote, spareNote } from "./Readings";
+import { FundReadings, ReadingStrip, TakeReading, bucketNote, potRule, potState, spareNote } from "./Readings";
 import { describeLiquidation } from "./Ticket";
-import { Button, Card, Empty, Field, Mini, cn } from "./ui";
+import { Accordion, Button, Card, Disclosure, Empty, Fact, Field, InfoTip, Mini, cn } from "./ui";
 
 /** Equity over notional at the index now: the ratio the contract's margin rules are written in. */
 const ratioOf = (v: PositionView): bigint => (v.notional === 0n ? 0n : (v.equity * WAD) / v.notional);
@@ -61,6 +61,23 @@ function outcomeOf(view: PositionView, data: AppData): LiquidationOutcome | unde
 const linesText = (params: Params | undefined): string =>
   params ? `${formatPercent(params.maintenanceMarginRatio, 0)} / ${formatPercent(params.closeoutMarginRatio, 0)}` : "—";
 
+/** What each figure on a position is, for the icon beside it. */
+const TIPS = {
+  exposed: "The part of the position that is matched by the other side. Only this part gains and loses with the index and pays or receives funding.",
+  notional: "Size × index now. The margin lines are a share of it.",
+  margin: "What the position holds as margin: what was locked, plus what was added, less what was removed. Gains and losses are not in it until they are settled.",
+  marginPending: "What the position holds as margin. It is held apart until the position opens, and can be added to but not removed.",
+  equity: "Margin plus what the position has gained or lost at the index now. It is what the margin lines are measured on.",
+  ratio: "Equity as a share of notional at the index now. Below the first line anyone can give notice for the position, and below the second anyone can remove it.",
+  ratioPending: "Margin as a share of notional at the index now. It is what the position would open with if it opened at this index.",
+  lines: "The maintenance margin and the close-out margin, as shares of notional. Below maintenance anyone can give notice for the position. Below close-out anyone can remove it at once.",
+  maintenanceAt: "The index at which equity would equal the maintenance margin, with the exposure the position has now and no funding.",
+  closeoutAt: "The index at which equity would equal the close-out margin, with the exposure the position has now and no funding.",
+  funding: "What the position pays or receives each funding interval at the skew and index now. Positive is received.",
+  closeValue: "What your margin balance would be credited if the position closed at the index now. A close is executed a notice later, at the index of that block.",
+  opensFrom: "The first block the request can be executed in. The position opens in the first transaction that touches the market from then on.",
+} as const;
+
 /** `Poke` as the page sends it: bring the market forward and execute up to eight due requests. */
 const POKE_CALL = { functionName: "poke", args: [POKE_REQUESTS] } as const;
 
@@ -75,12 +92,17 @@ export function YourPositions({ data }: { data: AppData }) {
       ) : !account ? (
         <Empty>Connect a wallet to see and manage your positions.</Empty>
       ) : mine.length === 0 ? (
-        <Empty>
-          Nothing open. A miner typically shorts their hashrate; capital that wants mining revenue without machines goes long.
-          {params
-            ? ` A position is requested with margin of ${formatPercent(params.initialMarginRatio, 0)} of its notional (size × index) and opens ${blocks(params.noticeBlocks)} later. Once open, anyone can give notice for it when its equity is below ${formatPercent(params.maintenanceMarginRatio, 0)} of its notional at the current index, and remove it at once below ${formatPercent(params.closeoutMarginRatio, 0)}.`
-            : ""}
-        </Empty>
+        <>
+          <Empty>Nothing open.</Empty>
+          <Disclosure name="positions-empty" title="How a position works" className="mt-1">
+            <p data-testid="positions-empty-note">
+              A miner typically shorts their hashrate; capital that wants mining revenue without machines goes long.
+              {params
+                ? ` A position is requested with margin of ${formatPercent(params.initialMarginRatio, 0)} of its notional (size × index) and opens ${blocks(params.noticeBlocks)} later. Once open, anyone can give notice for it when its equity is below ${formatPercent(params.maintenanceMarginRatio, 0)} of its notional at the current index, and remove it at once below ${formatPercent(params.closeoutMarginRatio, 0)}.`
+                : ""}
+            </p>
+          </Disclosure>
+        </>
       ) : (
         <ul className="grid gap-3">
           {mine.map((view) => (
@@ -182,11 +204,11 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
 
       {pending ? (
         <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 font-mono text-xs sm:grid-cols-4">
-          <Mini k="Margin" v={`${formatCoin(p.margin)} ${symbol}`} />
-          <Mini k="Notional now" v={`${formatCoin(view.notional)} ${symbol}`} />
-          <Mini k="Ratio" v={formatPercent(ratio, 0)} tone={ratio < maintenance ? "copper" : "neutral"} />
-          <Mini k="Maint. / close-out" v={linesText(params)} />
-          <Mini k="Opens from block" v={p.activeFromBlock.toLocaleString("en-US")} />
+          <Mini k="Margin" v={`${formatCoin(p.margin)} ${symbol}`} info={TIPS.marginPending} />
+          <Mini k="Notional now" v={`${formatCoin(view.notional)} ${symbol}`} info={TIPS.notional} />
+          <Mini k="Ratio" v={formatPercent(ratio, 0)} tone={ratio < maintenance ? "copper" : "neutral"} info={TIPS.ratioPending} />
+          <Mini k="Maint. / close-out" v={linesText(params)} info={TIPS.lines} />
+          <Mini k="Opens from block" v={p.activeFromBlock.toLocaleString("en-US")} info={TIPS.opensFrom} />
         </dl>
       ) : (
         <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 font-mono text-xs sm:grid-cols-4">
@@ -194,20 +216,22 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
             k="Exposed"
             v={`${formatSize(view.effectiveSize)} ${unit}`}
             tone={view.effectiveSize < p.size ? "copper" : "neutral"}
+            info={TIPS.exposed}
           />
-          <Mini k="Notional now" v={`${formatCoin(view.notional)} ${symbol}`} />
-          <Mini k="Margin" v={`${formatCoin(p.margin)} ${symbol}`} />
-          <Mini k="Equity" v={`${formatCoin(view.equity)} ${symbol}`} />
-          <Mini k="Ratio" v={<span data-testid="ratio">{formatPercent(ratio, 0)}</span>} tone={standing === "above" ? "neutral" : "copper"} />
-          <Mini k="Maint. / close-out" v={<span data-testid="lines">{linesText(params)}</span>} />
-          <Mini k="Maintenance at index" v={lineAt(maintenance, "Below it now")} />
-          <Mini k="Close-out at index" v={lineAt(closeout, "Below it now")} />
+          <Mini k="Notional now" v={`${formatCoin(view.notional)} ${symbol}`} info={TIPS.notional} />
+          <Mini k="Margin" v={`${formatCoin(p.margin)} ${symbol}`} info={TIPS.margin} />
+          <Mini k="Equity" v={`${formatCoin(view.equity)} ${symbol}`} info={TIPS.equity} />
+          <Mini k="Ratio" v={<span data-testid="ratio">{formatPercent(ratio, 0)}</span>} tone={standing === "above" ? "neutral" : "copper"} info={TIPS.ratio} />
+          <Mini k="Maint. / close-out" v={<span data-testid="lines">{linesText(params)}</span>} info={TIPS.lines} />
+          <Mini k="Maintenance at index" v={lineAt(maintenance, "Below it now")} info={TIPS.maintenanceAt} />
+          <Mini k="Close-out at index" v={lineAt(closeout, "Below it now")} info={TIPS.closeoutAt} />
           <Mini
             k="Funding / interval"
             v={`${formatSignedCoin(funding, 6)} ${symbol}`}
             tone={funding > 0n ? "jade" : funding < 0n ? "copper" : "neutral"}
+            info={TIPS.funding}
           />
-          <Mini k="Value if closed now" v={<span data-testid="close-value">{`${formatCoin(view.closeValue)} ${symbol}`}</span>} />
+          <Mini k="Value if closed now" v={<span data-testid="close-value">{`${formatCoin(view.closeValue)} ${symbol}`}</span>} info={TIPS.closeValue} />
         </dl>
       )}
 
@@ -304,8 +328,16 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
         </div>
       </div>
       {status.state === "active" && params ? (
-        <p className="mt-2 text-xs text-muted" data-testid="close-terms">
-          Requesting a close costs <span data-testid="close-price" data-wei={price.toString()}>{formatCoin(price, 6)}</span> {symbol} now
+        <p className="mt-2 text-xs text-fg" data-testid="close-cost">
+          A close costs <span data-testid="close-price" data-wei={price.toString()}>{formatCoin(price, 6)}</span> {symbol} now
+          {params.readingBounty > 0n ? `, ${formatCoin(mostPrice, 6)} at most` : ""}, and takes {blocks(params.noticeBlocks)} (
+          {formatBlocksDuration(params.noticeBlocks, blockTimeMs)}). It cannot be withdrawn.
+        </p>
+      ) : null}
+      {status.state === "active" && params ? (
+        <Disclosure name="close-terms" title="What requesting a close does">
+        <p className="text-xs" data-testid="close-terms">
+          Requesting a close costs {formatCoin(price, 6)} {symbol} now
           {params.readingBounty > 0n
             ? forReadings > 0n
               ? `: ${formatCoin(params.executionBounty, 6)} for whoever executes it and ${formatCoin(forReadings, 6)} to fill the readings pot`
@@ -318,6 +350,7 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
           It cannot be withdrawn. The position closes{" "}
           {blocks(params.noticeBlocks)} later ({formatBlocksDuration(params.noticeBlocks, blockTimeMs)}) at the index of that block, and keeps its exposure until then.
         </p>
+        </Disclosure>
       ) : null}
     </li>
   );
@@ -353,8 +386,9 @@ function Waiting({ status, view, data }: { status: PositionStatus; view: Positio
       ) : (
         <p className="text-fg">
           {opening ? "Opens" : "Closes"} in about {blocks(status.blocksLeft)} ({time}), at the index of that block.
+          {opening ? <InfoTip label="Waiting to open">Until then its margin is held apart: it has no exposure, and nobody can give notice for it or remove it.</InfoTip> : null}
           {opening
-            ? " Until then its margin is held apart: it has no exposure, and nobody can give notice for it or remove it."
+            ? ""
             : ` It would be paid ${formatCoin(view.closeValue)} ${symbol} if it closed now. It keeps its exposure until then${data.params ? `, and anyone can remove it before then if its equity falls below ${formatPercent(data.params.closeoutMarginRatio, 0)} of its notional` : ""}.`}
         </p>
       )}
@@ -447,35 +481,97 @@ export function AllPositions({ data }: { data: AppData }) {
         </div>
       }
     >
-      <p className="mb-3 text-sm text-muted" data-testid="queue-note">
-        Requests to open and to close wait in one queue and are executed oldest first, once their notice has run out, by any transaction that touches the market.
-        {params ? ` Whoever sends it is credited ${formatCoin(bounty, 6)} ${symbol} for each request it executes. Poke executes up to ${POKE_REQUESTS.toString()}` : ""}
-        {params ? (due > 0 ? `, so it would earn ${formatCoin(min(BigInt(due), POKE_REQUESTS) * bounty, 6)} ${symbol} now.` : ".") : ""}
-        {next !== undefined ? ` The oldest request is due in ${blocks(next)}.` : ""}
-      </p>
-      {market && params ? (
-        <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm text-muted" data-testid="readings-note">
-          <p className="min-w-0 flex-1 basis-80">
-            The index is the mean of the readings in a window of {params.windowReadings.toString()} buckets of {blocks(params.readingBlocks)} (
-            {formatBlocksDuration(windowBlocks(params), data.blockTimeMs)}). As of this block the contract counts{" "}
-            {market.readings.toString()} readings in it, and at least {params.minReadings.toString()} are needed for anything to be opened, executed or liquidated. The first call in a bucket takes
-            its reading, whatever else the call does. <span data-testid="readings-pot">{potNote(data)}</span> {bucketNote(data)}{" "}
-            <span data-testid="readings-spare">{spareNote(data)}</span>
+      <div data-testid="readings-note">
+        <dl className="grid gap-x-6 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
+          <Fact
+            k="Requests"
+            testId="queue-state"
+            info="Requests to open and to close wait in one queue and are executed oldest first, once their notice has run out, by any transaction that touches the market."
+          >
+            {queued === 0n
+              ? "None waiting."
+              : due > 0
+                ? `${dueText} due now. Poke would earn ${formatCoin(min(BigInt(due), POKE_REQUESTS) * bounty, 6)} ${symbol}.`
+                : `${queued.toString()} waiting.${next !== undefined ? ` The oldest is due in ${blocks(next)}.` : ""}`}
+          </Fact>
+          {market && params ? (
+            <>
+              <Fact
+                k="Readings in the window"
+                tone={market.ready ? "neutral" : "copper"}
+                info="The index is the mean of the readings in the window. The first call in a bucket takes its reading, whatever else the call does."
+              >
+                <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span data-testid="readings-count">
+                    {market.readings.toString()} of {params.windowReadings.toString()}, {params.minReadings.toString()} needed
+                  </span>
+                  <ReadingStrip data={data} />
+                </span>
+                {spareNote(data) ? (
+                  <span className="block" data-testid="readings-spare">
+                    {spareNote(data)}
+                  </span>
+                ) : null}
+              </Fact>
+              {bucketNote(data) ? (
+                <Fact k="This bucket" testId="readings-bucket">
+                  {bucketNote(data)}
+                </Fact>
+              ) : null}
+              <Fact
+                k="Readings pot"
+                testId="readings-pot"
+                tone={params.readingBounty > 0n && market.readingPot < params.readingBounty ? "copper" : "neutral"}
+                info="The pot pays whoever takes a reading. Every request tops it up, and anyone can add to it."
+              >
+                {potState(data)}
+              </Fact>
+            </>
+          ) : null}
+          {rows.length > 0 ? (
+            <Fact
+              k="Below their margin lines"
+              testId="liquidation-count"
+              tone={forNotice + forRemoval > 0 ? "copper" : "neutral"}
+              info="Anyone may give notice for an open position below its maintenance margin, and remove one below its close-out margin. Whoever does is credited a penalty taken from the position."
+            >
+              Of {open} open {open === 1 ? "position" : "positions"}, {forNotice} can be given notice and {forRemoval} removed now.
+            </Fact>
+          ) : null}
+        </dl>
+        {/* While there is no index the notice at the top of the desk carries the form. */}
+        {market && params ? <FundReadings data={data} id="fund-pot" open={market.ready && market.readingPot < params.readingBounty} className="mt-2" /> : null}
+      </div>
+      <Accordion className="my-3">
+        <Disclosure name="queue" title="Queue and execution">
+          <p data-testid="queue-note">
+            Requests to open and to close wait in one queue and are executed oldest first, once their notice has run out, by any transaction that touches the market.
+            {params ? ` Whoever sends it is credited ${formatCoin(bounty, 6)} ${symbol} for each request it executes. Poke executes up to ${POKE_REQUESTS.toString()}` : ""}
+            {params ? (due > 0 ? `, so it would earn ${formatCoin(min(BigInt(due), POKE_REQUESTS) * bounty, 6)} ${symbol} now.` : ".") : ""}
+            {next !== undefined ? ` The oldest request is due in ${blocks(next)}.` : ""}
           </p>
-          <ReadingStrip data={data} />
-          {/* While there is no index the notice at the top of the desk carries the form. */}
-          <FundReadings data={data} id="fund-pot" open={market.ready && market.readingPot < params.readingBounty} className="basis-full" />
-        </div>
-      ) : null}
-      <p className="mb-3 text-sm text-muted" data-testid="liquidation-note">
-        Anyone may give notice for an open position whose equity is below its maintenance margin
-        {params ? `, ${formatPercent(params.maintenanceMarginRatio, 0)} of its notional at the current index` : ""}. Whoever does is credited a penalty
-        {params ? ` of ${formatPercent(params.liquidationPenaltyRatio, 0)} of that notional,` : ""} taken from the position, and the position closes
-        {params ? ` ${blocks(params.noticeBlocks)}` : " a notice"} later, exposed until then. A position below the close-out margin
-        {params ? ` of ${formatPercent(params.closeoutMarginRatio, 0)}` : ""} is removed at once instead, for the same penalty. Open positions are sorted by
-        margin ratio, weakest first; positions waiting to open cannot be touched.
-        {rows.length > 0 ? ` Of ${open} open ${open === 1 ? "position" : "positions"}, ${forNotice} can be given notice and ${forRemoval} removed now.` : ""}
-      </p>
+        </Disclosure>
+        {market && params ? (
+          <Disclosure name="readings" title="Index and readings">
+            <p data-testid="readings-rule">
+              The index is the mean of the readings in a window of {params.windowReadings.toString()} buckets of {blocks(params.readingBlocks)} (
+              {formatBlocksDuration(windowBlocks(params), data.blockTimeMs)}). As of this block the contract counts{" "}
+              {market.readings.toString()} readings in it, and at least {params.minReadings.toString()} are needed for anything to be opened, executed or liquidated. The first call in a bucket takes
+              its reading, whatever else the call does. <span data-testid="readings-pot-rule">{potRule(data)}</span>
+            </p>
+          </Disclosure>
+        ) : null}
+        <Disclosure name="liquidation" title="Liquidation">
+          <p data-testid="liquidation-note">
+            Anyone may give notice for an open position whose equity is below its maintenance margin
+            {params ? `, ${formatPercent(params.maintenanceMarginRatio, 0)} of its notional at the current index` : ""}. Whoever does is credited a penalty
+            {params ? ` of ${formatPercent(params.liquidationPenaltyRatio, 0)} of that notional,` : ""} taken from the position, and the position closes
+            {params ? ` ${blocks(params.noticeBlocks)}` : " a notice"} later, exposed until then. A position below the close-out margin
+            {params ? ` of ${formatPercent(params.closeoutMarginRatio, 0)}` : ""} is removed at once instead, for the same penalty. Open positions are sorted by
+            margin ratio, weakest first; positions waiting to open cannot be touched.
+          </p>
+        </Disclosure>
+      </Accordion>
       {rows.length === 0 ? (
         <Empty>{data.positionsLoaded ? "There are no positions." : "Reading positions…"}</Empty>
       ) : (

@@ -94,6 +94,11 @@ function Stats({ data }: { data: AppData }) {
           value={formatIndex(market.index)}
           unit={`${symbol} / ${unit} / day`}
           testId="index-value"
+          info={
+            market.ready
+              ? `What one ${unit} of hashrate earns in a day, in ${symbol}. It is the mean of the difficulty readings in the contract's window, and every position is opened, closed and marked at it.`
+              : `The last index there was. There is none now, because the window holds too few readings. Nothing is opened, executed or liquidated until there is one.`
+          }
           hint={
             <>
               <span data-testid="index-readings">
@@ -113,6 +118,7 @@ function Stats({ data }: { data: AppData }) {
           label={market ? "Hashprice index" : "Spot hashprice"}
           value={index !== undefined ? formatIndex(index) : "—"}
           unit={`${symbol} / ${unit} / day`}
+          info={`What one ${unit} of hashrate earns in a day, in ${symbol}, at the latest block's own difficulty. It is computed in your browser from the block header.`}
           hint={noDifficulty ? "headers carry no difficulty" : windowChange !== undefined ? `${formatPercent(windowChange, 2, true)} over the chart` : undefined}
           tone={windowChange !== undefined && windowChange < 0n ? "copper" : "jade"}
         />
@@ -121,6 +127,7 @@ function Stats({ data }: { data: AppData }) {
         label="Mark"
         value={market ? formatIndex(market.mark) : "—"}
         unit={market ? `${formatPercent(premium, 2, true)} vs index` : "needs the contract"}
+        info={`The index moved toward the heavier side${params ? `, by at most ${formatPercent(params.premiumScale, 0)}` : ""}. It shows which way the market leans. Nothing is settled at the mark: positions open and close at the index.`}
         hint={market ? (rate > 0n ? "Longs are heavier" : rate < 0n ? "Shorts are heavier" : "Balanced") : undefined}
         tone={rate > 0n ? "jade" : rate < 0n ? "copper" : "neutral"}
       />
@@ -129,12 +136,14 @@ function Stats({ data }: { data: AppData }) {
         value={market ? formatPercent(rate < 0n ? -rate : rate, 3) : "—"}
         unit={params ? `per ${params.fundingIntervalBlocks.toString()} blocks, ${formatBlocksDuration(params.fundingIntervalBlocks, data.blockTimeMs)}` : "needs the contract"}
         hint={market ? (rate > 0n ? "Longs pay shorts" : rate < 0n ? "Shorts pay longs" : "No funding due") : undefined}
+        info="What the heavier side pays the lighter side each funding interval, on the part of each position that is matched. It is zero when the two sides are equal. The contract keeps none of it."
         tone={rate === 0n ? "neutral" : "copper"}
       />
       <Stat
         label="Network"
         value={hashrate !== undefined && !noDifficulty ? formatHashrate(hashrate) : "—"}
         unit={blockNumber !== undefined && reward !== undefined ? `Block ${blockNumber.toLocaleString("en-US")} · reward ${formatCoin(reward, 4)}` : "reading headers"}
+        info="Network hashrate, estimated from the latest block's difficulty and the mean time between recent blocks. The index uses the block reward of the current era, which steps down at each era boundary."
         hint={
           difficulty !== undefined
             ? `Era ${blockNumber !== undefined ? (era(blockNumber, eraLength) + 1n).toString() : "—"} · difficulty ${formatCompact(difficulty)}`
@@ -146,6 +155,7 @@ function Stats({ data }: { data: AppData }) {
         value={data.account && data.marginBalance !== undefined ? `${formatCoin(data.marginBalance + equity, 2)} ${symbol}` : "—"}
         unit={data.account ? (data.marginBalance !== undefined ? `${formatCoin(data.marginBalance, 2)} free` : data.live ? "reading" : "no contract") : "wallet not connected"}
         hint={data.account && data.live ? `${mine.length - waiting} open${waiting > 0 ? `, ${waiting} waiting to open` : ""}` : undefined}
+        info="Your margin balance and the equity of your positions at the index now. Free is the margin balance: what you can withdraw or lock into a position."
         className="col-span-2 lg:col-span-1"
       />
     </section>
