@@ -170,7 +170,7 @@ charged to their own side.
 | v0.1.0  | `0x57dcA20C28c07184184904E8F94241d285ada396` ([record](../deployments/archive/mordor-v0.1.0.json)) | `chippr.hash-perp.v0.1.0` |
 | v0.2.0  | was not deployed                                                                                   | `chippr.hash-perp.v0.2.0` |
 | v0.3.0  | was not deployed                                                                                   | `chippr.hash-perp.v0.3.0` |
-| v0.4.0  | not deployed yet                                                                                   | `chippr.hash-perp.v0.4.0` |
+| v0.4.0  | `0x78F8f9de398516f1381DDefBFC367297Cc6FC737` ([record](../deployments/mordor.json))                | `chippr.hash-perp.v0.4.0` |
 
 v0.2.0 was superseded by v0.3.0 before it was deployed: its reviews left findings open that needed
 a change of mechanism. v0.3.0 was superseded by v0.4.0 the same way: a month of the chain's

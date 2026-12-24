@@ -1,0 +1,36 @@
+{
+  "network": "mordor",
+  "chainId": 63,
+  "address": "0x78F8f9de398516f1381DDefBFC367297Cc6FC737",
+  "deployedAtBlock": 17654482,
+  "transactionHash": "0x605e1926fba87621072b7d962129da798e4af02683724cc1689ff809e3daab20",
+  "factory": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+  "salt": "0x468f7369dac1297b6628c9283b529814915f80109f989de30691fc7c2529c62d",
+  "initCodeHash": "0x873aa1aa53cca5a3045ae5f03646df95630d780080f5e0a23a9380f6a405883b",
+  "paramsFile": "scripts/deploy/params/mordor.json",
+  "params": {
+    "eraLength": "2000000",
+    "unitHashrate": "1000",
+    "noticeBlocks": "300",
+    "readingBlocks": "10",
+    "windowReadings": "15",
+    "minReadings": "3",
+    "fundingIntervalBlocks": "6600",
+    "initialMarginRatio": "1500000000000000000",
+    "maintenanceMarginRatio": "850000000000000000",
+    "closeoutMarginRatio": "250000000000000000",
+    "liquidationPenaltyRatio": "50000000000000000",
+    "premiumScale": "100000000000000000",
+    "fundingK": "125000000000000000",
+    "fundingCap": "10000000000000000",
+    "minNotional": "20000000000000000",
+    "maxOpenInterest": "1000000000000000000000",
+    "executionBounty": "1000000000000000",
+    "readingBounty": "20000000000000"
+  },
+  "compiler": {
+    "version": "0.8.28",
+    "evmVersion": "shanghai",
+    "optimizerRuns": 10000
+  }
+}
