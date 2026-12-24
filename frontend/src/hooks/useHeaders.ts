@@ -26,6 +26,9 @@ export type HeaderHistory = {
   hasContractHistory: boolean;
 };
 
+/** Every header query shares this prefix. */
+export const HEADERS_KEY = ["headers", chain.id] as const;
+
 const SAMPLES = 48n;
 /** About a day of 13.5-second blocks. */
 const WINDOW_BLOCKS = 6_400n;
@@ -98,7 +101,7 @@ export function useHeaders(eraLength: bigint, unitHashrate: bigint, contractLive
   const client = usePublicClient({ chainId: chain.id });
   const contract = contractLive ? deployment.address : undefined;
   return useQuery({
-    queryKey: ["headers", chain.id, eraLength.toString(), unitHashrate.toString(), contract ?? "none"],
+    queryKey: [...HEADERS_KEY, eraLength.toString(), unitHashrate.toString(), contract ?? "none"],
     enabled: Boolean(client),
     refetchInterval: REFRESH_MS,
     staleTime: REFRESH_MS / 2,

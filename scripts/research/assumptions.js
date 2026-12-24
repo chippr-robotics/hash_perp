@@ -1,4 +1,6 @@
-// What v0.3 assumes about ETC's difficulty, measured on a model of the difficulty rule.
+// What the contract assumes about ETC's difficulty, measured on a model of the difficulty rule.
+// Sections 1 to 5 are about one block's difficulty, which was v0.3.0's index and is what each
+// reading of v0.4.0's index is. Section 6 is about the mean of a day, which is v0.4.0's index.
 //
 //   node scripts/research/assumptions.js
 //
@@ -241,7 +243,8 @@ function daily() {
 
   console.log("   a miner with 30% of hashrate stops for 300 blocks: the most the index moves");
   const paused = expectedPath(0.7, 300);
-  const back = expectedPath(1 / 0.7, 3 * DAY).map((d) => d * paused[300]);
+  // Hashrate is back to what it was; difficulty starts from where the pause left it.
+  const back = expectedPath(1 / paused[300], 3 * DAY).map((d) => d * paused[300]);
   const path = [...paused, ...back.slice(1)].map(Math.log);
   let low = 0;
   let lowMean = 0;

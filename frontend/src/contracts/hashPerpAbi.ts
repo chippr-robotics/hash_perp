@@ -21,6 +21,21 @@ export const hashPerpAbi = [
           },
           {
             "internalType": "uint256",
+            "name": "readingBlocks",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "windowReadings",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "minReadings",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
             "name": "fundingIntervalBlocks",
             "type": "uint256"
           },
@@ -73,6 +88,11 @@ export const hashPerpAbi = [
             "internalType": "uint256",
             "name": "executionBounty",
             "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "readingBounty",
+            "type": "uint256"
           }
         ],
         "internalType": "struct HashPerp.Params",
@@ -92,6 +112,22 @@ export const hashPerpAbi = [
       }
     ],
     "name": "CloseAlreadyRequested",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "readings",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "required",
+        "type": "uint256"
+      }
+    ],
+    "name": "IndexNotReady",
     "type": "error"
   },
   {
@@ -336,6 +372,43 @@ export const hashPerpAbi = [
       }
     ],
     "name": "Credited",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
+        "internalType": "uint256",
+        "name": "bucket",
+        "type": "uint256"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "difficulty",
+        "type": "uint256"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "readings",
+        "type": "uint256"
+      },
+      {
+        "indexed": true,
+        "internalType": "address",
+        "name": "reader",
+        "type": "address"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "paid",
+        "type": "uint256"
+      }
+    ],
+    "name": "DifficultyRead",
     "type": "event"
   },
   {
@@ -615,6 +688,25 @@ export const hashPerpAbi = [
     "inputs": [
       {
         "indexed": true,
+        "internalType": "address",
+        "name": "from",
+        "type": "address"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "amount",
+        "type": "uint256"
+      }
+    ],
+    "name": "ReadingsFunded",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
         "internalType": "uint256",
         "name": "id",
         "type": "uint256"
@@ -799,6 +891,19 @@ export const hashPerpAbi = [
   },
   {
     "inputs": [],
+    "name": "MIN_READINGS",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
     "name": "MIN_SIZE",
     "outputs": [
       {
@@ -838,6 +943,32 @@ export const hashPerpAbi = [
   },
   {
     "inputs": [],
+    "name": "READING_BLOCKS",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "READING_BOUNTY",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
     "name": "REQUESTS_PER_CALL",
     "outputs": [
       {
@@ -851,7 +982,33 @@ export const hashPerpAbi = [
   },
   {
     "inputs": [],
+    "name": "REQUEST_PRICE",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
     "name": "UNIT_HASHRATE",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "WINDOW_READINGS",
     "outputs": [
       {
         "internalType": "uint256",
@@ -898,6 +1055,13 @@ export const hashPerpAbi = [
       }
     ],
     "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "fundReadings",
+    "outputs": [],
+    "stateMutability": "payable",
     "type": "function"
   },
   {
@@ -996,6 +1160,21 @@ export const hashPerpAbi = [
           },
           {
             "internalType": "uint256",
+            "name": "spotIndex",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "readings",
+            "type": "uint256"
+          },
+          {
+            "internalType": "bool",
+            "name": "ready",
+            "type": "bool"
+          },
+          {
+            "internalType": "uint256",
             "name": "blockReward",
             "type": "uint256"
           },
@@ -1037,6 +1216,21 @@ export const hashPerpAbi = [
           {
             "internalType": "uint256",
             "name": "totalMarginBalance",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "readingPot",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "readingDue",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "requestPrice",
             "type": "uint256"
           },
           {
@@ -1096,6 +1290,21 @@ export const hashPerpAbi = [
           },
           {
             "internalType": "uint256",
+            "name": "readingBlocks",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "windowReadings",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "minReadings",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
             "name": "fundingIntervalBlocks",
             "type": "uint256"
           },
@@ -1147,6 +1356,11 @@ export const hashPerpAbi = [
           {
             "internalType": "uint256",
             "name": "executionBounty",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "readingBounty",
             "type": "uint256"
           }
         ],
@@ -1398,7 +1612,7 @@ export const hashPerpAbi = [
   },
   {
     "inputs": [],
-    "name": "lastDifficulty",
+    "name": "lastIndex",
     "outputs": [
       {
         "internalType": "uint256",
@@ -1411,7 +1625,7 @@ export const hashPerpAbi = [
   },
   {
     "inputs": [],
-    "name": "lastIndex",
+    "name": "lastInverse",
     "outputs": [
       {
         "internalType": "uint256",
@@ -1671,6 +1885,19 @@ export const hashPerpAbi = [
   {
     "inputs": [],
     "name": "queuedRequests",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "readingPot",
     "outputs": [
       {
         "internalType": "uint256",

@@ -9,13 +9,16 @@ const FACTORY_RUNTIME_CODE =
   "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3";
 const FACTORY_CREATION_CODE = `0x604580600e600039806000f350fe${FACTORY_RUNTIME_CODE.slice(2)}`;
 
-const DEFAULT_SALT_LABEL = "chippr.hash-perp.v0.3.0";
+const DEFAULT_SALT_LABEL = "chippr.hash-perp.v0.4.0";
 
 // In the order of the contract's `Params` struct.
 const PARAM_KEYS = [
   "eraLength",
   "unitHashrate",
   "noticeBlocks",
+  "readingBlocks",
+  "windowReadings",
+  "minReadings",
   "fundingIntervalBlocks",
   "initialMarginRatio",
   "maintenanceMarginRatio",
@@ -27,6 +30,7 @@ const PARAM_KEYS = [
   "minNotional",
   "maxOpenInterest",
   "executionBounty",
+  "readingBounty",
 ];
 
 /** Reads scripts/deploy/params/<name>.json and returns the constructor struct as bigints. */
@@ -57,6 +61,13 @@ function checkParams(p) {
   // The notice is what keeps a trade from using what block times already say about difficulty.
   // A few blocks of it is no notice.
   if (p.noticeBlocks < 100n) problems.push("noticeBlocks is below 100");
+  // The index is a mean over a window and lags difficulty by it. A request made when a change
+  // of hashrate shows must be executed after the mean has caught up: two windows.
+  if (p.noticeBlocks < 2n * p.readingBlocks * p.windowReadings)
+    problems.push("noticeBlocks is below twice the index window");
+  // A mean of a few readings is the choice of whoever made them.
+  if (p.windowReadings < 8n) problems.push("the index window holds fewer than 8 readings");
+  if (p.minReadings < 2n) problems.push("minReadings is below 2");
   // Below this a liquidation bounty does not pay for its gas, and the position is never removed.
   if (p.minNotional < WAD / 100n) problems.push("minNotional is below 0.01 coin");
   if (p.initialMarginRatio < WAD) problems.push("initial margin is below notional: a short's loss is unbounded");
@@ -76,10 +87,18 @@ function checkParams(p) {
   if (p.fundingCap > WAD / 10n) problems.push("fundingCap is above 10% per interval");
   // Requests are executed by whoever is paid to: with no bounty the queue waits for a volunteer.
   if (p.executionBounty === 0n) problems.push("executionBounty is zero");
-  // A position pays the bounty twice, to open and to close. It must stay small beside the
-  // smallest position.
-  if (p.executionBounty * 10n > p.minNotional) problems.push("executionBounty is above a tenth of minNotional");
+  // Readings are taken by whoever is paid to: with no bounty the index waits for a volunteer,
+  // and a market with one reader can be stopped by it.
+  if (p.readingBounty === 0n) problems.push("readingBounty is zero");
+  // A position pays the price of a request twice, to open and to close. It must stay small
+  // beside the smallest position.
+  if (requestPrice(p) * 10n > p.minNotional) problems.push("the price of a request is above a tenth of minNotional");
   return problems;
+}
+
+/** The most a request costs besides margin: its execution, and the readings of a notice and a window. */
+function requestPrice(p) {
+  return p.executionBounty + p.readingBounty * (p.noticeBlocks / p.readingBlocks + p.windowReadings);
 }
 
 function resolveSalt(ethers, value) {
@@ -110,6 +129,7 @@ module.exports = {
   PARAM_KEYS,
   loadParams,
   checkParams,
+  requestPrice,
   resolveSalt,
   plan,
 };

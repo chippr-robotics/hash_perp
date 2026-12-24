@@ -6,9 +6,10 @@ import { estimateGas, simulateContract, waitForTransactionReceipt, writeContract
 import { chain, symbol } from "../config/chains";
 import { deployment } from "../config/contract";
 import { hashPerpAbi } from "../contracts/hashPerpAbi";
-import { describeError } from "../lib/errors";
+import { describeError, type ErrorContext } from "../lib/errors";
 import { gasLimit, requestsExecutedBy } from "../lib/gas";
-import { STATE_KEY } from "./useHashPerp";
+import { PARAMS_KEY, STATE_KEY, type ParamsData } from "./useHashPerp";
+import { HEADERS_KEY, type HeaderHistory } from "./useHeaders";
 
 export type TxStatus = "confirm" | "pending" | "confirmed" | "failed";
 
@@ -23,6 +24,7 @@ export type TxEntry = {
 export type TxCall =
   | { functionName: "deposit"; args: readonly []; value: bigint }
   | { functionName: "withdraw"; args: readonly [bigint] }
+  | { functionName: "fundReadings"; args: readonly []; value: bigint }
   | { functionName: "requestOpen"; args: readonly [boolean, bigint, bigint]; value: bigint }
   | { functionName: "requestClose"; args: readonly [bigint]; value: bigint }
   | { functionName: "addMargin"; args: readonly [bigint, bigint]; value: bigint }
@@ -84,7 +86,12 @@ export function TxProvider({ children }: { children: ReactNode }) {
         update(id, ok ? { status: "confirmed" } : { status: "failed", error: "The transaction was mined but failed, so only its fee was spent. Try again." });
         return ok;
       } catch (error) {
-        update(id, { status: "failed", error: describeError(error, symbol) });
+        // What the page has already read about this deployment, for messages that quote it.
+        const context: ErrorContext = {
+          readingBlocks: queryClient.getQueryData<ParamsData>(PARAMS_KEY)?.params.readingBlocks,
+          blockTimeMs: queryClient.getQueriesData<HeaderHistory>({ queryKey: HEADERS_KEY }).find(([, history]) => history?.blockTimeMs)?.[1]?.blockTimeMs,
+        };
+        update(id, { status: "failed", error: describeError(error, symbol, context) });
         return false;
       } finally {
         void queryClient.invalidateQueries({ queryKey: STATE_KEY });

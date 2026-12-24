@@ -5,13 +5,13 @@ import { hashPerpAbi } from "../contracts/hashPerpAbi";
 import type { AppData } from "../hooks/useAppData";
 import { formatBlocksDuration, formatCoin, formatCompact, formatIndex, formatPercent, formatSize } from "../lib/format";
 import { blockReward, era, nextEraBlock } from "../lib/hashprice";
-import { WAD, sideScale } from "../lib/perp";
+import { WAD, readingsPaidFor, sideScale, windowBlocks } from "../lib/perp";
 import { Row } from "./ui";
 
 /** Where the reviews of the contract, their findings and what was done about each are written up. */
 const SECURITY_DOC = "https://github.com/chippr-robotics/hash_perp/blob/main/docs/security.md";
 
-const WRITE_ORDER = ["deposit", "withdraw", "requestOpen", "requestClose", "addMargin", "removeMargin", "liquidate", "poke"];
+const WRITE_ORDER = ["deposit", "withdraw", "requestOpen", "requestClose", "addMargin", "removeMargin", "liquidate", "poke", "fundReadings"];
 const VIEW_ORDER = [
   "getIndex",
   "getMark",
@@ -26,19 +26,6 @@ const VIEW_ORDER = [
   "getPositions",
   "queuedRequests",
   "getRequests",
-];
-
-/**
- * From scripts/research/assumptions.js, a model of ETC's difficulty rule: a fifth of the hashrate
- * leaves, and somebody who has seen it asks to trade 100 blocks later. The index move still to come
- * when a notice of that many blocks has run out.
- */
-const MOVE_LEFT_AFTER_NOTICE: ReadonlyArray<readonly [blocks: number, left: string]> = [
-  [0, "20.6%"],
-  [270, "16.7%"],
-  [1_640, "6.0%"],
-  [3_300, "1.8%"],
-  [6_600, "0.2%"],
 ];
 
 function typeName(parameter: AbiParameter): string {
@@ -64,6 +51,8 @@ export function Mechanics({ data }: { data: AppData }) {
   const reward = market?.blockReward ?? (blockNumber !== undefined ? blockReward(blockNumber, eraLength) : undefined);
   const difficulty = market?.difficulty ?? headers?.latest.difficulty;
   const index = market?.index ?? headers?.latest.spot;
+  // What the index would be at this block's difficulty alone. Nothing is settled at it.
+  const spot = market?.spotIndex ?? headers?.latest.spot;
   const nextEra = blockNumber !== undefined ? nextEraBlock(blockNumber, eraLength) : undefined;
   const nextReward = nextEra !== undefined ? blockReward(nextEra, eraLength) : undefined;
 
@@ -85,6 +74,31 @@ export function Mechanics({ data }: { data: AppData }) {
     ? `${params.noticeBlocks.toLocaleString("en-US")} blocks (${formatBlocksDuration(params.noticeBlocks, blockTimeMs)})`
     : "a number of blocks fixed at deployment";
   const bounty = params ? `${formatCoin(params.executionBounty, 6)} ${symbol}` : "an amount fixed at deployment";
+  // The most a request costs besides margin, what one costs now, the bounty for one reading, and
+  // how many readings a full pot holds.
+  const price = data.maxRequestPrice !== undefined ? `${formatCoin(data.maxRequestPrice, 6)} ${symbol}` : "an amount fixed at deployment";
+  const priceNow = data.requestPrice !== undefined ? `${formatCoin(data.requestPrice, 6)} ${symbol}` : undefined;
+  const readingBounty = params ? `${formatCoin(params.readingBounty, 6)} ${symbol}` : "an amount fixed at deployment";
+  const paidFor = params ? readingsPaidFor(params) : undefined;
+  const readingShare = data.fullPot !== undefined ? `${formatCoin(data.fullPot, 6)} ${symbol}` : undefined;
+  const span = params ? windowBlocks(params) : undefined;
+  const count = (n: bigint): string => `${n.toLocaleString("en-US")} ${n === 1n ? "block" : "blocks"}`;
+  const bucket = params ? `${count(params.readingBlocks)} (${formatBlocksDuration(params.readingBlocks, blockTimeMs)})` : "a number of blocks fixed at deployment";
+  const windowText =
+    params && span !== undefined
+      ? `${params.windowReadings.toString()} buckets, ${count(span)} (${formatBlocksDuration(span, blockTimeMs)})`
+      : "a number of buckets fixed at deployment";
+  const needed = params ? params.minReadings.toString() : "a number fixed at deployment";
+  // On this deployment: how many buckets in a row can go unread before the index stops, and how
+  // long it then stays stopped, which does not depend on how long the silence was.
+  const standstill = params
+    ? (() => {
+        const tolerated = params.windowReadings - params.minReadings;
+        const silence = (tolerated + 1n) * params.readingBlocks;
+        const gone = (params.minReadings - 1n) * params.readingBlocks;
+        return ` On this deployment: ${tolerated.toString()} unread ${tolerated === 1n ? "bucket costs" : "buckets cost"} nothing; one more, ${count(silence)} without a call (${formatBlocksDuration(silence, blockTimeMs)}), stops the index for ${count(gone)} (${formatBlocksDuration(gone, blockTimeMs)}).`;
+      })()
+    : "";
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -97,15 +111,26 @@ export function Mechanics({ data }: { data: AppData }) {
           with no owner, no upgrade path and no external price feed. The figures on this page are read from {chain.name}.
         </p>
         <p className="mt-3 max-w-3xl text-muted">
-          This page describes version 0.3 of the contract. It differs from earlier versions in four ways: the index is the block's own
-          difficulty with no averaging, every open and close is requested and executed after a notice, liquidation gives notice as well
-          and removes a position only below a lower close-out margin, and there are no fees between positions.
+          This page describes version 0.4 of the contract. It differs from version 0.3 in one way: the index is no longer one block's
+          difficulty. It is the mean of readings of difficulty taken through a window of blocks, and the notice is long enough to
+          outlast that window. Because the index then depends on somebody taking the readings, readings are paid for: every
+          request tops up a pot that pays for those of its notice, and anyone can add to that pot. The rest is as it was: every open and close is requested and executed after a
+          notice, liquidation gives notice as well and removes a position only below a lower close-out margin, and there are no
+          fees between positions.
         </p>
         <p className="mt-3 max-w-3xl text-muted" data-testid="review-status">
           Independent adversarial reviews of version 0.3.0 were run. They found no accounting or solvency defect. One finding of
           medium severity, that liquidation could be used to leave a position without notice, led to the liquidation rule described
           below. That rule closes it for falls of hashrate up to about a third; a larger and faster fall still closes positions out
-          while the index is moving. The reviews, their other findings, what was done about each and what remains open are in{" "}
+          while the index is moving. A month of ETC block headers then showed that difficulty follows the hour of the day, which an
+          index at one block's difficulty passes on to whoever trades by the clock. Version 0.4.0 changes the index for that reason.
+          The change has replays in test/HashPerp.review.test.js. Two independent reviews of version 0.4.0 were run, one of the
+          code and one of the economics. The economic review made two findings that are not defects in the code, both described
+          under the index below. One is open: a block producer can move difficulty with its timestamps at no cost to itself.
+          The other was that a market with only one reader can be stopped by that reader when it pays. Readings are now paid
+          for out of what requests pay, which answers it for as long as any request is waiting. In a quiet market with no
+          requests the pot runs out, and whoever wants the index kept up can fund it. They are replayed in test/HashPerp.timestamps.test.js and
+          test/HashPerp.standstill.test.js. The reviews, their findings, what was done about each and what remains open are in{" "}
           <a href={SECURITY_DOC} target="_blank" rel="noreferrer" className="text-fg underline decoration-line underline-offset-2">
             docs/security.md
           </a>{" "}
@@ -135,41 +160,150 @@ export function Mechanics({ data }: { data: AppData }) {
           <p className="text-sm text-muted">
             Transaction fees and uncle rewards. A contract can read the current block's difficulty and height, and nothing else about
             mining revenue: fees are not in the block header, and past blocks' difficulties are not visible to the EVM. Both are a small
-            share of revenue on ETC, and leaving them out keeps the index a pure function of chain state. Electricity, pool fees, hardware
+            share of revenue on ETC, and leaving them out means the index needs nothing but difficulties the contract has read itself
+            and the block height. Electricity, pool fees, hardware
             and downtime are also outside the contract. So is any {symbol} price in another currency: nothing here is quoted in dollars.
           </p>
         </Card>
       </section>
 
-      <Card title="The index: this block's difficulty, and nothing else">
+      <Card title="The index: the mean of the readings in a window">
         <p className="text-sm text-muted">
           A hash wins a block with probability 1/difficulty, so one hash per second earns 86,400 × reward / difficulty
           per day. The target block time cancels out, so no block-time estimate is involved. The reward is the ECIP-1017
           schedule: 5 coins, multiplied by 4/5 every {eraLength.toLocaleString("en-US")} blocks on this chain.
-          Difficulty is the value in the header of the block that runs the transaction. It is not averaged.
         </p>
-        <pre className="mt-4 overflow-x-auto rounded-xl bg-bg p-4 font-mono text-xs leading-relaxed text-fg">{`index = 86400 × unit × reward(height) / difficulty
+        <p className="mt-3 text-sm text-muted">
+          Nothing is settled at one block's difficulty. Blocks are grouped into buckets of {bucket}. The first call to the contract
+          in a bucket reads the difficulty of the block it is mined in, and that is the bucket's reading; later calls in the same
+          bucket add nothing. The index is the reward at the current height times the mean of 1/difficulty over the readings of the
+          last {windowText}. A reading leaves the mean when its bucket leaves the window. The contract cannot look back at a block
+          nobody called it in, which is why a reading takes a call.
+        </p>
+        <pre className="mt-4 overflow-x-auto rounded-xl bg-bg p-4 font-mono text-xs leading-relaxed text-fg" data-testid="index-formula">{`index = 86400 × unit × reward(height) × mean(1 / difficulty of each reading)
 
 unit       = ${unitHashrate.toLocaleString("en-US")} H/s  (1 ${unit})
 height     = ${blockNumber !== undefined ? blockNumber.toLocaleString("en-US") : "—"}  (era ${blockNumber !== undefined ? (era(blockNumber, eraLength) + 1n).toString() : "—"})
 reward     = ${reward !== undefined ? formatCoin(reward, 6) : "—"} ${symbol}
-difficulty = ${difficulty !== undefined ? `${difficulty.toLocaleString("en-US")}  (${formatCompact(difficulty)})` : "—"}
-index      = ${index !== undefined ? formatIndex(index) : "—"} ${symbol} per ${unit} per day${market ? "" : "  (from the latest header)"}`}</pre>
+window     = ${params && span !== undefined ? `${params.windowReadings.toString()} buckets of ${count(params.readingBlocks)} = ${count(span)}` : "—  (needs the contract)"}
+readings   = ${market && params ? `${market.readings.toString()} of ${params.windowReadings.toString()} as of this block; ${params.minReadings.toString()} needed for an index` : "—  (needs the contract)"}
+index      = ${market && index !== undefined ? `${formatIndex(index)} ${symbol} per ${unit} per day${market.ready ? "" : "  (the last there was: too few readings now)"}` : "—  (needs the contract)"}
+this block = difficulty ${difficulty !== undefined ? `${difficulty.toLocaleString("en-US")}  (${formatCompact(difficulty)})` : "—"}
+             ${spot !== undefined ? formatIndex(spot) : "—"} ${symbol} per ${unit} per day at it alone${market ? "" : "  (from the latest header)"}`}</pre>
         <p className="mt-3 text-sm text-muted">
-          No averaging is needed because ETC's difficulty rule already limits how far one block can move it. Each block's difficulty
-          is its parent's, changed by a whole number of steps of 1/2048: at most two steps up, about 0.1%, and one step fewer for
-          every 9 seconds the block took to arrive. The largest fall is 99 steps, 4.8%, and needs about 15 minutes without a block.
-          A block producer can shift its own timestamp by a few seconds, which is worth one or two steps. So one block cannot put the
-          index far from where the last one left it, and the index is never out of date: it is the same value for every transaction
-          in a block, whether or not anyone touched the contract in the blocks before.
+          Version 0.3 took the index from one block's difficulty, on the ground that ETC's difficulty rule limits how far one block
+          can move it: each block's difficulty is its parent's, changed by a few steps of 1/2048. That holds from one block to the
+          next and says nothing about a day. Over a month of ETC headers, difficulty ran 5.6% from its daily high, at about 01:00
+          UTC, to its low, at about 18:00. An index at one block's difficulty carries the hour, and everyone knows the hour in
+          advance: replayed on those headers, a position timed to it took about 5% of its notional from positions held through the
+          day. A mean over a day does not carry the hour.
         </p>
+        <p className="mt-3 text-sm text-muted">
+          A mean also gives a large miner less to move by stopping. A miner with 30% of the hashrate that stops for 300 blocks
+          moved one block's index by 8% in a replay. It moved the mean by 2%. The pause is not as dear as the blocks it gives up:
+          machines that are off burn no power, and the miner takes its share of the blocks the network makes up afterwards. On a
+          model of the rule, with ETC's window, a short pause pays above a notional of about 6,400 × (margin − share) block
+          rewards, where margin is the miner's profit as a share of its revenue and share is its part of the hashrate. For a miner
+          whose margin is no larger than its share it pays at any size.
+        </p>
+        <ul className="mt-3 grid list-disc gap-2 pl-5 text-sm text-muted" data-testid="index-limits">
+          <li>
+            <span className="text-fg">The mean is of the readings that were taken.</span> It is not a mean over every block. If one
+            party makes every call to a market, it chooses which buckets get a reading. Choosing 24 of 32 leaned the mean by about
+            0.5% in a replay. One caller that calls early in every bucket removes that, and anyone can be that caller.
+          </li>
+          <li>
+            <span className="text-fg">Too few readings, no index.</span> If the window holds fewer than {needed} readings there is
+            no index. Nothing can be requested to open, no request is executed, no margin is removed and nothing is liquidated until
+            enough calls have been made. Anyone can make them: poke(0) takes a reading and does nothing else. Requests to close,
+            added margin, deposits and withdrawals do not need an index. No profit, loss or funding accrues while there is none; the
+            whole stretch is accrued in one step when there is an index again.
+          </li>
+          <li data-testid="standstill-limit">
+            <span className="text-fg">A short silence stops the index for most of a day.</span> A bucket nobody called in cannot be
+            read afterwards, and it counts against the window until it leaves it. So the index is not gone for as long as the
+            silence lasted. On the parameters drafted for ETC, eight unread buckets cost nothing, and a ninth, 6 h 45 min without a
+            call, stops the index for the next 17 h 15 min whatever is done afterwards. A week of silence costs the same.
+            {standstill} The desk warns in the bucket that decides it.
+          </li>
+          <li data-testid="reader-limit">
+            <span className="text-fg">A market's only reader could choose that moment. Paid readings are the answer.</span> With
+            readings unpaid, a reader with nobody beside it could leave one more bucket unread after seeing which way the mean was
+            about to move, and a request that was due waited for an index that had moved. In a replay, a long that was due to
+            close just after hashrate fell by 20% ended 21% of its notional ahead instead of 1%, paid by the short it faced. One
+            call from anyone else in any of those buckets ends it, and for as long as any request is waiting out its notice that
+            call is now paid for (below). What remains open is a quiet market: with no request for longer than a request pays
+            for, the pot is empty unless somebody has funded it, nobody is paid to read, and the index can stop as before.
+          </li>
+          <li data-testid="timestamp-limit">
+            <span className="text-fg">A block producer can move difficulty with its timestamps, at no cost to itself.</span> This
+            is open. ETC's rule divides the seconds between two blocks' timestamps by 9 and drops the remainder. One block's timestamp moves
+            that block's difficulty by a thousandth at most. A producer that stamps all its blocks by a rule shifts where
+            difficulty settles for the same hashrate: on a model of the rule, 7% to 13% of the index with 30% of the blocks, and
+            the producer mines more blocks while it does. A position requested a notice before the change is paid by the side
+            facing it: 6% to 8% of its notional in a replay. This is a property of ETC's difficulty rule. The contract does not
+            prevent it, and what a side can lose to it is bounded only by the open interest limit. Whether any producer on ETC
+            stamps this way has been asked of the chain's headers; the answer is not in.
+          </li>
+          <li>
+            <span className="text-fg">The index trails.</span> A change in hashrate is in the index in full only when every reading
+            in the window was taken after it.
+            {params && span !== undefined && span < 3_300n
+              ? ` This deployment's window is ${count(span)}, ${formatBlocksDuration(span, blockTimeMs)}: it is set for testing, and is far too short to take the hour of the day out of the index.`
+              : ""}
+          </li>
+        </ul>
+      </Card>
+
+      <Card title="Readings are paid for">
+        <p className="text-sm text-muted" data-testid="paid-readings">
+          The index needs somebody to call the contract in most buckets, and nobody can be made to. So readings are paid for
+          from a pot. Whoever makes the first call in a bucket is credited one reading bounty of {readingBounty} from it,
+          whatever else the call does. Besides the bounty for its own execution, every request tops the pot up to one reading
+          bounty for each bucket of its notice and of one window more
+          {paidFor !== undefined && readingShare ? `: ${paidFor.toString()} readings, ${readingShare}, on this deployment` : ""}.
+        </p>
+        <ul className="mt-3 grid list-disc gap-2 pl-5 text-sm text-muted">
+          <li>
+            <span className="text-fg">While any request is waiting, an unread bucket is money for whoever reads it.</span> A request
+            leaves the pot holding a bounty for every bucket up to the one it falls due in, so the pot cannot run out before
+            then. No single account can stop the index by keeping quiet: the reading it leaves is paid to the next account that
+            calls.
+          </li>
+          <li>
+            <span className="text-fg">A request pays what the pot is short of, and no more.</span> That is what readers have
+            been paid since the last request. With the pot full a request costs its execution bounty alone, and the most one
+            can cost is {price}, after a stretch long enough to empty the pot. Requests between them pay what readers are paid,
+            so the pot does not grow beyond what it needs.
+          </li>
+          <li>
+            <span className="text-fg">When requests stop, so does the pay.</span> With no request for longer than a request pays
+            for, the pot runs out and a reading is a favour again. The index can then lapse, and it takes calls in{" "}
+            {params ? `${params.minReadings.toString()} buckets` : "enough buckets"} to bring it back. A position held through such a
+            stretch cannot be given notice or removed until it is back. The next request fills the pot again.
+          </li>
+          <li>
+            <span className="text-fg">Anyone can fund the pot.</span> fundReadings adds what is sent with it to the pot, and it
+            is not returned. It is for whoever wants the index kept up when no request is paying for it. Without an index
+            nothing can be requested, so it is the only way to pay for the readings that bring a lapsed index back.
+          </li>
+        </ul>
+        {market && params ? (
+          <p className="mt-3 font-mono text-xs text-muted" data-testid="pot-figures">
+            Readings pot {formatCoin(market.readingPot, 6)} {symbol}
+            {params.readingBounty > 0n ? ` · ${(market.readingPot / params.readingBounty).toLocaleString("en-US")} readings' worth` : ""}
+            {readingShare ? ` · full at ${readingShare}` : ""} · a reading now pays {formatCoin(data.readingPays ?? 0n, 6)} {symbol}
+            {priceNow ? ` · a request now costs ${priceNow}` : ""}
+          </p>
+        ) : null}
       </Card>
 
       <Card title="Notice: nothing opens or closes at the index it was asked at">
         <p className="text-sm text-muted">
           Difficulty follows hashrate, but slowly. When hashrate leaves the network, blocks slow down at once and difficulty then
           falls a little with every block for hours. Anyone watching block times knows which way the index is going before it gets
-          there. If a position could be opened or closed at the index of the block that asks, that knowledge would be paid for by
+          there. The mean makes the index slower still: it goes on moving until every reading in the window was taken after the
+          change. If a position could be opened or closed at the index of the block that asks, that knowledge would be paid for by
           whoever is on the other side.
         </p>
         <p className="mt-3 text-sm text-muted">
@@ -177,42 +311,21 @@ index      = ${index !== undefined ? formatIndex(index) : "—"} ${symbol} per $
           index of the block that executes the request. A close is requested in the same way and happens a notice later. The notice
           is fixed at deployment and is the same for everyone.
         </p>
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full max-w-xl text-left font-mono text-xs">
-            <thead className="text-muted">
-              <tr>
-                <th scope="col" className="py-2 pr-4 font-normal uppercase tracking-wide">
-                  Notice (blocks)
-                </th>
-                <th scope="col" className="py-2 font-normal uppercase tracking-wide">
-                  Index move still to come when it runs out
-                </th>
-              </tr>
-            </thead>
-            <tbody className="text-fg">
-              {MOVE_LEFT_AFTER_NOTICE.map(([noticeBlocks, left]) => (
-                <tr key={noticeBlocks} className="border-t border-line">
-                  <td className="py-2 pr-4">{noticeBlocks.toLocaleString("en-US")}</td>
-                  <td className="py-2">{left}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <p className="mt-3 text-sm text-muted">
-          The table comes from a model of the difficulty rule; a month of ETC headers agrees with the model's rule and its noise,
-          and also shows a daily cycle in hashrate that no notice hides (docs/security.md). In the model, a fifth of the hashrate
-          leaves, which
-          will raise the index by 22.3% in the end, and somebody who has seen it asks to go long 100 blocks later. With no notice
-          they would collect the 20.6% still to come. After a notice of 6,600 blocks, about a day, 0.2% is left.
-          {params
-            ? ` This deployment's notice is ${params.noticeBlocks.toLocaleString("en-US")} blocks${params.noticeBlocks < 3_300n ? ", which is short: it is set for testing and leaves most of such a move to whoever asks first" : ""}.`
+        <p className="mt-3 text-sm text-muted" data-testid="notice-window">
+          The notice has to outlast the window. A request made just after hashrate changes is executed a notice later. If the
+          window has turned over by then, every reading in it was taken after the change, and the index the request gets already
+          contains it. In a replay at the parameters written for ETC, a fifth of the hashrate leaves and somebody who has seen it
+          asks to go long 100 blocks later. With a notice of 13,200 blocks, a little over two windows of 6,400, the index had 0.04%
+          left to move when the request was executed. With a notice of 6,600 blocks, a little over one window, the same request
+          gained 1.8% of its notional.
+          {params && span !== undefined
+            ? ` This deployment's notice is ${count(params.noticeBlocks)} against a window of ${span.toLocaleString("en-US")}${params.noticeBlocks < 2n * span ? ", less than two windows" : ""}${params.noticeBlocks < 3_300n ? ": it is set for testing, and leaves much of such a move to whoever asks first" : ""}.`
             : ""}
         </p>
         <ol className="mt-3 grid list-decimal gap-2 pl-5 text-sm text-muted">
           <li>
-            <span className="text-fg">A request is binding.</span> It cannot be withdrawn or changed. Margin for the position and a
-            bounty of {bounty} are taken when it is made. The margin must be at least {initial} of notional, which is size × index, at
+            <span className="text-fg">A request is binding.</span> It cannot be withdrawn or changed. Margin for the position and
+            the price of a request are taken when it is made: {bounty} for whoever executes it, and what the readings pot is short of full, so {price} at most. The margin must be at least {initial} of notional, which is size × index, at
             the index when the request is made; the index when the position opens will be different.
           </li>
           <li>
@@ -229,8 +342,8 @@ index      = ${index !== undefined ? formatIndex(index) : "—"} ${symbol} per $
             notice is the same for all, they come due in the order they were made.
           </li>
           <li>
-            <span className="text-fg">Anyone executes them, for the bounty.</span> Every call that touches the market first executes up
-            to two requests that are due, and poke executes as many as its caller asks for. Whoever sends the transaction is credited
+            <span className="text-fg">Anyone executes them, for the bounty.</span> When there is an index, every call that touches the
+            market first executes up to two requests that are due, and poke executes as many as its caller asks for. Whoever sends the transaction is credited
             the bounty of each request it executes. The requester does not have to come back, and does not choose the block.
           </li>
         </ol>
@@ -238,7 +351,7 @@ index      = ${index !== undefined ? formatIndex(index) : "—"} ${symbol} per $
           <p className="mt-3 font-mono text-xs text-muted">
             {market.queuedRequests.toString()} {market.queuedRequests === 1n ? "request is" : "requests are"} waiting
             {market.queuedRequests > 0n ? `, the oldest executable from block ${market.nextExecutableFromBlock.toLocaleString("en-US")}` : ""} · block{" "}
-            {market.blockNumber.toLocaleString("en-US")}
+            {market.blockNumber.toLocaleString("en-US")} · {market.readings.toString()} readings in the window{market.ready ? "" : ", too few for an index"}
           </p>
         ) : null}
       </Card>
@@ -310,7 +423,14 @@ ratio    = equity / notional`}</pre>
               <Row k="Close-out margin" v={`${closeout} of notional`} />
               <Row k="Liquidation penalty" v={`${penalty} of notional`} />
               <Row k="Notice" v={notice} />
+              <Row k="Reading bucket" v={bucket} />
+              <Row k="Window" v={windowText} />
+              <Row k="Readings needed for an index" v={`${needed} of ${params.windowReadings.toString()}`} />
               <Row k="Execution bounty" v={bounty} />
+              <Row k="Reading bounty" v={readingBounty} />
+              <Row k="Full readings pot" v={paidFor !== undefined && readingShare ? `${readingShare} (${paidFor.toString()} readings)` : "—"} />
+              <Row k="Price of a request, at most" v={price} />
+              <Row k="Price of a request now" v={<span data-testid="mechanics-price-now">{priceNow ?? "—"}</span>} />
             </dl>
           ) : null}
         </Card>
@@ -318,9 +438,10 @@ ratio    = equity / notional`}</pre>
 
       <Card title="No fees between positions">
         <p className="text-sm text-muted">
-          Opening and closing cost nothing beyond the execution bounty. Earlier versions charged an entry and an exit fee to pay
+          Opening and closing cost nothing beyond the price of a request, which goes to whoever executes it and whoever takes
+          the readings. Earlier versions charged an entry and an exit fee to pay
           the positions already there for trades made at an index that was about to move. The notice removes those trades, so the
-          fees are gone. Apart from profit and loss on the index, {symbol} moves between accounts in three ways only.
+          fees are gone. Apart from profit and loss on the index, {symbol} moves between accounts in four ways only.
         </p>
         <ul className="mt-3 grid list-disc gap-2 pl-5 text-sm text-muted">
           <li>
@@ -333,6 +454,11 @@ ratio    = equity / notional`}</pre>
           <li>
             <span className="text-fg">The execution bounty,</span> {bounty} for each request, from whoever made the request to whoever
             executes it. A position pays it twice: once to open and once to close.
+          </li>
+          <li>
+            <span className="text-fg">The reading bounty,</span> {readingBounty} for each reading, from the readings pot to
+            whoever makes the first call in a bucket. A request pays into the pot what it is short of full, {readingShare ?? "a fixed amount"} at
+            most and nothing when it is full. Whoever funds the pot pays into it as well.
           </li>
         </ul>
         <p className="mt-3 text-sm text-muted">The contract keeps nothing, and nobody is paid for deploying or running it.</p>
@@ -348,19 +474,20 @@ ratio    = equity / notional`}</pre>
         <ol className="mt-3 grid list-decimal gap-2 pl-5 text-sm text-muted">
           <li>
             Anyone may call liquidate on an open position whose equity is below its maintenance margin, {maintenance} of notional at
-            the current index. The index and funding are brought up to the current block first.
+            the current index. The index and funding are brought up to the current block first. The call needs an index: with too
+            few readings in the window it is refused.
           </li>
           <li>
             <span className="text-fg">Between maintenance and close-out, the call gives notice.</span> A penalty of {penalty} of
             notional is taken from the position and credited to the caller, or what the position holds above its close-out margin
-            if that is less, so that giving notice never makes a position removable. The execution bounty of {bounty} is taken from it too, for
-            the request that will close it. The position stays open, keeps its exposure and its funding, and closes {notice} later at
+            if that is less, so that giving notice never makes a position removable. The price of a request is taken from it too, for
+            the request that will close it: the rule leaves room for the most that can be, {price}, and the position pays what a request costs then. The position stays open, keeps its exposure and its funding, and closes {notice} later at
             the index of that block, like any other close. Its profit and loss up to the notice become its margin.
           </li>
           <li>
             <span className="text-fg">Notice is given once.</span> A position that is already closing, because its owner asked or
             because somebody gave notice, cannot be given notice again. An owner who requests the close before anyone gives notice
-            pays the execution bounty and not the penalty.
+            pays the price of a request and not the penalty.
           </li>
           <li>
             <span className="text-fg">Below close-out, the call removes the position.</span> When equity is below {closeout} of
@@ -410,13 +537,14 @@ ratio    = equity / notional`}</pre>
         </ol>
         <p className="mt-3 text-sm text-muted">
           Everything the contract holds is owed to somebody. Its balance equals the margin balances of all accounts, plus the two pots,
-          plus the margin of positions waiting to open, plus one bounty for each request in the queue.
+          plus the margin of positions waiting to open, plus one bounty for each request in the queue, plus the readings pot.
         </p>
         {market ? (
           <p className="mt-3 font-mono text-xs text-muted">
             Long pot {formatCoin(market.longPot)} {symbol} · short pot {formatCoin(market.shortPot)} {symbol} · margin balances{" "}
             {formatCoin(market.totalMarginBalance)} {symbol} · waiting to open {formatCoin(market.pendingMargin)} {symbol}
-            {params ? ` · bounties held ${formatCoin(market.queuedRequests * params.executionBounty, 6)} ${symbol}` : ""}
+            {params ? ` · bounties held ${formatCoin(market.queuedRequests * params.executionBounty, 6)} ${symbol}` : ""} · readings pot{" "}
+            {formatCoin(market.readingPot, 6)} {symbol}
           </p>
         ) : null}
       </Card>
@@ -447,7 +575,8 @@ ratio    = equity / notional`}</pre>
             </thead>
             <tbody className="text-fg">
               {[
-                ["Difficulty", "DIFFICULTY opcode, current block", "Consensus"],
+                ["Difficulty", "DIFFICULTY opcode, in the block of each reading", "Consensus; block producers move it, with hashrate and with timestamps"],
+                ["Readings", "The first call in each bucket, by anyone, paid from a pot that requests top up and anyone can fund", "No keeper allowlist; unpaid once the pot is empty"],
                 ["Subsidy", "ECIP-1017 schedule from block height", "Consensus"],
                 ["Mark and funding", "Open interest held in the contract", "Contract storage"],
                 ["Collateral", `Native ${symbol} held by the contract`, "No wrapper, no token"],
@@ -469,10 +598,13 @@ ratio    = equity / notional`}</pre>
 
       <Card title="Contract surface">
         <p className="text-sm text-muted">
-          Every state-changing call first brings the index and funding forward to the current block. Every call except deposit and
-          withdraw then executes up to two requests that are due and credits their bounties to the caller. Payable calls credit what
-          you send to your margin balance and then draw from it, so one transaction can fund and request a position. A plain transfer
-          to the contract is a deposit.
+          Every state-changing call first takes its bucket's reading of difficulty, if the bucket has none, and brings the index
+          and funding forward to the current block. Every call except deposit and withdraw then executes up to two requests that
+          are due and credits their bounties to the caller. The call that takes a reading is credited the reading bounty, while
+          the pot holds one. With too few readings in the window there is no index: requestOpen,
+          removeMargin and liquidate are refused, and nothing is executed. Payable calls credit what
+          you send to your margin balance and then draw from it, so one transaction can fund and request a position. fundReadings
+          is the exception: what is sent with it goes to the readings pot. A plain transfer to the contract is a deposit.
         </p>
         <h3 className="mt-4 text-xs uppercase tracking-wide text-muted">State-changing</h3>
         <pre className="mt-2 whitespace-pre-wrap break-words rounded-xl bg-bg p-4 font-mono text-xs leading-relaxed text-fg">{surface(WRITE_ORDER)}</pre>
@@ -480,10 +612,12 @@ ratio    = equity / notional`}</pre>
         <pre className="mt-2 whitespace-pre-wrap break-words rounded-xl bg-bg p-4 font-mono text-xs leading-relaxed text-fg">{surface(VIEW_ORDER)}</pre>
         <p className="mt-3 text-sm text-muted">
           Sizes have 18 decimals (1e18 is one {unit}). Ratios have 18 decimals (1e18 is 100%). requestOpen takes margin plus the
-          bounty from the caller's balance and is rejected if margin is below {initial} of notional at the index of the block that
-          mines it. requestClose takes the bounty. liquidate gives notice or removes, as described above, and returns what the caller
+          price of a request from the caller's balance and is rejected if margin is below {initial} of notional at the index of the block that
+          mines it. requestClose takes the price of a request. That price is the execution bounty and what the readings pot is short of
+          full: getMarket returns it as requestPrice for the current block, and REQUEST_PRICE is the most it can be. liquidate gives notice or removes, as described above, and returns what the caller
           was credited. poke takes the largest number of due requests to execute and returns the index
-          and how many it executed; poke(0) only brings the market forward.
+          and how many it executed; poke(0) takes a reading if the bucket has none, brings the market forward and executes
+          nothing.
         </p>
       </Card>
 
@@ -491,17 +625,32 @@ ratio    = equity / notional`}</pre>
         <ul className="grid list-disc gap-2 pl-5 text-sm text-muted">
           <li>
             <span className="text-fg">Contract risk.</span> The code is immutable and has had no external audit. The two reviews of
-            version 0.3.0 found no accounting or solvency defect, which does not show there is none. A defect cannot be patched; it
-            can only be abandoned for a new deployment.
+            version 0.3.0 found no accounting or solvency defect, which does not show there is none. The index of version 0.4.0 is
+            new code. A defect cannot be patched; it can only be abandoned for a new deployment.
           </li>
           <li>
             <span className="text-fg">You do not choose your index.</span> A position opens and closes at the index a notice after you
             ask, whatever it is. Between the request and its execution the index can move against you, and a request cannot be withdrawn.
           </li>
           <li>
-            <span className="text-fg">Index definition.</span> Subsidy only, at the block's own difficulty. Miners' actual revenue
-            also includes fees and uncle rewards, so the hedge has a small basis. A single block's difficulty is noisy: at constant
-            hashrate it wanders by about 2% around its level in the model.
+            <span className="text-fg">Index definition.</span> Subsidy only, at the mean of the difficulties read through the window.
+            Miners' actual revenue also includes fees and uncle rewards, so the hedge has a small basis. The index trails: what a
+            miner earns today is hedged at an average over the window, not at today's difficulty.
+          </li>
+          <li>
+            <span className="text-fg">Readings depend on callers.</span> The index is the mean of the readings that were taken. With
+            few callers, whoever calls chooses which buckets are read and can lean the mean by about half a percent. With none,
+            there is no index, and nothing can be opened, executed or liquidated until somebody calls. Once the index has stopped
+            it stays stopped for most of a window. Readings are paid for out of what requests pay, so while any request is
+            waiting somebody is paid to call. In a market with no requests the pot runs out unless somebody funds it, and its
+            only reader can then stop the index when that suits its own position. A bounty is also only worth collecting while
+            it is more than the gas the call costs.
+          </li>
+          <li>
+            <span className="text-fg">Whoever makes the blocks can move the index.</span> A producer with a large share of the
+            hashrate moves difficulty by how it stamps its blocks, at no cost, or by stopping, at a cost that can be small. A
+            position it holds across the change is paid by the side facing it. The open interest limit is the most a side can lose
+            that way, not a deterrent.
           </li>
           <li>
             <span className="text-fg">Counterparty depth.</span> Exposure is rationed by the lighter side. A hedge can be partly idle, and
@@ -517,13 +666,15 @@ ratio    = equity / notional`}</pre>
             charged to your side, you included.
           </li>
           <li>
-            <span className="text-fg">Predictable moves.</span> The notice is what stops a trade on a move that is already under
-            way. A move that lasts longer than the notice is still partly visible when a request is made. The figures above come from
-            a model and have not yet been checked against chain data.
+            <span className="text-fg">Predictable moves.</span> The window and the notice are what stop a trade on a move that is
+            already under way, or on the time of day. A move that lasts longer than the notice is still partly visible when a
+            request is made. The figures above come from replays on one month of ETC headers and on a model of the difficulty rule;
+            one month is one sample.
           </li>
           <li>
             <span className="text-fg">Late execution.</span> A request is executed when somebody sends a transaction after it is
-            due. If nobody else does, its owner decides when. The bounty is there so that somebody else does.
+            due, and only if there is an index then. If nobody else does, its owner decides when. The bounty is there so that
+            somebody else does.
           </li>
           <li>
             <span className="text-fg">Testnet behaviour.</span> Mordor's hashrate is tiny and one machine can move its difficulty. This

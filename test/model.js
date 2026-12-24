@@ -7,6 +7,8 @@ const ACC = 10n ** 36n;
 const MIN_SIZE = 10n ** 12n;
 /** Requests any call that touches the market executes before it acts. */
 const REQUESTS_PER_CALL = 2n;
+const INVERSE_ONE = 1n << 160n;
+const roundDiv = (a, b) => (a + b / 2n) / b;
 
 const min = (a, b) => (a < b ? a : b);
 const floorDiv = (a, b) => a / b;
@@ -30,9 +32,12 @@ function blockReward(blockNumber, eraLength) {
 class Model {
   constructor(params, deployBlock, difficulty) {
     this.p = params;
-    this.difficulty = difficulty;
+    // The reading of each bucket that has one, and the last bucket a call was made in.
+    this.readings = new Map([[this.bucketOf(deployBlock), roundDiv(INVERSE_ONE, difficulty)]]);
+    this.lastBucket = this.bucketOf(deployBlock);
+    this.inverse = roundDiv(INVERSE_ONE, difficulty);
     this.lastBlock = deployBlock;
-    this.lastIndex = this.indexOf(deployBlock, difficulty);
+    this.lastIndex = this.indexOf(deployBlock, this.inverse);
     this.long = { oi: 0n, pending: 0n, pot: 0n, acc: 0n };
     this.short = { oi: 0n, pending: 0n, pot: 0n, acc: 0n };
     this.positions = new Map();
@@ -43,10 +48,17 @@ class Model {
     // How many requests have been executed: where the oldest one waiting stands in the list of all.
     this.executed = 0n;
     this.pendingMargin = 0n;
+    // What requests have paid for readings and no reading has yet been paid from.
+    this.readingPot = 0n;
     this.balances = new Map();
     this.total = 0n;
     // How often the unusual paths ran, so a test can require that they did.
     this.stats = {
+      readings: 1,
+      paidReadings: 0,
+      partReadings: 0,
+      fills: 0,
+      notReady: 0,
       capped: 0,
       shortfalls: 0,
       surpluses: 0,
@@ -68,16 +80,85 @@ class Model {
       positions: new Map([...this.positions].map(([id, pos]) => [id, { ...pos }])),
       ids: [...this.ids],
       requests: this.requests.map((r) => ({ ...r })),
+      readings: new Map(this.readings),
       balances: new Map(this.balances),
       stats: { ...this.stats },
     });
     return copy;
   }
 
-  indexOf(blockNumber, difficulty) {
-    return difficulty === 0n
-      ? 0n
-      : (86_400n * this.p.unitHashrate * blockReward(blockNumber, this.p.eraLength)) / difficulty;
+  bucketOf(blockNumber) {
+    return blockNumber / this.p.readingBlocks;
+  }
+
+  /** The index at a block's reward and a mean of inverse difficulties. */
+  indexOf(blockNumber, inverse) {
+    return roundDiv(86_400n * this.p.unitHashrate * blockReward(blockNumber, this.p.eraLength) * inverse, INVERSE_ONE);
+  }
+
+  /** The readings of the window that ends with the bucket of `blockNumber`. */
+  window(blockNumber) {
+    const bucket = this.bucketOf(blockNumber);
+    const values = [];
+    for (let b = bucket; b > bucket - this.p.windowReadings && b >= 0n; b--) {
+      if (this.readings.has(b)) values.push(this.readings.get(b));
+    }
+    return values;
+  }
+
+  /** The most a request costs besides margin: its execution, and the readings of its notice and a window. */
+  price() {
+    return this.p.executionBounty + this.readingFee();
+  }
+
+  /** What a request has to leave in the readings pot. */
+  readingFee() {
+    return this.p.readingBounty * (this.p.noticeBlocks / this.p.readingBlocks + this.p.windowReadings);
+  }
+
+  /** Fills the pot to that, and returns what a request pays in all: the fill and its execution. */
+  payForRequest() {
+    const full = this.readingFee();
+    const fee = this.readingPot < full ? full - this.readingPot : 0n;
+    this.readingPot += fee;
+    if (fee > 0n && fee < full) this.stats.fills++;
+    return this.p.executionBounty + fee;
+  }
+
+  /** What a request made now would pay, after the reading its own call would take. */
+  requestPrice() {
+    const left = this.readingPot - this.readingDue;
+    const full = this.readingFee();
+    return this.p.executionBounty + (left < full ? full - left : 0n);
+  }
+
+  /**
+   * The first call in a bucket reads the block's difficulty, if it has one, and `who` is paid
+   * for it from the readings pot while the pot holds anything. Without `who` nobody is paid:
+   * that is a view, which records in `readingDue` what a caller would be.
+   */
+  read(blockNumber, difficulty, who) {
+    this.readingDue = 0n;
+    const bucket = this.bucketOf(blockNumber);
+    if (bucket === this.lastBucket) return;
+    this.lastBucket = bucket;
+    if (difficulty === 0n) return;
+    this.readings.set(bucket, roundDiv(INVERSE_ONE, difficulty));
+    this.stats.readings++;
+    const paid = min(this.p.readingBounty, this.readingPot);
+    this.readingDue = paid;
+    if (who !== undefined && paid !== 0n) {
+      this.readingPot -= paid;
+      this.credit(who, paid);
+      this.stats.paidReadings++;
+      if (paid < this.p.readingBounty) this.stats.partReadings++;
+    }
+    // Nothing older than the window is looked at again.
+    for (const b of this.readings.keys()) if (b <= bucket - this.p.windowReadings) this.readings.delete(b);
+  }
+
+  ready(blockNumber) {
+    return BigInt(this.window(blockNumber).length) >= this.p.minReadings;
   }
 
   skew() {
@@ -103,20 +184,37 @@ class Model {
     return skew >= 0n ? this.lastIndex + premium : this.lastIndex - premium;
   }
 
-  /** Brings the market forward to `blockNumber`, where the chain's difficulty is `difficulty`. */
-  accrue(blockNumber, difficulty) {
+  /**
+   * Takes a reading if one is due and brings the market forward to `blockNumber`, where the
+   * chain's difficulty is `difficulty`. Returns false, and leaves the market where it was, if the
+   * window holds too few readings for an index.
+   */
+  accrue(blockNumber, difficulty, who) {
     const elapsed = blockNumber - this.lastBlock;
-    if (elapsed === 0n) return;
+    this.readingDue = 0n;
+    if (elapsed === 0n) return this.ready(blockNumber);
 
-    const before = this.difficulty;
-    // A block with no difficulty to read leaves the index where it was.
-    if (difficulty !== 0n) this.difficulty = difficulty;
-    const index = this.indexOf(blockNumber, this.difficulty);
+    this.read(blockNumber, difficulty, who);
+    const values = this.window(blockNumber);
+    if (BigInt(values.length) < this.p.minReadings) {
+      this.stats.notReady++;
+      return false;
+    }
+    const before = this.inverse;
+    this.inverse = roundDiv(
+      values.reduce((a, b) => a + b, 0n),
+      BigInt(values.length),
+    );
+    const index = this.indexOf(blockNumber, this.inverse);
     // The earlier index at this block's reward: a change of era between the two moves nothing.
     const previous = this.indexOf(blockNumber, before);
     this.lastIndex = index;
     this.lastBlock = blockNumber;
+    this.settleAccrual(elapsed, index, previous);
+    return true;
+  }
 
+  settleAccrual(elapsed, index, previous) {
     const matched = min(this.long.oi, this.short.oi);
     if (matched === 0n) return;
     // Positive: shorts pay longs.
@@ -180,8 +278,11 @@ class Model {
   }
 
   /** Accrual and the requests any call executes before it acts. */
-  touch(ctx, who) {
-    this.accrue(ctx.block, ctx.difficulty);
+  touch(ctx, who, needsIndex = false) {
+    if (!this.accrue(ctx.block, ctx.difficulty, who)) {
+      if (needsIndex) revert("IndexNotReady");
+      return;
+    }
     this.advance(ctx.block, who, REQUESTS_PER_CALL);
   }
 
@@ -223,12 +324,27 @@ class Model {
     // A closing position has paid for its request. One that is not has to pay for it out of
     // what it would be paid, and still be at the line afterwards, or there is no notice to give.
     if (pos.closeFrom !== 0n) return this.equity(pos) < line;
-    const bounty = this.p.executionBounty;
-    return this.equity(pos) - bounty < line || this.closeValue(pos) < bounty;
+    const price = this.price();
+    return this.equity(pos) - price < line || this.closeValue(pos) < price;
   }
 
-  /** Whether `liquidate` would succeed: notice can be given once, removal whenever it is due. */
+  /**
+   * The market as the contract's views report it at a block: brought forward if there is an
+   * index, and otherwise where it was, with the last index restated at that block's reward.
+   */
+  view(blockNumber, difficulty) {
+    const copy = this.clone();
+    copy.hasIndex = copy.accrue(blockNumber, difficulty);
+    if (!copy.hasIndex) copy.lastIndex = copy.indexOf(blockNumber, copy.inverse);
+    return copy;
+  }
+
+  /**
+   * Whether `liquidate` would succeed: notice can be given once, removal whenever it is due, and
+   * neither without an index.
+   */
   liquidatable(pos) {
+    if (this.hasIndex === false) return false;
     if (!pos.active || this.equity(pos) >= this.maintenance(pos)) return false;
     return this.closeout(pos) || pos.closeFrom === 0n;
   }
@@ -258,6 +374,7 @@ class Model {
       this.long.pot +
       this.short.pot +
       this.pendingMargin +
+      this.readingPot +
       BigInt(this.requests.length) * this.p.executionBounty
     );
   }
@@ -285,25 +402,32 @@ class Model {
   // --- Actions. Each takes the block the transaction is mined in and that block's difficulty. ---
 
   poke(ctx, who, max) {
-    this.accrue(ctx.block, ctx.difficulty);
+    if (!this.accrue(ctx.block, ctx.difficulty, who)) return 0n;
     return this.advance(ctx.block, who, max);
   }
 
   deposit(ctx, who, value) {
     if (value === 0n) revert("ZeroAmount");
-    this.accrue(ctx.block, ctx.difficulty);
+    this.accrue(ctx.block, ctx.difficulty, who);
     this.credit(who, value);
+  }
+
+  /** Anyone may add to the pot. The call takes a reading like any other, and is paid before it pays. */
+  fundReadings(ctx, who, value) {
+    if (value === 0n) revert("ZeroAmount");
+    this.accrue(ctx.block, ctx.difficulty, who);
+    this.readingPot += value;
   }
 
   withdraw(ctx, who, amount) {
     if (amount === 0n) revert("ZeroAmount");
-    this.accrue(ctx.block, ctx.difficulty);
+    this.accrue(ctx.block, ctx.difficulty, who);
     this.debit(who, amount);
   }
 
   requestOpen(ctx, who, isLong, size, margin, value) {
     this.credit(who, value);
-    this.touch(ctx, who);
+    this.touch(ctx, who, true);
     const index = this.lastIndex;
     if (index === 0n) revert("IndexUnavailable");
     if (size < MIN_SIZE) revert("SizeTooSmall");
@@ -313,7 +437,7 @@ class Model {
     if (notional < this.p.minNotional) revert("NotionalTooSmall");
     if (margin < ceilDiv(notional * this.p.initialMarginRatio, WAD)) revert("InsufficientMargin");
 
-    this.debit(who, margin + this.p.executionBounty);
+    this.debit(who, margin + this.payForRequest());
     side.pending += size;
     this.pendingMargin += margin;
     const id = this.nextId++;
@@ -340,7 +464,7 @@ class Model {
     if (pos.owner !== who) revert("NotPositionOwner");
     if (!pos.active) revert("NotActive");
     if (pos.closeFrom !== 0n) revert("CloseAlreadyRequested");
-    this.debit(who, this.p.executionBounty);
+    this.debit(who, this.payForRequest());
     pos.closeFrom = ctx.block + this.p.noticeBlocks;
     this.requests.push({ id, from: pos.closeFrom, isClose: true });
   }
@@ -359,7 +483,7 @@ class Model {
 
   removeMargin(ctx, who, id, amount) {
     if (amount === 0n) revert("ZeroAmount");
-    this.touch(ctx, who);
+    this.touch(ctx, who, true);
     const pos = this.position(id);
     if (pos.owner !== who) revert("NotPositionOwner");
     if (!pos.active) revert("NotActive");
@@ -374,7 +498,7 @@ class Model {
   }
 
   liquidate(ctx, who, id) {
-    this.touch(ctx, who);
+    this.touch(ctx, who, true);
     const pos = this.position(id);
     if (!pos.active) revert("NotActive");
     if (this.equity(pos) >= this.maintenance(pos)) revert("NotLiquidatable");
@@ -387,13 +511,14 @@ class Model {
       // The penalty, or less: not more than the position would be paid after its request, and
       // not so much that it is left below its close-out margin.
       const line = (this.notional(pos) * this.p.closeoutMarginRatio) / WAD;
-      const payable = this.closeValue(pos) - this.p.executionBounty;
-      const aboveLine = equity - this.p.executionBounty - line;
+      const payable = this.closeValue(pos) - this.price();
+      const aboveLine = equity - this.price() - line;
       const bounty = min(penalty, min(payable, aboveLine));
       if (bounty < penalty) this.stats.shortNotices++;
-      pos.margin = equity - bounty - this.p.executionBounty;
+      const price = this.payForRequest();
+      pos.margin = equity - bounty - price;
       pos.entryAcc = side.acc;
-      side.pot -= bounty + this.p.executionBounty;
+      side.pot -= bounty + price;
       pos.closeFrom = ctx.block + this.p.noticeBlocks;
       this.requests.push({ id, from: pos.closeFrom, isClose: true });
       this.stats.notices++;
@@ -415,4 +540,4 @@ class Model {
   }
 }
 
-module.exports = { Model, ModelRevert, MIN_SIZE, REQUESTS_PER_CALL };
+module.exports = { Model, ModelRevert, MIN_SIZE, REQUESTS_PER_CALL, INVERSE_ONE };

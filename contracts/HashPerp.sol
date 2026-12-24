@@ -12,13 +12,22 @@ import {Hashprice} from "./libraries/Hashprice.sol";
 ///
 /// @dev Mechanism (see docs/mechanism.md for the derivations):
 ///
-///  Index. `index = 86400 * unitHashrate * blockReward(height) / difficulty`, in wei per unit of
-///  hashrate per day: what a unit of hashrate earns at this block's difficulty. `blockReward` is
-///  the ECIP-1017 schedule and `difficulty` is the DIFFICULTY opcode of the block that reads it.
-///  ETC's difficulty rule moves difficulty by whole 2048ths from one block to the next: up by
-///  at most two, and down by one for every nine seconds the block is late, at most 99 after
-///  fifteen minutes without a block. The block's own value therefore needs no smoothing and is
-///  never out of date.
+///  Index. A unit of hashrate earns `86400 * unitHashrate * blockReward(height) / difficulty` a
+///  day at one block's difficulty. `blockReward` is the ECIP-1017 schedule and `difficulty` is the
+///  DIFFICULTY opcode of the block that reads it. The index is that figure at this block's reward
+///  and the mean of one over difficulty across a window of readings, a day's worth on ETC: the
+///  window is cut into buckets of `readingBlocks` blocks and the first call in a bucket reads the
+///  difficulty of its block. Hashrate follows the hour of the day, and an index at one block's
+///  difficulty would carry the hour; a mean over a day does not. While the window holds fewer
+///  than `minReadings` readings there is no index: nothing is executed, liquidated or accrued
+///  until enough calls have been made, and anyone can make them.
+///
+///  Readings are paid for. Every request, besides the bounty for its execution, fills a pot up
+///  to a reading bounty for each bucket of its notice and of one window more. The caller that
+///  takes a bucket's reading is paid one bounty from that pot. So for as long as any request is
+///  waiting, a bucket nobody has read is money for whoever reads it, and no one account can
+///  stop the index by keeping quiet; and requests pay, between them, what readers were paid.
+///  With no request for longer than that the pot runs out and readings are a favour again.
 ///
 ///  Settlement follows difficulty only. At an era boundary the reward, and with it the index,
 ///  falls by a fifth in one block. That step is known years ahead, so it is left out of profit
@@ -30,8 +39,9 @@ import {Hashprice} from "./libraries/Hashprice.sol";
 ///  the contract cannot owe more than it holds.
 ///
 ///  Notice. Nothing is opened or closed at the index of the block that asks. Difficulty follows
-///  hashrate over hours, so the direction of the index is partly public before it moves, and a
-///  trade at the current index would be a trade on that. A position is requested, and becomes
+///  hashrate over hours and the mean follows difficulty over its window, so the direction of the
+///  index is partly public before it moves, and a trade at the current index would be a trade on
+///  that. The notice has to outlast the window for the same reason. A position is requested, and becomes
 ///  active `noticeBlocks` later at the index of that time; a close is requested, and happens
 ///  `noticeBlocks` later at the index of that time. Requests are binding and are executed first
 ///  in, first out, by whoever touches the contract once they are due, for a bounty the requester
@@ -48,7 +58,8 @@ import {Hashprice} from "./libraries/Hashprice.sol";
 ///  The heavier side pays `rate * effectiveSize * index` per funding interval and the lighter side
 ///  receives it: like profit and loss, funding accrues on the matched size only, so nobody pays
 ///  for exposure they do not have. Skew is what prices a scarce counterparty. There is no other
-///  fee between positions, and the contract keeps nothing.
+///  fee between positions, and the contract keeps nothing: what a request pays goes to whoever
+///  executes it and whoever takes the readings.
 ///
 ///  Solvency. A pot can never go negative: a transfer out of a pot is capped at the pot, and a
 ///  position leaving a side is paid at most what the side holds. A position that leaves with
@@ -76,6 +87,12 @@ contract HashPerp is ReentrancyGuard {
         uint256 unitHashrate;
         /// Blocks between a request to open or close and the earliest block it is executed in.
         uint256 noticeBlocks;
+        /// Blocks in one bucket of the index's window. The first call in a bucket reads difficulty.
+        uint256 readingBlocks;
+        /// Buckets in the window: the index is the mean of the readings in the last this many.
+        uint256 windowReadings;
+        /// Readings the window must hold for there to be an index.
+        uint256 minReadings;
         /// Length of one funding interval, in blocks.
         uint256 fundingIntervalBlocks;
         /// Equity required to open, and to remain after removing margin, as a fraction of notional.
@@ -101,6 +118,9 @@ contract HashPerp is ReentrancyGuard {
         uint256 maxOpenInterest;
         /// Wei a request pays to whoever executes it.
         uint256 executionBounty;
+        /// Wei paid to whoever takes a bucket's reading, while the readings pot holds it. Every
+        /// request leaves the pot holding the readings of its notice and of one window more.
+        uint256 readingBounty;
     }
 
     /// @dev One side of the market.
@@ -135,6 +155,21 @@ contract HashPerp is ReentrancyGuard {
         uint64 closeFromBlock;
     }
 
+    /// @dev The reading of one bucket. Buckets are numbered from one: zero is a slot never used.
+    struct Reading {
+        uint64 bucket;
+        /// `Hashprice.inverse` of the difficulty read.
+        uint192 inverse;
+    }
+
+    /// @dev The window as of the last bucket a call was made in.
+    struct Window {
+        uint64 bucket;
+        /// Readings in the window and their sum.
+        uint16 count;
+        uint176 sum;
+    }
+
     /// @dev A request waiting for its notice to run out. Requests are executed in the order made.
     struct Request {
         uint64 positionId;
@@ -159,9 +194,10 @@ contract HashPerp is ReentrancyGuard {
         uint256 maintenanceMargin;
         /// Size that currently carries index exposure.
         uint256 effectiveSize;
-        /// Whether `liquidate` would succeed in this block.
+        /// Whether `liquidate` would succeed in this block. Never while there is no index.
         bool liquidatable;
-        /// Whether it would remove the position at once, and not give notice for it.
+        /// Whether its equity is below the close-out margin, where `liquidate` removes the
+        /// position at once and does not give notice for it.
         bool closeout;
     }
 
@@ -174,8 +210,13 @@ contract HashPerp is ReentrancyGuard {
         int256 fundingRate;
         /// (longOI - shortOI) / (longOI + shortOI), 18 decimals.
         int256 skew;
-        /// The difficulty the index is computed from: this block's.
+        /// This block's difficulty, and what the index would be at it alone.
         uint256 difficulty;
+        uint256 spotIndex;
+        /// Readings in the window as of this block. With fewer than `minReadings` there is no
+        /// index: `ready` is false and `index` is the last one there was.
+        uint256 readings;
+        bool ready;
         uint256 blockReward;
         uint256 longOpenInterest;
         uint256 shortOpenInterest;
@@ -187,6 +228,15 @@ contract HashPerp is ReentrancyGuard {
         /// Margin of the positions that are not yet active.
         uint256 pendingMargin;
         uint256 totalMarginBalance;
+        /// Wei held to pay for readings, and what a call in this block would be credited from it
+        /// for taking this bucket's reading: nothing if the bucket has one. A call that reverts
+        /// takes no reading and is paid nothing.
+        uint256 readingPot;
+        uint256 readingDue;
+        /// What a request made in this block takes from the caller's balance besides margin: the
+        /// execution bounty and what the pot is short of, after the reading such a call would
+        /// take and be credited. At most `REQUEST_PRICE`.
+        uint256 requestPrice;
         uint256 positionCount;
         /// Requests not yet executed, how many of them are due as of this block, and the first
         /// block the oldest of them can be executed in (zero when there is none).
@@ -200,6 +250,12 @@ contract HashPerp is ReentrancyGuard {
     struct Accrual {
         uint256 index;
         uint256 difficulty;
+        /// Mean of the window's readings, the window itself, and whether this block adds one.
+        uint256 inverse;
+        Window window;
+        bool read;
+        /// The window holds enough readings for an index.
+        bool ready;
         int256 longAcc;
         int256 shortAcc;
         uint256 longPot;
@@ -223,10 +279,16 @@ contract HashPerp is ReentrancyGuard {
     uint256 public constant MIN_SIZE = 1e12;
     /// @dev Bound on `MAX_OPEN_INTEREST` (1e12 units). The arithmetic is checked against it.
     uint256 internal constant OPEN_INTEREST_BOUND = 1e30;
+    /// @dev The first call after a silence looks at one stored reading for every bucket that has
+    ///      begun since the last call, up to a window of them. This bounds what that call costs.
+    uint256 internal constant MAX_WINDOW_READINGS = 256;
 
     uint256 public immutable ERA_LENGTH;
     uint256 public immutable UNIT_HASHRATE;
     uint256 public immutable NOTICE_BLOCKS;
+    uint256 public immutable READING_BLOCKS;
+    uint256 public immutable WINDOW_READINGS;
+    uint256 public immutable MIN_READINGS;
     uint256 public immutable FUNDING_INTERVAL_BLOCKS;
     uint256 public immutable INITIAL_MARGIN_RATIO;
     uint256 public immutable MAINTENANCE_MARGIN_RATIO;
@@ -240,6 +302,15 @@ contract HashPerp is ReentrancyGuard {
     uint256 public immutable MAX_OPEN_INTEREST;
     /// @notice Wei a request pays to whoever executes it.
     uint256 public immutable EXECUTION_BOUNTY;
+    /// @notice Wei paid to the caller that takes a bucket's reading, out of `readingPot`.
+    uint256 public immutable READING_BOUNTY;
+    /// @notice The most a request costs besides margin: the execution bounty, and a reading
+    ///         bounty for every bucket of the notice and of one window more. A request pays the
+    ///         execution bounty and whatever `readingPot` is short of those readings, so the
+    ///         reading of every bucket is paid in full for as long as any request is waiting out
+    ///         its notice, and requests together pay what readers are paid. `getMarket` returns
+    ///         what a request made in the current block pays.
+    uint256 public immutable REQUEST_PRICE;
 
     /// @notice Requests any call that touches the market executes before it acts, when they are
     ///         due. `poke` executes as many as its caller asks for.
@@ -253,6 +324,10 @@ contract HashPerp is ReentrancyGuard {
     mapping(address account => uint256 balance) public marginBalance;
     /// @notice Sum of every account's withdrawable balance.
     uint256 public totalMarginBalance;
+    /// @notice Wei held to pay for readings. Each request fills it to
+    ///         `REQUEST_PRICE - EXECUTION_BOUNTY`, `fundReadings` adds to it, and each reading
+    ///         takes `READING_BOUNTY` from it, or what is left.
+    uint256 public readingPot;
 
     Side internal _long;
     Side internal _short;
@@ -268,8 +343,10 @@ contract HashPerp is ReentrancyGuard {
     /// @notice Margin of the positions that are not yet active, in wei.
     uint256 public pendingMargin;
 
-    /// @notice Difficulty as of `lastAccrualBlock`.
-    uint256 public lastDifficulty;
+    mapping(uint256 slot => Reading reading) internal _readings;
+    Window internal _window;
+    /// @notice Mean of the window's readings as of `lastAccrualBlock`, as `Hashprice.inverse`.
+    uint256 public lastInverse;
     /// @notice Index as of `lastAccrualBlock`.
     uint256 public lastIndex;
     /// @notice Last block the market was brought forward in.
@@ -327,6 +404,17 @@ contract HashPerp is ReentrancyGuard {
     /// @param netToLongs Wei moved between the pots. Positive: shorts paid longs.
     /// @param capped The losing pot could not cover the full amount.
     event Accrued(uint256 indexed blockNumber, uint256 index, uint256 difficulty, int256 netToLongs, bool capped);
+    /// @notice The first call in a bucket read `difficulty`. The window now holds `readings`, and
+    ///         `reader` was credited `paid` wei from the readings pot.
+    event DifficultyRead(
+        uint256 indexed bucket,
+        uint256 difficulty,
+        uint256 readings,
+        address indexed reader,
+        uint256 paid
+    );
+    /// @notice `from` added `amount` wei to the readings pot.
+    event ReadingsFunded(address indexed from, uint256 amount);
     /// @param amount Wei spread over the positions that remain on the side. Negative: a loss the
     ///        leaving position could not cover, or the part of a liquidation bounty it could not
     ///        pay. Positive: equity the leaving position was not paid.
@@ -342,6 +430,7 @@ contract HashPerp is ReentrancyGuard {
     error InsufficientBalance(uint256 available, uint256 required);
     error TransferFailed();
     error IndexUnavailable();
+    error IndexNotReady(uint256 readings, uint256 required);
     error SizeTooSmall();
     error NotionalTooSmall(uint256 notional, uint256 minimum);
     error OpenInterestCap();
@@ -366,6 +455,12 @@ contract HashPerp is ReentrancyGuard {
             p.unitHashrate > 1e18 ||
             p.noticeBlocks == 0 ||
             p.noticeBlocks > 1e6 ||
+            p.readingBlocks == 0 ||
+            p.minReadings == 0 ||
+            p.minReadings > p.windowReadings ||
+            p.windowReadings > MAX_WINDOW_READINGS ||
+            p.readingBlocks > p.noticeBlocks ||
+            p.readingBlocks * p.windowReadings > p.noticeBlocks ||
             p.fundingIntervalBlocks == 0 ||
             p.fundingIntervalBlocks > 1e6 ||
             p.maintenanceMarginRatio == 0 ||
@@ -379,12 +474,16 @@ contract HashPerp is ReentrancyGuard {
             p.fundingCap > WAD ||
             p.maxOpenInterest < MIN_SIZE ||
             p.maxOpenInterest > OPEN_INTEREST_BOUND ||
-            p.executionBounty > 1 ether
+            p.executionBounty > 1 ether ||
+            p.readingBounty > 1 ether
         ) revert InvalidParams();
 
         ERA_LENGTH = p.eraLength;
         UNIT_HASHRATE = p.unitHashrate;
         NOTICE_BLOCKS = p.noticeBlocks;
+        READING_BLOCKS = p.readingBlocks;
+        WINDOW_READINGS = p.windowReadings;
+        MIN_READINGS = p.minReadings;
         FUNDING_INTERVAL_BLOCKS = p.fundingIntervalBlocks;
         INITIAL_MARGIN_RATIO = p.initialMarginRatio;
         MAINTENANCE_MARGIN_RATIO = p.maintenanceMarginRatio;
@@ -396,15 +495,27 @@ contract HashPerp is ReentrancyGuard {
         MIN_NOTIONAL = p.minNotional;
         MAX_OPEN_INTEREST = p.maxOpenInterest;
         EXECUTION_BOUNTY = p.executionBounty;
+        READING_BOUNTY = p.readingBounty;
+        REQUEST_PRICE = p.executionBounty + p.readingBounty * (p.noticeBlocks / p.readingBlocks + p.windowReadings);
 
         // On a proof-of-stake chain the DIFFICULTY opcode returns a random 256-bit value and the
         // index would be meaningless. Refuse to deploy there.
         uint256 difficulty = _difficulty();
         if (difficulty == 0 || difficulty > type(uint128).max) revert NotProofOfWork();
 
-        lastDifficulty = difficulty;
+        // The first reading. The index starts from it, and is ready when one reading is enough.
+        uint256 bucket = block.number / p.readingBlocks + 1;
+        uint256 inverse = Hashprice.inverse(difficulty);
+        _readings[bucket % p.windowReadings] = Reading({bucket: uint64(bucket), inverse: uint192(inverse)});
+        _window = Window({bucket: uint64(bucket), count: 1, sum: uint176(inverse)});
+        emit DifficultyRead(bucket, difficulty, 1, address(0), 0);
+        lastInverse = inverse;
         lastAccrualBlock = block.number;
-        uint256 index = Hashprice.index(Hashprice.blockReward(block.number, p.eraLength), difficulty, p.unitHashrate);
+        uint256 index = Hashprice.fromInverse(
+            Hashprice.blockReward(block.number, p.eraLength),
+            inverse,
+            p.unitHashrate
+        );
         // An era length or a unit that puts the index at zero here would leave a market nobody
         // can open a position in.
         if (index == 0) revert IndexUnavailable();
@@ -420,14 +531,17 @@ contract HashPerp is ReentrancyGuard {
     // State-changing functions
     // ---------------------------------------------------------------------------------------------
 
-    /// @notice Brings the index and funding forward to this block and executes up to
-    ///         `maxRequests` requests that are due, oldest first. Anyone may call it, and the
-    ///         caller is credited the bounty of each request it executes.
-    /// @return index The index as of this block.
+    /// @notice Reads difficulty if this is the first call in its bucket, brings the index and
+    ///         funding forward to this block and executes up to `maxRequests` requests that are
+    ///         due, oldest first. Anyone may call it, and the caller is credited the bounty of
+    ///         each request it executes, and the reading bounty if it took the reading and the
+    ///         pot holds one. While the window holds too few readings it only reads.
+    /// @return index The index as of this block, or the last there was.
     /// @return executed Requests executed.
     function poke(uint256 maxRequests) external nonReentrant returns (uint256 index, uint256 executed) {
-        index = _accrue();
-        executed = _advance(index, maxRequests);
+        bool ready;
+        (index, ready) = _accrue();
+        if (ready) executed = _advance(index, maxRequests);
     }
 
     /// @notice Adds `msg.value` to the caller's withdrawable balance.
@@ -435,6 +549,17 @@ contract HashPerp is ReentrancyGuard {
         if (msg.value == 0) revert ZeroAmount();
         _accrue();
         _credit(msg.sender, msg.value);
+    }
+
+    /// @notice Adds `msg.value` to the readings pot, to pay whoever takes the readings to come.
+    ///         It is not returned. For whoever wants the index kept up when no request is
+    ///         paying for it: without an index nothing can be requested, so this is the only
+    ///         way to pay for the readings that bring one back.
+    function fundReadings() external payable nonReentrant {
+        if (msg.value == 0) revert ZeroAmount();
+        _accrue();
+        readingPot += msg.value;
+        emit ReadingsFunded(msg.sender, msg.value);
     }
 
     /// @notice Sends `amount` of the caller's withdrawable balance to the caller.
@@ -450,7 +575,8 @@ contract HashPerp is ReentrancyGuard {
 
     /// @notice Requests a position. It becomes active `NOTICE_BLOCKS` from now, at the index of
     ///         the block that executes the request, whatever that index is: the request cannot be
-    ///         withdrawn. `margin` and the execution bounty are taken from the caller's balance;
+    ///         withdrawn. `margin` and the price of the request, `REQUEST_PRICE` at most, are
+    ///         taken from the caller's balance;
     ///         any `msg.value` is credited to that balance first.
     /// @param isLong True to receive the index, false to pay it.
     /// @param size Hashrate units, 18 decimals.
@@ -460,8 +586,7 @@ contract HashPerp is ReentrancyGuard {
     /// @return id The position's id.
     function requestOpen(bool isLong, uint256 size, uint256 margin) external payable nonReentrant returns (uint256 id) {
         _credit(msg.sender, msg.value);
-        uint256 index = _accrue();
-        _advance(index, REQUESTS_PER_CALL);
+        uint256 index = _accrueReady();
 
         if (index == 0) revert IndexUnavailable();
         if (size < MIN_SIZE) revert SizeTooSmall();
@@ -474,7 +599,7 @@ contract HashPerp is ReentrancyGuard {
         uint256 required = Math.mulDiv(notional, INITIAL_MARGIN_RATIO, WAD, Math.Rounding.Ceil);
         if (margin < required) revert InsufficientMargin(margin, required);
 
-        _debit(msg.sender, margin + EXECUTION_BOUNTY);
+        _debit(msg.sender, margin + EXECUTION_BOUNTY + _fillReadingPot());
         side.pending += size;
         pendingMargin += margin;
 
@@ -500,19 +625,18 @@ contract HashPerp is ReentrancyGuard {
     /// @notice Requests the close of the caller's active position. It is closed `NOTICE_BLOCKS`
     ///         from now, at the index of the block that executes the request, and what it is then
     ///         worth is credited to the caller's balance. The request cannot be withdrawn, and the
-    ///         position keeps its exposure until then. The execution bounty is taken from the
+    ///         position keeps its exposure until then. The price of the request is taken from the
     ///         caller's balance; any `msg.value` is credited to that balance first.
     function requestClose(uint256 positionId) external payable nonReentrant {
         _credit(msg.sender, msg.value);
-        uint256 index = _accrue();
-        _advance(index, REQUESTS_PER_CALL);
+        _accrueAndAdvance();
 
         Position storage p = _position(positionId);
         if (p.owner != msg.sender) revert NotPositionOwner();
         if (!p.active) revert NotActive(positionId);
         if (p.closeFromBlock != 0) revert CloseAlreadyRequested(positionId);
 
-        _debit(msg.sender, EXECUTION_BOUNTY);
+        _debit(msg.sender, EXECUTION_BOUNTY + _fillReadingPot());
         _queueClose(positionId, p);
     }
 
@@ -521,8 +645,7 @@ contract HashPerp is ReentrancyGuard {
     function addMargin(uint256 positionId, uint256 amount) external payable nonReentrant {
         _credit(msg.sender, msg.value);
         if (amount == 0) revert ZeroAmount();
-        uint256 index = _accrue();
-        _advance(index, REQUESTS_PER_CALL);
+        _accrueAndAdvance();
         Position storage p = _position(positionId);
         if (p.owner != msg.sender) revert NotPositionOwner();
 
@@ -540,8 +663,7 @@ contract HashPerp is ReentrancyGuard {
     ///         position must still meet the initial margin ratio at the current index afterwards.
     function removeMargin(uint256 positionId, uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
-        uint256 index = _accrue();
-        _advance(index, REQUESTS_PER_CALL);
+        uint256 index = _accrueReady();
         Position storage p = _position(positionId);
         if (p.owner != msg.sender) revert NotPositionOwner();
         if (!p.active) revert NotActive(positionId);
@@ -578,8 +700,7 @@ contract HashPerp is ReentrancyGuard {
     ///         position with nothing left is still worth removing.
     /// @return bounty Wei credited to the caller.
     function liquidate(uint256 positionId) external nonReentrant returns (uint256 bounty) {
-        uint256 index = _accrue();
-        _advance(index, REQUESTS_PER_CALL);
+        uint256 index = _accrueReady();
         Position storage p = _position(positionId);
         if (!p.active) revert NotActive(positionId);
         Side storage side = p.isLong ? _long : _short;
@@ -600,9 +721,12 @@ contract HashPerp is ReentrancyGuard {
         if (p.closeFromBlock != 0) revert CloseAlreadyRequested(positionId);
         bounty = Math.min(penalty, spare);
         // The position's gains and losses so far become its margin, less what it pays.
-        p.margin = (uint256(current) - bounty - EXECUTION_BOUNTY).toUint128();
+        // It pays for its request like any other: at most `REQUEST_PRICE`, which is what
+        // `spare` has left room for.
+        uint256 price = EXECUTION_BOUNTY + _fillReadingPot();
+        p.margin = (uint256(current) - bounty - price).toUint128();
         p.entryAcc = side.acc;
-        side.pot -= bounty + EXECUTION_BOUNTY;
+        side.pot -= bounty + price;
         _queueClose(positionId, p);
         _credit(msg.sender, bounty);
         emit LiquidationNotice(positionId, p.owner, msg.sender, current, bounty, index);
@@ -613,6 +737,9 @@ contract HashPerp is ReentrancyGuard {
     // ---------------------------------------------------------------------------------------------
 
     /// @notice The hashprice index as of this block, in wei per unit of hashrate per day.
+    /// @dev While the window holds fewer than `MIN_READINGS` readings there is no index, and this
+    ///      and every other view report the market at the last index there was, taken at this
+    ///      block's reward. `getMarket` returns `ready`, which says whether there is one now.
     function getIndex() external view returns (uint256) {
         return _computeAccrual().index;
     }
@@ -649,6 +776,8 @@ contract HashPerp is ReentrancyGuard {
     /// @dev Accrual is brought forward to this block; the queue is not. While `dueRequests()` is
     ///      not zero the next call that touches the market executes some of them first, and the
     ///      position's exposed size, and with it what it gains and pays from then on, can change.
+    ///      While there is no index the figures are those at the last one, taken at this
+    ///      block's reward, and nothing is `liquidatable`.
     function previewPosition(uint256 positionId) external view returns (PositionView memory) {
         _position(positionId);
         return _view(positionId, _computeAccrual());
@@ -678,6 +807,7 @@ contract HashPerp is ReentrancyGuard {
 
     /// @notice Number of queued requests that are due as of this block: what `poke` would execute
     ///         and be paid for. A transaction is mined in a later block and may find more.
+    /// @dev Counted by the notice alone. While there is no index none of them is executed.
     function dueRequests() public view returns (uint256) {
         uint256 first = nextRequest;
         uint256 low = first;
@@ -720,6 +850,13 @@ contract HashPerp is ReentrancyGuard {
         m.fundingRate = _fundingRate(longOi, shortOi);
         m.skew = _skew(longOi, shortOi);
         m.difficulty = a.difficulty;
+        m.spotIndex = Hashprice.fromInverse(
+            Hashprice.blockReward(block.number, ERA_LENGTH),
+            Hashprice.inverse(a.difficulty),
+            UNIT_HASHRATE
+        );
+        m.readings = a.window.count;
+        m.ready = a.ready;
         m.blockReward = Hashprice.blockReward(block.number, ERA_LENGTH);
         m.longOpenInterest = longOi;
         m.shortOpenInterest = shortOi;
@@ -729,6 +866,11 @@ contract HashPerp is ReentrancyGuard {
         m.shortPot = a.shortPot;
         m.pendingMargin = pendingMargin;
         m.totalMarginBalance = totalMarginBalance;
+        m.readingPot = readingPot;
+        if (a.read) m.readingDue = Math.min(READING_BOUNTY, readingPot);
+        uint256 full = REQUEST_PRICE - EXECUTION_BOUNTY;
+        uint256 left = readingPot - m.readingDue;
+        m.requestPrice = EXECUTION_BOUNTY + (left < full ? full - left : 0);
         m.positionCount = _ids.length;
         m.queuedRequests = queuedRequests();
         m.dueRequests = dueRequests();
@@ -743,6 +885,9 @@ contract HashPerp is ReentrancyGuard {
                 eraLength: ERA_LENGTH,
                 unitHashrate: UNIT_HASHRATE,
                 noticeBlocks: NOTICE_BLOCKS,
+                readingBlocks: READING_BLOCKS,
+                windowReadings: WINDOW_READINGS,
+                minReadings: MIN_READINGS,
                 fundingIntervalBlocks: FUNDING_INTERVAL_BLOCKS,
                 initialMarginRatio: INITIAL_MARGIN_RATIO,
                 maintenanceMarginRatio: MAINTENANCE_MARGIN_RATIO,
@@ -753,7 +898,8 @@ contract HashPerp is ReentrancyGuard {
                 fundingCap: FUNDING_CAP,
                 minNotional: MIN_NOTIONAL,
                 maxOpenInterest: MAX_OPEN_INTEREST,
-                executionBounty: EXECUTION_BOUNTY
+                executionBounty: EXECUTION_BOUNTY,
+                readingBounty: READING_BOUNTY
             });
     }
 
@@ -767,12 +913,59 @@ contract HashPerp is ReentrancyGuard {
         return block.prevrandao;
     }
 
-    /// @dev Brings the market forward to this block and writes the result.
-    function _accrue() internal returns (uint256) {
-        if (block.number == lastAccrualBlock) return lastIndex;
+    /// @dev Brings the market forward and executes the requests an ordinary call executes, or
+    ///      reverts if there is no index to do it at.
+    function _accrueReady() internal returns (uint256 index) {
+        bool ready;
+        (index, ready) = _accrue();
+        if (!ready) revert IndexNotReady(_window.count, MIN_READINGS);
+        _advance(index, REQUESTS_PER_CALL);
+    }
+
+    /// @dev Fills the readings pot to what a request has to leave in it, a bounty for each bucket
+    ///      of a notice and of one window more, and returns what that took.
+    function _fillReadingPot() internal returns (uint256 fee) {
+        uint256 full = REQUEST_PRICE - EXECUTION_BOUNTY;
+        uint256 pot = readingPot;
+        if (pot < full) {
+            fee = full - pot;
+            readingPot = full;
+        }
+    }
+
+    /// @dev The same for a call that needs no index: without one it executes nothing.
+    function _accrueAndAdvance() internal {
+        (uint256 index, bool ready) = _accrue();
+        if (ready) _advance(index, REQUESTS_PER_CALL);
+    }
+
+    /// @dev Takes this bucket's reading if it has none, and brings the market forward to this
+    ///      block if the window holds enough readings. Writes the result.
+    /// @return index The index as of this block, or the last there was.
+    /// @return ready Whether there is an index as of this block.
+    function _accrue() internal returns (uint256, bool) {
+        if (block.number == lastAccrualBlock) return (lastIndex, _window.count >= MIN_READINGS);
 
         Accrual memory a = _computeAccrual();
-        lastDifficulty = a.difficulty;
+        if (a.window.bucket != _window.bucket) {
+            _window = a.window;
+            if (a.read) {
+                _readings[a.window.bucket % WINDOW_READINGS] = Reading({
+                    bucket: a.window.bucket,
+                    inverse: uint192(Hashprice.inverse(a.difficulty))
+                });
+                // The reading is paid for whether or not there is an index yet: readings are
+                // what brings one back.
+                uint256 paid = Math.min(READING_BOUNTY, readingPot);
+                if (paid != 0) {
+                    readingPot -= paid;
+                    _credit(msg.sender, paid);
+                }
+                emit DifficultyRead(a.window.bucket, a.difficulty, a.window.count, msg.sender, paid);
+            }
+        }
+        if (!a.ready) return (a.index, false);
+        lastInverse = a.inverse;
         lastIndex = a.index;
         lastAccrualBlock = block.number;
         if (a.netToLongs != 0) {
@@ -782,7 +975,36 @@ contract HashPerp is ReentrancyGuard {
             _short.pot = a.shortPot;
         }
         emit Accrued(block.number, a.index, a.difficulty, a.netToLongs, a.capped);
-        return a.index;
+        return (a.index, true);
+    }
+
+    /// @dev The window as of this block: readings that have left it dropped, and this block's
+    ///      difficulty added if its bucket has no reading. A block with no difficulty adds none.
+    function _read(uint256 difficulty) internal view returns (Window memory w, bool read) {
+        w = _window;
+        uint256 bucket = block.number / READING_BLOCKS + 1;
+        uint256 last = w.bucket;
+        if (bucket == last) return (w, false);
+
+        uint256 size = WINDOW_READINGS;
+        if (bucket - last >= size) {
+            w.count = 0;
+            w.sum = 0;
+        } else {
+            // Bucket `b` takes the slot of bucket `b - size`, the one that leaves as `b` begins.
+            for (uint256 b = last + 1; b <= bucket; ++b) {
+                Reading memory r = _readings[b % size];
+                if (r.bucket != 0 && r.bucket + size == b) {
+                    w.sum -= uint176(r.inverse);
+                    --w.count;
+                }
+            }
+        }
+        w.bucket = uint64(bucket);
+        if (difficulty == 0) return (w, false);
+        w.sum += uint176(Hashprice.inverse(difficulty));
+        ++w.count;
+        read = true;
     }
 
     /// @dev The market as of this block, from stored state. Nothing here can revert for any state
@@ -793,19 +1015,30 @@ contract HashPerp is ReentrancyGuard {
         a.longPot = _long.pot;
         a.shortPot = _short.pot;
 
-        uint256 previous = lastDifficulty;
-        a.difficulty = previous;
+        a.index = lastIndex;
+        a.inverse = lastInverse;
+        a.difficulty = _difficulty();
         uint256 elapsed = block.number - lastAccrualBlock;
         if (elapsed == 0) {
-            a.index = lastIndex;
+            a.window = _window;
+            a.ready = a.window.count >= MIN_READINGS;
             return a;
         }
 
+        (a.window, a.read) = _read(a.difficulty);
         uint256 reward = Hashprice.blockReward(block.number, ERA_LENGTH);
-        // A block with no difficulty to read leaves the index where it was.
-        uint256 current = _difficulty();
-        if (current != 0) a.difficulty = current;
-        a.index = Hashprice.index(reward, a.difficulty, UNIT_HASHRATE);
+        if (a.window.count < MIN_READINGS) {
+            // Without enough readings there is no index, and the market stays where it was. What
+            // is reported is the last index at this block's reward, which is what the next
+            // accrual will measure from: within an era, `lastIndex`.
+            a.index = Hashprice.fromInverse(reward, a.inverse, UNIT_HASHRATE);
+            return a;
+        }
+        a.ready = true;
+
+        uint256 previous = a.inverse;
+        a.inverse = (uint256(a.window.sum) + a.window.count / 2) / a.window.count;
+        a.index = Hashprice.fromInverse(reward, a.inverse, UNIT_HASHRATE);
 
         uint256 longOi = _long.openInterest;
         uint256 shortOi = _short.openInterest;
@@ -815,7 +1048,7 @@ contract HashPerp is ReentrancyGuard {
         // Profit and loss on the matched size. Positive: longs gain. The earlier index is taken at
         // this block's reward, so that a change of era between the two moves nothing: within an
         // era this is `lastIndex`.
-        uint256 prev = Hashprice.index(reward, previous, UNIT_HASHRATE);
+        uint256 prev = Hashprice.fromInverse(reward, previous, UNIT_HASHRATE);
         int256 owed =
             a.index >= prev
                 ? int256(Math.mulDiv(matched, a.index - prev, WAD))
@@ -1010,8 +1243,8 @@ contract HashPerp is ReentrancyGuard {
         if (above < 0) return (maintenance, true, 0);
         if (closing) return (maintenance, false, 0);
         uint256 most = Math.min(uint256(above), pot);
-        if (most < EXECUTION_BOUNTY) return (maintenance, true, 0);
-        spare = most - EXECUTION_BOUNTY;
+        if (most < REQUEST_PRICE) return (maintenance, true, 0);
+        spare = most - REQUEST_PRICE;
     }
 
     /// @dev What a position with `equity` is paid when it leaves a side holding `pot`.
@@ -1096,8 +1329,9 @@ contract HashPerp is ReentrancyGuard {
                 isLong ? a.longPot : a.shortPot,
                 p.closeFromBlock != 0
             );
-            // Notice can be given once. A position that is closing can only be removed.
-            v.liquidatable = v.closeout || p.closeFromBlock == 0;
+            // Notice can be given once. A position that is closing can only be removed. Neither
+            // can be done while there is no index.
+            v.liquidatable = a.ready && (v.closeout || p.closeFromBlock == 0);
         }
     }
 

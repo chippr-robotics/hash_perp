@@ -17,7 +17,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const hre = require("hardhat");
-const { DEFAULT_FACTORY, FACTORY_CREATION_CODE, loadParams, resolveSalt, plan } = require("./create2");
+const { DEFAULT_FACTORY, FACTORY_CREATION_CODE, loadParams, requestPrice, resolveSalt, plan } = require("./create2");
 
 const root = path.resolve(__dirname, "..", "..");
 
@@ -39,12 +39,30 @@ async function chainCheck(ethers, params) {
   // What one side can hold at its limit, in coin and in block rewards. The second is what to
   // weigh against a miner's cost of moving the index (docs/security.md, trust assumptions).
   const capNotional = (params.maxOpenInterest * index) / 10n ** 18n;
+  // The index's window and the notice in hours, at the chain's block time over the last notice.
+  // The window is there to average out the day, so on a chain meant to hold value it has to be
+  // a day long.
+  const windowBlocks = params.readingBlocks * params.windowReadings;
+  let blockSeconds = null;
+  if (number > params.noticeBlocks) {
+    const past = await ethers.provider.send("eth_getBlockByNumber", [
+      ethers.toQuantity(number - params.noticeBlocks),
+      false,
+    ]);
+    blockSeconds = Number(BigInt(block.timestamp) - BigInt(past.timestamp)) / Number(params.noticeBlocks);
+  }
+  const hours = (blocks) => (blockSeconds === null ? null : (Number(blocks) * blockSeconds) / 3600);
   return {
     number,
     difficulty,
     era,
     reward,
     index,
+    blockSeconds,
+    windowBlocks,
+    windowHours: hours(windowBlocks),
+    noticeHours: hours(params.noticeBlocks),
+    readyHours: hours(params.readingBlocks * (params.minReadings - 1n)),
     capNotional,
     capInRewards: capNotional / reward,
     proofOfWork: difficulty > 0n && difficulty < 2n ** 128n,
@@ -76,7 +94,35 @@ async function main() {
   const check = await chainCheck(ethers, params);
   console.log(`\nLatest block     ${check.number} (era ${check.era}, reward ${ethers.formatEther(check.reward)})`);
   console.log(`Difficulty       ${check.difficulty}`);
-  console.log(`Starting index   ${ethers.formatEther(check.index)} per ${unitLabel(params.unitHashrate)} per day`);
+  console.log(
+    `This block       ${ethers.formatEther(check.index)} per ${unitLabel(params.unitHashrate)} per day ` +
+      "(the index is the mean of such figures over its window)",
+  );
+  if (check.blockSeconds !== null) {
+    const h = (x) => `${x.toFixed(1)} hours`;
+    console.log(`Block time       ${check.blockSeconds.toFixed(2)} s over the last ${params.noticeBlocks} blocks`);
+    console.log(
+      `Index window     ${check.windowBlocks} blocks, ${h(check.windowHours)}: ${params.windowReadings} readings, ` +
+        `one for each ${params.readingBlocks} blocks`,
+    );
+    console.log(`Notice           ${params.noticeBlocks} blocks, ${h(check.noticeHours)}`);
+    console.log(
+      `A request costs  ${ethers.formatEther(requestPrice(params))} at most: ${ethers.formatEther(params.executionBounty)} ` +
+        `to whoever executes it, and what the pot is short of ${ethers.formatEther(params.readingBounty)} for each of the ` +
+        `${params.noticeBlocks / params.readingBlocks + params.windowReadings} readings of a notice and one window`,
+    );
+    console.log(
+      `First index      once ${params.minReadings} buckets have been called in: ${h(check.readyHours)} after ` +
+        "deployment at the earliest. Nothing can be opened before.",
+    );
+    if (Math.abs(check.windowHours - 24) > 1.2) {
+      console.log(
+        "WARNING: the index's window is more than 5% off 24 hours at this block time. An index over such a " +
+          "window carries the hour of the day (docs/mechanism.md, section 1). Acceptable for a functional " +
+          "test only.",
+      );
+    }
+  }
   if (!check.proofOfWork) {
     throw new Error(
       "The latest block's difficulty is zero or not a proof-of-work value. The constructor would revert.",
@@ -96,8 +142,9 @@ async function main() {
   }
   if (check.capInRewards > 500n) {
     console.log(
-      "WARNING: a side can hold more than 500 block rewards of notional. Above roughly 1,500 a miner " +
-        "is paid to pause hashrate before its own close (docs/security.md). Lower maxOpenInterest.",
+      "WARNING: a side can hold more than 500 block rewards of notional. Above roughly a window's worth " +
+        `(${check.windowBlocks}) a miner is paid to pause hashrate before its own close (docs/security.md). ` +
+        "Lower maxOpenInterest.",
     );
   }
 

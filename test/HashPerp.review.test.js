@@ -16,6 +16,12 @@ const {
   mine,
 } = require("./helpers");
 const { loadParams } = require("../scripts/deploy/create2");
+
+// The deployment's parameters with readings unpaid, as every version replayed here had them: a
+// reading bounty credits whoever calls first in a bucket, and the figures below are what the
+// index, the notice and the queue do to a position, to the wei, with nothing else in them.
+// Paid readings have their own tests in HashPerp.readings.test.js.
+const ETC = { ...loadParams("etc"), readingBounty: 0n };
 const { expectedPath } = require("./etc-difficulty");
 
 // The findings of the adversarial reviews of v0.1.0 and v0.2.0 (docs/security.md), replayed
@@ -23,10 +29,15 @@ const { expectedPath } = require("./etc-difficulty");
 // the attack the review demonstrated and requires that it no longer pays. Where a review measured
 // a figure, the test says what it was.
 
+// The reviews of v0.1.0 to v0.3.0 were of an index at one block's difficulty and a notice of
+// 6,600 blocks. Their replays keep both, so that what they pin about the queue, the notice and
+// liquidation is still what the review saw. The index of v0.4.0 has its own section at the end.
+const ONE_BLOCK = { noticeBlocks: 6_600n, readingBlocks: 1n, windowReadings: 1n, minReadings: 1n };
+
 async function market(overrides = {}) {
   const signers = (await ethers.getSigners()).slice(0, 6);
   for (const s of signers) await setBalance(s.address, 10n ** 27n);
-  const perp = await deployPerp({ ...loadParams("etc"), ...overrides });
+  const perp = await deployPerp({ ...ETC, ...ONE_BLOCK, ...overrides });
   return { perp, signers, p: await paramsOf(perp) };
 }
 
@@ -67,6 +78,21 @@ async function openAt(perp, who, isLong, size, percent = 150n, executor) {
   return open(perp, who, isLong, size, { margin: (((size * index) / WAD) * percent) / 100n + 10n ** 12n, executor });
 }
 
+// Mean of ln(difficulty), less its daily mean, by UTC hour, from a month of ETC headers (blocks
+// 25,783,750 to 25,983,750): hashrate follows the hour of the day.
+const BY_HOUR = [
+  0.01817, 0.02226, 0.01916, 0.01733, 0.01145, 0.0099, 0.00965, 0.01148, 0.01078, 0.00735, 0.00525, 0.00293, 0.00114,
+  -0.0015, -0.00166, -0.00424, -0.01447, -0.02404, -0.03369, -0.02924, -0.01634, -0.00238, 0.00679, 0.01342,
+];
+const DAY = 6400; // blocks in 24 hours at the chain's 13.5 s
+const atHour = (hour, day) => day * DAY + Math.round((hour * DAY) / 24);
+/** Difficulty, as a multiple of the default, `offset` blocks after 00 UTC of day 0. */
+function profile(offset) {
+  const hours = ((offset % DAY) * 24) / DAY;
+  const [a, b] = [BY_HOUR[Math.floor(hours) % 24], BY_HOUR[(Math.floor(hours) + 1) % 24]];
+  return Math.exp(a + (b - a) * (hours - Math.floor(hours)));
+}
+
 describe("HashPerp review findings: v0.1.0", function () {
   this.timeout(300_000);
 
@@ -98,7 +124,7 @@ describe("HashPerp review findings: v0.1.0", function () {
 
   describe("2. the era boundary", function () {
     it("pays a short that becomes active in the last block of an era nothing for the step", async function () {
-      const notice = loadParams("etc").noticeBlocks;
+      const notice = ONE_BLOCK.noticeBlocks;
       const boundary = (await blockNumber()) + 4n * notice;
       const { perp, signers, p } = await market({ eraLength: boundary });
       const [alice, miner, attacker, keeper] = signers;
@@ -705,23 +731,9 @@ describe("HashPerp v0.3.0: open", function () {
   // its daily mean at 01 UTC and 3.4% below it at 18 UTC, many standard errors apart. That is
   // known a notice ahead, and a year ahead. A long that asks a day before to open at 01 UTC, and
   // asks at 17 UTC to close a notice later at 18 UTC the next day, holds across the rise of the
-  // index and takes it from whoever is matched.
+  // index and takes it from whoever is matched. This is the index of one block, as v0.3.0 had
+  // it; the same trade against the index of v0.4.0 is in the last section.
   describe("difficulty follows the hour of the day, and a notice does not hide the hour", function () {
-    // Mean of ln(difficulty), less its daily mean, by UTC hour, from those headers.
-    const BY_HOUR = [
-      0.01817, 0.02226, 0.01916, 0.01733, 0.01145, 0.0099, 0.00965, 0.01148, 0.01078, 0.00735, 0.00525, 0.00293,
-      0.00114, -0.0015, -0.00166, -0.00424, -0.01447, -0.02404, -0.03369, -0.02924, -0.01634, -0.00238, 0.00679,
-      0.01342,
-    ];
-    const DAY = 6400; // blocks in 24 hours at the chain's 13.5 s
-    const atHour = (hour, day) => day * DAY + Math.round((hour * DAY) / 24);
-    /** Difficulty, as a multiple of the default, `offset` blocks after 00 UTC of day 0. */
-    function profile(offset) {
-      const hours = ((offset % DAY) * 24) / DAY;
-      const [a, b] = [BY_HOUR[Math.floor(hours) % 24], BY_HOUR[(Math.floor(hours) + 1) % 24]];
-      return Math.exp(a + (b - a) * (hours - Math.floor(hours)));
-    }
-
     async function run(traderSize) {
       const { perp, signers, p } = await market();
       const [standing, hedger, trader, keeper] = signers;
@@ -882,6 +894,315 @@ describe("HashPerp v0.3.0: open", function () {
       await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 260n);
       await perp.connect(keeper).poke(0);
       expect(await perp.previewEquity(long.id)).to.equal(before);
+    });
+  });
+});
+
+// The index of v0.4.0, at the parameters in scripts/deploy/params/etc.json: the mean of one over
+// difficulty across the last 32 buckets of 200 blocks, about a day, with a notice of 13,200.
+describe("HashPerp v0.4.0: the index is the mean of a day of readings", function () {
+  this.timeout(900_000);
+
+  async function etc() {
+    const signers = (await ethers.getSigners()).slice(0, 6);
+    for (const s of signers) await setBalance(s.address, 10n ** 27n);
+    const perp = await deployPerp(ETC);
+    // Offsets are counted from the first block of a bucket, so that every run reads the same
+    // blocks of the day.
+    const t0 = (((await blockNumber()) + 1n) / 200n + 1n) * 200n;
+    return { perp, signers, p: await paramsOf(perp), t0 };
+  }
+
+  /**
+   * Walks the chain from `from` to `to`, in blocks after `t0`. At every hundredth block, and at
+   * every block that has an event, difficulty is set to `difficulty(offset)` and a call is made
+   * in the same block: the event, or a keeper's poke. Every bucket of 200 blocks gets its reading.
+   */
+  async function walk({ perp, t0, keeper }, from, to, difficulty, events = {}, each = null) {
+    // An event with no call of its own is a block the keeper calls in.
+    const marks = new Set(
+      Object.keys(events)
+        .map(Number)
+        .filter((o) => o >= from && o <= to),
+    );
+    marks.add(to);
+    for (let o = Math.ceil(from / 100) * 100; o <= to; o += 100) marks.add(o);
+    for (const o of [...marks].sort((a, b) => a - b)) {
+      await mineTo(t0 + BigInt(o));
+      const send = events[o] ?? (() => perp.connect(keeper).poke(5, GAS));
+      const [, receipt] = await sameBlock([() => perp.setDifficulty(scaled(difficulty(o)), GAS), send]);
+      if (each) await each(o, receipt);
+    }
+  }
+
+  const pct = (x, of, digits = 2) => `${(Number((x * 10_000_000n) / of) / 100_000).toFixed(digits)}%`;
+
+  describe("the hour of the day", function () {
+    // The trade of the section above, against this index. A position cannot ask to close before
+    // it is active, so it is held a notice at least: opened at 01 UTC, closed at 18 UTC two
+    // days later, across the same rise of the block's own index.
+    async function run(traderSize) {
+      const market = await etc();
+      const { perp, signers, p } = market;
+      const [standing, hedger, trader, keeper] = signers;
+      market.keeper = keeper;
+      const notice = Number(p.noticeBlocks);
+      const size = 500n * UNIT;
+
+      // A day of readings before anything can be asked.
+      await walk(market, 0, DAY, profile);
+      expect((await perp.getMarket()).ready).to.equal(true);
+      const start = await perp.getIndex();
+      const margin = (who) => 3n * ((who * start) / WAD);
+      const ask = (who, isLong, amount) => () =>
+        perp
+          .connect(who)
+          .requestOpen(isLong, amount, margin(amount), { value: margin(amount) + p.executionBounty, ...GAS });
+      const opens = atHour(1, 4);
+      const closes = atHour(18, 6);
+      const events = {
+        [DAY + 10]: ask(standing, true, size),
+        [DAY + 20]: ask(hedger, false, size),
+        [opens]: undefined,
+        [closes]: undefined,
+      };
+      if (traderSize !== 0n) {
+        events[opens - notice] = ask(trader, true, traderSize);
+        events[closes - notice] = () => perp.connect(trader).requestClose(3n, { value: p.executionBounty, ...GAS });
+      }
+      const seen = {};
+      const spot = [];
+      await walk(market, DAY + 1, closes, profile, events, async (o) => {
+        if (o === opens || o === closes) {
+          const view = await perp.getMarket();
+          seen[o] = { index: view.index, spot: view.spotIndex, long: await perp.previewEquity(1n) };
+        }
+        if (o > opens) spot.push((await perp.getMarket()).index);
+      });
+      expect(closes - notice).to.be.gte(opens);
+      expect(await perp.positionCount()).to.equal(2);
+      const entry = seen[opens].index;
+      const range = spot.reduce((a, x) => (x > a ? x : a), 0n) - spot.reduce((a, x) => (x < a ? x : a), 2n ** 255n);
+      return {
+        entry,
+        move: seen[closes].index - entry,
+        spotMove: seen[closes].spot - seen[opens].spot,
+        range,
+        standing: seen[closes].long - seen[opens].long,
+        trader: traderSize === 0n ? 0n : (await balance(perp, trader)) - margin(traderSize),
+        notional: (traderSize * entry) / WAD,
+        standingNotional: (size * entry) / WAD,
+      };
+    }
+
+    it("pays a position timed to the hour nothing: it pays funding for having tried", async function () {
+      const alone = await run(0n);
+      const small = await run(50n * UNIT);
+      const equal = await run(500n * UNIT);
+      if (process.env.HASHPERP_REVIEW_VERBOSE) {
+        console.log(
+          `      01 UTC to 18 UTC two days later: one block's index +${pct(alone.spotMove, alone.entry)}, the mean ` +
+            `${pct(alone.move, alone.entry, 4)} (range over the hold ${pct(alone.range, alone.entry, 4)}); trader of 50 units ` +
+            `${pct(small.trader, small.notional)}, of 500 units ${pct(equal.trader, equal.notional)} of its notional; the long ` +
+            `that was there ${pct(alone.standing, alone.standingNotional)} alone, ` +
+            `${pct(equal.standing, equal.standingNotional)} beside 500 units`,
+        );
+      }
+      // The index of one block still rises 5.7% between those hours.
+      expect(alone.spotMove).to.be.gt((alone.entry * 55n) / 1000n);
+      // The mean of a day does not move with the hour at all: not between those blocks, and not
+      // at any block between them.
+      expect(alone.range).to.be.lt(alone.entry / 10_000n);
+      // The timed long made its side the heavier one and paid funding for it. In v0.3.0 it took
+      // 5.1% of its notional, or 2.5% at this size.
+      expect(small.trader).to.be.lt(0n);
+      expect(small.trader).to.be.gt(-small.notional / 100n);
+      expect(equal.trader).to.be.lt(0n);
+      expect(equal.trader).to.be.gt((-equal.notional * 3n) / 100n);
+      // The long that was there loses nothing to it but the same funding, which the shorts get.
+      expect(alone.standing).to.be.closeTo(0n, alone.standingNotional / 10_000n);
+      expect(equal.standing).to.be.gt((-equal.standingNotional * 3n) / 100n);
+    });
+  });
+
+  describe("the trend of difficulty, and the mean's own lag", function () {
+    it("leaves a long that asks after hashrate falls 20% with none of the move", async function () {
+      const market = await etc();
+      const { perp, signers, p } = market;
+      const [victim, counterparty, attacker, keeper] = signers;
+      market.keeper = keeper;
+      const notice = Number(p.noticeBlocks);
+      const size = 100n * UNIT;
+
+      await walk(market, 0, DAY, () => 1);
+      const entry = await perp.getIndex();
+      const notional = (size * entry) / WAD;
+      const margin = 4n * notional;
+      const ask = (who, isLong) => () =>
+        perp.connect(who).requestOpen(isLong, size, margin, { value: margin + p.executionBounty, ...GAS });
+
+      // Hashrate falls 20% at block `fall`, after the two that hold through are active.
+      // Difficulty then follows the expected path of ETC's rule.
+      const fall = DAY + 200 + notice;
+      const path = expectedPath(0.8, 2 * notice + 400);
+      const difficulty = (o) => (o < fall ? 1 : path[o - fall]);
+      // 100 blocks in, block times have made the fall plain. The attacker asks for a long, and
+      // asks to close as soon as it is active.
+      const active = fall + 100 + notice;
+      const closing = active + 1 + notice;
+      const events = {
+        [DAY + 10]: ask(victim, false),
+        [DAY + 20]: ask(counterparty, true),
+        [fall + 100]: ask(attacker, true),
+        [active + 1]: () => perp.connect(attacker).requestClose(3n, { value: p.executionBounty, ...GAS }),
+        [closing]: undefined,
+      };
+      const seen = {};
+      await walk(market, DAY + 1, closing, difficulty, events, async (o) => {
+        if ([fall + 100, active, closing].includes(o)) {
+          const view = await perp.getMarket();
+          seen[o] = { index: view.index, spot: view.spotIndex };
+        }
+      });
+      const asked = seen[fall + 100];
+      const opened = seen[active];
+      const final = seen[closing];
+      expect(await perp.positionCount()).to.equal(2);
+
+      // The index rose 25% in all. When the attacker asked, one block's index had started and
+      // the mean had not: all of the move was still to come.
+      expect(final.index).to.be.gt((entry * 1249n) / 1000n);
+      expect(asked.spot).to.be.gt((entry * 1005n) / 1000n);
+      expect(asked.index).to.be.lt((entry * 1001n) / 1000n);
+      // What was left when its position became active: a twentieth of a percent.
+      expect(final.index - opened.index).to.be.lt(entry / 2000n);
+      const gain = (await balance(perp, attacker)) - margin;
+      if (process.env.HASHPERP_REVIEW_VERBOSE) {
+        console.log(
+          `      index +${pct(final.index - entry, entry)} in all, +${pct(final.index - asked.index, entry)} after the ask, ` +
+            `+${pct(final.index - opened.index, entry, 4)} after the position became active; attacker ` +
+            `${pct(gain, notional, 3)} of notional`,
+        );
+      }
+      // For that remainder it paid two bounties and a notice of funding from the heavier side.
+      expect(gain).to.be.lt(0n);
+    });
+
+    it("needs the notice to be longer than the window: with one of 6,600 blocks the long is paid", async function () {
+      // The same, with the notice v0.3.0 had. The mean is still a day behind when the position
+      // becomes active, and what is left of the move is there to take.
+      const signers = (await ethers.getSigners()).slice(0, 6);
+      for (const s of signers) await setBalance(s.address, 10n ** 27n);
+      const perp = await deployPerp({ ...ETC, noticeBlocks: 6_600n });
+      const market = { perp, signers, p: await paramsOf(perp), t0: (await blockNumber()) + 1n, keeper: signers[3] };
+      const [victim, counterparty, attacker] = signers;
+      const { p } = market;
+      const notice = 6_600;
+      const size = 100n * UNIT;
+      await walk(market, 0, DAY, () => 1);
+      const entry = await perp.getIndex();
+      const notional = (size * entry) / WAD;
+      const margin = 4n * notional;
+      const ask = (who, isLong) => () =>
+        perp.connect(who).requestOpen(isLong, size, margin, { value: margin + p.executionBounty, ...GAS });
+      const fall = DAY + 200 + notice;
+      const path = expectedPath(0.8, 4 * notice);
+      const active = fall + 100 + notice;
+      const closing = active + 1 + notice;
+      const events = {
+        [DAY + 10]: ask(victim, false),
+        [DAY + 20]: ask(counterparty, true),
+        [fall + 100]: ask(attacker, true),
+        [active + 1]: () => perp.connect(attacker).requestClose(3n, { value: p.executionBounty, ...GAS }),
+      };
+      await walk(market, DAY + 1, closing, (o) => (o < fall ? 1 : path[o - fall]), events);
+      const gain = (await balance(perp, attacker)) - margin;
+      if (process.env.HASHPERP_REVIEW_VERBOSE) console.log(`      attacker ${pct(gain, notional)} of notional`);
+      expect(gain).to.be.gt(notional / 100n);
+    });
+  });
+
+  describe("a miner that stops", function () {
+    it("moves the mean by two percent where it moves one block's index by eight", async function () {
+      const market = await etc();
+      const { perp, signers } = market;
+      market.keeper = signers[3];
+      await walk(market, 0, DAY, () => 1);
+      const entry = await perp.getIndex();
+
+      // 30% of hashrate stops for 300 blocks and comes back.
+      const stop = DAY + 200;
+      const down = expectedPath(0.7, 300);
+      const low = down[300];
+      const back = expectedPath(1 / low, 3 * DAY);
+      const difficulty = (o) => (o < stop ? 1 : o <= stop + 300 ? down[o - stop] : low * back[o - stop - 300]);
+      let [mean, spot] = [0n, 0n];
+      await walk(market, DAY + 1, stop + 2 * DAY, difficulty, {}, async () => {
+        const view = await perp.getMarket();
+        if (view.index - entry > mean) mean = view.index - entry;
+        if (view.spotIndex - entry > spot) spot = view.spotIndex - entry;
+      });
+      if (process.env.HASHPERP_REVIEW_VERBOSE) {
+        console.log(`      most the index rose: one block's ${pct(spot, entry)}, the mean ${pct(mean, entry)}`);
+      }
+      // Difficulty is back within a day, and so is the mean: the readings taken while it was
+      // low stay in the window that long.
+      expect(spot).to.be.gt((entry * 8n) / 100n);
+      expect(mean).to.be.gt((entry * 15n) / 1000n);
+      expect(mean).to.be.lt((entry * 25n) / 1000n);
+    });
+  });
+
+  describe("who takes the readings", function () {
+    // The mean is of the readings that were taken. With one party calling, that party chooses
+    // which buckets have one, down to the 24 of 32 an index needs.
+    async function meanOf(reads) {
+      const market = await etc();
+      const { perp, signers } = market;
+      market.keeper = signers[3];
+      const [, , attacker] = signers;
+      let taken = 0;
+      let refused = 0;
+      const { t0 } = market;
+      for (let o = 0; o <= 3 * DAY; o += 100) {
+        const first = (t0 + BigInt(o)) % 200n < 100n;
+        const hour = ((o % DAY) * 24) / DAY;
+        const who = reads(first, hour);
+        if (!who) continue;
+        await mineTo(t0 + BigInt(o));
+        const [, receipt] = await sameBlock([
+          () => perp.setDifficulty(scaled(profile(o)), GAS),
+          () => perp.connect(who === "attacker" ? attacker : market.keeper).poke(0, GAS),
+        ]);
+        const read = eventsOf(perp, receipt, "DifficultyRead").length;
+        if (who === "attacker") refused += 1 - read;
+        taken += read;
+      }
+      const view = await perp.getMarket();
+      return { index: view.index, readings: view.readings, ready: view.ready, taken, refused };
+    }
+
+    it("lets a market's only caller lean the mean by half a percent, and nobody once another calls first", async function () {
+      const all = await meanOf((first) => (first ? "keeper" : null));
+      expect(all.readings).to.equal(32n);
+      // The only caller leaves out the six hours in which difficulty is highest.
+      const leaning = await meanOf((first, hour) => (first && !(hour >= 22 || hour < 4) ? "attacker" : null));
+      expect(leaning.ready).to.equal(true);
+      expect(leaning.readings).to.be.gte(24n);
+      const lean = leaning.index - all.index;
+      // With a keeper calling in the first half of every bucket, the same caller changes nothing
+      // by calling in the second half, whenever it likes.
+      const kept = await meanOf((first, hour) => (first ? "keeper" : hour >= 22 || hour < 4 ? null : "attacker"));
+      if (process.env.HASHPERP_REVIEW_VERBOSE) {
+        console.log(
+          `      mean with ${leaning.readings} of 32 readings chosen: +${pct(lean, all.index, 3)}; ` +
+            `beside a keeper: ${kept.refused} of the same caller's calls took no reading`,
+        );
+      }
+      expect(lean).to.be.gt((all.index * 3n) / 1000n);
+      expect(lean).to.be.lt((all.index * 12n) / 1000n);
+      expect(kept.index).to.equal(all.index);
+      expect(kept.refused).to.be.gt(50);
     });
   });
 });

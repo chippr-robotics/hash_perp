@@ -20,11 +20,27 @@ export function Card({ title, aside, children, className }: { title?: string; as
 
 export type Tone = "jade" | "copper" | "neutral";
 
-export function Stat({ label, value, unit, hint, tone = "neutral", className }: { label: string; value: string; unit: string; hint?: string; tone?: Tone; className?: string }) {
+export function Stat({
+  label,
+  value,
+  unit,
+  hint,
+  tone = "neutral",
+  className,
+  testId,
+}: {
+  label: string;
+  value: string;
+  unit: string;
+  hint?: ReactNode;
+  tone?: Tone;
+  className?: string;
+  testId?: string;
+}) {
   return (
     <div className={cn("min-w-0 rounded-2xl border border-line bg-surface px-4 py-3", className)}>
       <div className="text-xs uppercase tracking-wide text-muted">{label}</div>
-      <div className="mt-1 truncate font-mono text-lg font-medium text-fg sm:text-xl" title={value}>
+      <div className="mt-1 truncate font-mono text-lg font-medium text-fg sm:text-xl" title={value} data-testid={testId}>
         {value}
       </div>
       <div className="mt-1 text-xs text-muted">{unit}</div>

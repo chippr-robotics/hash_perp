@@ -1,57 +1,95 @@
 # Mechanism
 
 This document states what the contract does and why, including where it departs from a textbook
-perpetual. It describes v0.3.0. The contract source is the authority; section names below match its
+perpetual. It describes v0.4.0. The contract source is the authority; section names below match its
 comments.
 
 Figures marked "model" come from `scripts/research/assumptions.js`, which simulates ETC's
-difficulty rule with random block times. They are not measurements of the chain. Statistics from
-chain data have been asked for and are not in yet; where they disagree with the model, the figures
-here are the ones to replace.
+difficulty rule with random block times. They are not measurements of the chain. Figures marked
+"headers" come from 200,001 ETC block headers, blocks 25,783,750 to 25,983,750, 31 days
+([security.md](security.md#against-the-chain)). Figures marked "replay" come from
+`test/HashPerp.review.test.js`, which runs the contract itself at ETC's parameters.
 
 ## 1. Index
 
 ```
 era(n)        = (n − 1) / eraLength                      ECIP-1017
 blockReward   = 5 coin × (4/5)^era                       one truncating division
-index         = 86400 × unitHashrate × blockReward / difficulty
+index         = 86400 × unitHashrate × blockReward × mean(1 / difficulty)
 ```
 
 A miner with hashrate `h` finds a block with probability `h / difficulty` per second, so expected
 revenue per hash is `reward / difficulty`. The target block time cancels. The index is that figure
-scaled to one unit of hashrate (`unitHashrate` hashes per second) for one day, in wei.
-`difficulty` is what the `DIFFICULTY` opcode returns in the block that reads it.
+scaled to one unit of hashrate (`unitHashrate` hashes per second) for one day, in wei. The mean is
+over readings of the `DIFFICULTY` opcode taken across the last day or so; the reward is this
+block's.
 
 **What is in it.** The base subsidy only. Transaction fees and uncle rewards are not readable from
 the EVM and are left out. On ETC they are a small share of miner revenue; a miner hedging with this
 contract hedges the subsidy component. The index follows difficulty, and difficulty follows
 hashrate with a lag of hours (section 4), so the index is not a reading of hashrate in this block.
+It is what a unit of hashrate earned a day over the last day.
 
-**No smoothing.** The index uses the difficulty of the current block as it is. Earlier versions
-kept an exponential average of difficulty, on the view that one block's value could be pushed
-around. ETC's rule does not allow that. It sets each block's difficulty from its parent's:
+**The window.** Blocks are cut into buckets of `readingBlocks`. The first call in a bucket reads
+that block's difficulty and stores `1 / difficulty` as the bucket's reading. The index is the mean
+of the readings in the last `windowReadings` buckets. On ETC that is 32 buckets of 200 blocks:
+6,400 blocks, a day at the chain's 13.5 seconds.
+
+```
+bucket(n)   = n / readingBlocks + 1                      whole division; what DifficultyRead reports
+reading     = round(2^160 / difficulty)                  first call in the bucket, once
+index       = round(86400 × unitHashrate × blockReward × mean(readings) / 2^160)
+```
+
+A bucket nobody called in has no reading and is left out of the mean. With fewer than
+`minReadings` readings in the window there is **no index**: nothing is executed, liquidated or
+accrued until calls have brought the count back (section 7). ETC needs 24 of 32.
+
+The mean is of `1 / difficulty` and not of difficulty, because that is what a miner earns: revenue
+over a day is the sum over its blocks of `reward / difficulty`. A hedge settled on this index
+tracks a day of mining, hour by hour.
+
+**Why a mean, when one block cannot be moved.** ETC's rule sets each block's difficulty from its
+parent's:
 
 ```
 difficulty = parent + (parent / 2048) × k
 k          = max((2 if the parent has uncles, else 1) − Δt / 9, −99)
 ```
 
-with `Δt` the seconds between the two blocks and both divisions truncating. So:
+with `Δt` the seconds between the two blocks' timestamps and both divisions truncating. One block
+moves difficulty by between −4.83% and +0.098%, and a block producer choosing its timestamp moves
+that block's by a thousandth at most. v0.3.0 concluded from this that one block's difficulty
+needed no average, and used it as the index. The bound holds for a block; the conclusion did not.
+(Nor does the bound hold for a producer that stamps all its blocks by a rule: section 4, what
+this does not cover.) Two things move one block's index that have nothing to do with who makes
+the block:
 
-- One block moves difficulty by between −4.83% (`k = −99`) and +0.098% (`k = +2`).
-- A block producer chooses its timestamp within about 15 seconds. That is one or two steps of
-  1/2048: at most 0.098% of the index.
-- A fall of 0.098% in one block needs 27 seconds between the blocks, and the full 4.83% needs 15
-  minutes without a block. A miner that withholds blocks to get there gives up the blocks.
-- At constant hashrate the index moves from one block to the next with a standard deviation of
-  0.07% (model).
+- **The hour.** Hashrate on ETC follows the time of day. Over a month, difficulty stood 2.2% above
+  its daily mean at 01:00 UTC and 3.4% below it at 18:00 (headers), the same in both halves of the
+  month. That is known a notice ahead and a year ahead. Against v0.3.0 a long that gave every
+  notice properly, opened at 01:00 and closed at 18:00 the next day, took 5.1% of its notional in
+  41 hours from the positions held through the day (replay).
+- **A pause.** A miner with 30% of hashrate that stops for 300 blocks lifts one block's index by
+  8%, at the cost of the blocks it did not mine, and a close settled in that block is paid the 8%.
 
-A value that whoever makes the block can move by a thousandth at most does not need an average to
-protect it, and an average has costs of its own. It lags, so the index is known to be about to
-move, which is the first thing the reviews of v0.1.0 and v0.2.0 found. It has to be sampled, so
-somebody has to keep calling the contract, and whoever calls chooses the samples. With the block's
-own difficulty the index is never out of date and nobody maintains it. A block with no difficulty
-to read leaves the index where it was.
+A mean over a whole day carries neither. Every hour is in it once, so it has no hour: across the
+same two days of the replay the index moves by less than a hundredth of a percent, and the timed
+long ends 0.14% to 0.55% of its notional behind, having paid funding for making its side the
+heavier one. The pause moves it 2%, a quarter as far. In general a pause of `T` blocks moves a
+mean over `W` blocks about `T / W` as far as it moves one block's index, and costs the same, so
+a pause has to be paid for by a position about four times the size (section 8).
+
+**What the mean costs.** It lags. After hashrate changes, difficulty takes hours to follow and the
+mean takes a day more to follow difficulty. The notice exists to outlast exactly that, and has to
+be longer than the window by enough: two days on ETC (section 4). It has to be read, so somebody
+has to call the contract, and whoever calls first in a bucket decides which block is read
+(section 4, what this does not cover). And a market left alone for most of a day has no index
+until calls have been made.
+
+v0.1.0 and v0.2.0 also averaged difficulty, with an exponential average and no notice, and the
+reviews of both found the lag first: the index was known to be about to move and could be traded
+at once. The lag is the same here. What differs is that nothing can be traded inside it.
 
 **Era boundary.** The subsidy falls by a fifth at each boundary and the index falls with it in one
 block. The step is known years ahead to the block, so it is not a risk that needs a hedge, and
@@ -96,7 +134,7 @@ Consequences worth knowing before trading:
 - **Pro rata, not first come first served.** A participant on the heavier side can claim a larger
   share of the match by opening more nominal size. Doing so locks initial margin on the whole
   nominal size, takes a notice, and pushes skew and so the funding rate the whole side pays towards
-  the cap. Nothing else prices it: v0.3.0 has no fee for taking a share of the match (section 4).
+  the cap. Nothing else prices it: there is no fee for taking a share of the match (section 4).
 
 ## 3. Mark and funding
 
@@ -154,8 +192,19 @@ path without noise):
 
 Moves are logarithmic, and the index moves opposite to difficulty. The gap between difficulty and
 its new level falls to 1/e in 1,318 blocks after hashrate falls by 20% and in 1,513 blocks after
-it rises by 20%. A notice of 6,600 blocks, about a day at the model's block time of 13.45 seconds,
-is four to five of those time constants: 0.18% of a 22% move is left.
+it rises by 20%. That table is for one block's difficulty. The index is the mean of the last
+6,400 blocks of it, which is a day further behind, so the notice has to be a day longer to leave
+the same (model, same trader):
+
+| Hashrate | D = 6,600 | 9,900  | 13,200 | 16,500 |
+| -------- | --------- | ------ | ------ | ------ |
+| × 0.5    | +9.89%    | +0.87% | +0.08% | +0.01% |
+| × 0.8    | +3.70%    | +0.35% | +0.03% | 0.00%  |
+| × 1.2    | −3.44%    | −0.35% | −0.03% | 0.00%  |
+| × 2.0    | −15.36%   | −1.77% | −0.18% | −0.02% |
+
+ETC's notice is 13,200 blocks, a little over two days. With the notice of a day that v0.3.0 had,
+a twentieth of the move would be on offer to whoever asked first.
 
 The same holds without any shock. At constant hashrate, difficulty wanders around its equilibrium
 with a standard deviation of 1.94% and is pulled back to it (model). Somebody who knows where
@@ -170,13 +219,23 @@ on average, as a share of notional:
 The second row is a trader who uses only what the chain records: the move of difficulty over the
 last 1,640 blocks, with the direction to trade fitted on the first half of the simulated path and
 scored on the second. With look-backs of 270 and 6,600 blocks the figures at a notice of 6,600
-blocks are +0.008% and −0.089%. A day's notice removes the edge. A notice of minutes removes
-almost none of it.
+blocks are +0.008% and −0.089%. A day's notice removes the edge on one block's difficulty, and a
+notice of minutes removes almost none of it. The headers agree at short range and not at long:
+over windows of up to 32 blocks difficulty moved as the model says, and over 1,000 blocks and
+more about twice as far, because real hashrate is not constant. On the mean of a day, after a
+notice of 13,200 blocks, they show nothing to trade on: what could be known when asking, tested
+against the move of the mean after the notice, gave slopes and correlations on both sides of zero
+(headers; one month, so a weak test, and a longer series is being run).
 
 **Requests.** `requestOpen(isLong, size, margin)` checks the margin against the index of its own
-block (section 5), takes `margin + executionBounty` from the caller's balance and stores the
-position as not yet active. `requestClose(id)` takes one `executionBounty` and marks an active
-position as closing. Each adds an entry to one queue.
+block (section 5), takes the margin and the price of the request from the caller's balance and
+stores the position as not yet active. `requestClose(id)` takes the price of a request and
+marks an active position as closing. Each adds an entry to one queue. The price of a request
+is its `executionBounty`, held for whoever executes it, and whatever the readings pot is short
+of a `readingBounty` for every bucket of a notice and of one window more (section 7). That is
+`REQUEST_PRICE` at most, when the pot is empty, and the execution bounty alone when an earlier
+request has just filled it. `getMarket().requestPrice` is what a request made in the current
+block pays.
 
 - **Binding.** A request cannot be withdrawn, and it carries no limit on the index or on what a
   close pays. A request that could be dropped or bounded would be an option on what the notice
@@ -235,20 +294,74 @@ about to move. Each rule became something to attack:
 The notice removes the trade the fees were pricing, so the fees are gone and with them the bounds
 a caller had to pass (`maxFee`, `minPaid`, the index band). `test/HashPerp.review.test.js` replays
 both findings. In the first, with ETC's parameters and difficulty on the expected path of the rule,
-the index rises 25.0% in all and 23.3% after the attacker asks; 0.22% is left when the attacker's
-position becomes active, and the attacker ends 0.15% of notional behind after two bounties and the
-funding its side paid. In the second the account beside the two leavers is paid nothing.
+the index rises 25.0% in all, and all of it after the attacker asks; 0.04% is left when the
+attacker's position becomes active, and the attacker ends 0.5% of notional behind after two
+bounties and the funding its side paid. With the notice cut to 6,600 blocks the same attacker
+ends 1.8% ahead. In the second the account beside the two leavers is paid nothing.
 
 ### What this does not cover
 
 - **The executor chooses the block, until someone else executes.** A due request is executed at
   the index of whichever block a call arrives in. In a market nobody else touches, the requester
-  can let its own request sit and execute it in a block it likes better. Executing at the best of
-  the next `W` blocks instead of the first gains on average 0.026% of notional for `W` = 2, 0.11%
-  for 8, 0.28% for 32, 0.52% for 100, 0.88% for 270 and 1.67% for 1,000 (model, constant hashrate;
-  the best block is picked with hindsight, so these are upper bounds). Anyone can take the choice
-  away by executing first, and the bounty pays them to. The defence is an executor that is awake,
-  not a rule. A test pins this as open.
+  can let its own request sit and execute it in a block it likes better. With the index a mean
+  over 6,400 blocks, waiting `W` blocks moves it about `W / 6,400` as far as it moves one block's
+  difficulty: the mean of a day moved with a standard deviation of 2.1% over 6,600 blocks
+  (headers), so a wait of an hour moves it by about a tenth of a percent. Anyone can take the
+  choice away by executing first, and the bounty pays them to. The defence is an executor that is
+  awake, not a rule. A test pins this as open.
+- **The reader chooses the block, until someone else reads.** The same for readings. The first
+  call in a bucket takes its reading, so in a market nobody else touches one account decides
+  which of a bucket's 200 blocks is read, and which buckets are read at all, down to the 24 the
+  index needs. Leaving out the six hours in which difficulty is highest leans the mean by 0.5%
+  (replay, on the measured daily cycle). Choosing the block within each bucket as well, deciding
+  block by block without hindsight, brings the whole to 0.34% on the model's noise and 0.5% to
+  0.7% with the daily cycle (`scripts/research/readers.js`). One caller early in every bucket
+  removes both: the replay has the same account make the same calls beside a keeper, and they
+  change nothing. While a request is waiting that caller is paid (section 7), and the first
+  block of a bucket is the one a paid reader races for.
+- **A reader with nobody beside it could stop the market, and so put off its own request.** A
+  bucket nobody called in can never be read afterwards, and it stays in the window for a day. So
+  the standstill does not last as long as the silence did: eight unread buckets cost nothing, and
+  the ninth, 6 h 45 min of silence, stops the index for the 23 buckets that follow, 17 h 15 min,
+  whatever anyone then does (section 7). A reader that already leaves eight buckets a day unread
+  is always one bucket from that, and chooses when. In the replay
+  (`test/HashPerp.standstill.test.js`) its long had a close due an hour after hashrate fell by
+  20%: with the readings kept up the close is executed on time and the long ends 1.0% of
+  notional ahead; with one more bucket left unread it is executed 4,550 blocks late, with a
+  keeper calling in every bucket from the block it was due, and ends 21.2% ahead, paid by the
+  short it faced. When hashrate rises instead it keeps the readings up and leaves on time. That
+  is the option on what the notice reveals which a binding request is meant to remove. It needs
+  no other account to call for 6 h 45 min, and one call from anyone in any of those buckets ends
+  it. As v0.4.0 was first written nobody was paid to make that call. Now every request leaves
+  the pot holding the readings of its own notice and of a window more, and whoever makes the
+  first call in a bucket is paid one of them (section 7): the reader's own close request fills
+  the pot to 98 bounties, each of the nine buckets it leaves unread pays the first account that
+  calls, and the replay with such an account ends with the close executed on time. What is left
+  of this is a market where nobody at all answers to the bounty, and the bounty is small: at
+  the draft's 0.0003 coin it is worth the call up to a gas price of about 2.3 gwei (section 8).
+  With nobody collecting, the replay ends as before, 21% of notional to the reader. An attacker
+  cannot keep a collector's transaction out of other producers' blocks, but it can fill those
+  blocks above the price a collector bidding up to the bounty will pay: about 40 coin for the
+  nine buckets, by arithmetic on the measured gas, which is worth it against a position of
+  about 200 coin of notional or more. A counterparty with its own money at stake has reason to
+  bid past the bounty; nothing makes it.
+- **A block producer moves difficulty with its timestamps, for nothing.** The rule divides the
+  seconds between two blocks' timestamps by 9 and drops the remainder. A producer that stamps
+  each of its own blocks so that the difference is a multiple of 9 takes its remainders out, and
+  difficulty settles lower for the same hashrate: by 2.3% with a tenth of the blocks and 7.4%
+  with 30%, without ever stamping ahead of the clock, and 4.7% and 13.7% using the 15 seconds
+  ahead that nodes accept (model, `scripts/research/timestamps.js`). Stamped the other way it
+  settles higher. Blocks then really do come faster and a hash really does earn more, so the
+  index is right, and the producer mines more blocks while it does it: the move costs it nothing.
+  A position requested a notice before it changes its stamps is active for the whole move. In
+  the replay (`test/HashPerp.timestamps.test.js`, every reading taken by a keeper and every
+  notice given) a producer with 30% gains 6.4% of its notional with a long as it starts, and
+  7.8% with a short as it stops, from the side that faces it. This is a property of the chain's
+  rule and holds for any index made from difficulty; v0.3.0 had it too. Nothing in the contract
+  prevents it. What a side can lose to it is bounded by `maxOpenInterest` (section 8), and it
+  can be seen: such a producer's blocks have timestamp differences that are multiples of 9 far
+  more often than one in nine. Whether any producer on ETC stamps this way has been asked of the
+  chain's headers and is not in yet.
 - **A close is paid at most what its side holds.** A close is binding and carries no minimum. If a
   position on the same side is under water when the close is executed, the pot may be short and the
   close is paid what is there (section 6). Anyone can liquidate the position that is under water
@@ -263,20 +376,23 @@ funding its side paid. In the second the account beside the two leavers is paid 
   are paid by whoever is still on the other side. Those positions had the same news and the same
   notice to leave in. The skew such an event produces moves the mark and the funding rate, and
   funding is capped far below a move of that kind.
-- **The hour of the day.** The one such event that happens every day. On ETC, hashrate follows
-  the hour: over a month of headers difficulty ran 5.6% from its daily high at 01:00 UTC to its
-  low at 18:00. A position timed to those hours, with every notice properly given, collected
-  about 5% of its notional in 41 hours from the positions beside it that were held through the
-  day ([security.md](security.md#against-the-chain)). This version has no answer to it, and
-  should not hold value on ETC until the index is one that does not carry the hour.
+- **Cycles longer than the window.** The mean removes the hour because the window is a day. It
+  does not remove a pattern over a week. In the month of headers the weekly component of
+  difficulty was a fifth the size of the daily one (0.34% against 1.8%, as fitted amplitudes),
+  and the evening fall in hashrate was about twice as deep on weekdays as at weekends; a mean of
+  a day passes most of a weekly cycle through. Nothing was found to trade on (above), on a month
+  of data. A window off a day by 5% brings back 0.3% of the daily trade (model), so the window
+  has to be set from the chain's real block time: `scripts/deploy/create2-deploy.js` prints it in
+  hours before sending anything.
 - **Spam in the queue.** Requests ahead of yours have to be executed before yours can be. Each one
   cost its sender a bounty, which goes to whoever executes it, and a request to open also locks at
   least the initial margin on `minNotional` until the position has been made active, given notice
   and closed. Spam cannot reorder the queue or stop it: execution cannot fail, a request costs
   about 50,000 gas to execute, and `poke(n)` clears as many as a block's gas allows.
-- **A short notice.** Mordor's notice is 300 blocks, so that a request can be followed through in
-  one sitting. It is a setting for a functional test. By the table above it leaves about three
-  quarters of a move to whoever asks first.
+- **A short notice.** Mordor's notice is 300 blocks and its window 150, so that a request can be
+  followed through in one sitting. They are settings for a functional test: by the tables above
+  they leave most of a move to whoever asks first, and a window of half an hour carries the
+  hour.
 
 ## 5. Margin and liquidation
 
@@ -323,10 +439,10 @@ an active position while its equity stays at or above the initial requirement at
 below maintenance. Above the close-out margin the position is not removed. The call gives notice
 for it:
 
-- The position pays the `executionBounty` of the request that is queued for it, and the caller's
-  margin balance is credited the bounty out of the position: 5% of its notional, or what it holds
-  above its close-out margin after paying for the request, or what its side's pot can pay,
-  whichever is least. Giving notice therefore never leaves a position below its close-out margin,
+- The position pays the price of the request that is queued for it, as any request does, and the
+  caller's margin balance is credited the bounty out of the position: 5% of its notional, or
+  what it holds above its close-out margin after setting `REQUEST_PRICE` aside, the most its
+  request can cost, or what its side's pot can pay, whichever is least. Giving notice therefore never leaves a position below its close-out margin,
   and the same call cannot be followed by a removal in the same block.
 - What the position had gained and lost becomes its margin, less those two payments, and it
   carries on from there: fully exposed, paying and receiving funding, for `noticeBlocks`. Its
@@ -353,8 +469,11 @@ if that is less than the bounty the rest is taken from the position's side and c
 positions that remain there (`Mutualised`). The bounty therefore does not vanish as a position
 decays, while its side's pot holds anything; the cost of having left a position there falls on its
 own side, also when the caller is the position's owner under another account. The owner is
-credited what is left. A position that is not yet closing and cannot pay for its request and
-still be at its close-out margin has no notice it could be given, and is removed in the same way.
+credited what is left. A position that is not yet closing and cannot set `REQUEST_PRICE` aside
+and still be at its close-out margin has no notice it could be given, and is removed in the same
+way: for such a position the line is `closeoutMarginRatio × notional + REQUEST_PRICE`, which is
+27.5% of notional at ETC's smallest position after the index has doubled and 25% for any position
+of size.
 There is no partial liquidation.
 
 Close-out is the one way out without notice, and it is far from where a position starts: a short
@@ -396,13 +515,14 @@ The contract's whole balance is accounted for at all times:
 
 ```
 address(this).balance ≥ totalMarginBalance + longPot + shortPot
-                        + pendingMargin + queuedRequests × executionBounty
+                        + pendingMargin + queuedRequests × executionBounty + readingPot
 ```
 
 with equality unless someone force-sends coin (which is then stuck, and harmless). `pendingMargin`
 is the margin of positions that are waiting out their notice; it joins a pot when the position
-becomes active. Each queued request has one bounty set aside for whoever executes it. The rules
-that keep the identity:
+becomes active. Each queued request has one bounty set aside for whoever executes it, and
+`readingPot` is what requests and `fundReadings` have paid for readings that nobody has yet taken. The rules that
+keep the identity:
 
 1. A transfer between pots is capped at the paying pot (`Accrued.capped`).
 2. A position leaving a side is paid `clamp(equity, 0, pot)`.
@@ -428,22 +548,100 @@ margin, and nobody else can then request a position on that side.
 Every state-changing call except a plain transfer of coin first accrues to the current block.
 Accrual cannot revert for any difficulty, any gap in blocks or any pot size. Executing a request
 has no condition that can fail. So a balance can always be withdrawn, a close can always be
-requested, and a request that is due can always be executed.
+requested, and a request that is due can always be executed once there is an index.
 
-**Freshness needs nobody.** The index is read from the block that asks. No call has to be made to
-keep it current, and a market nobody has touched for a week settles the whole move in the first
-call after it.
+**The index needs readers, and pays them.** A bucket has a reading only if somebody called the
+contract in it. Any call that succeeds counts, `deposit` and `withdraw` included, and `poke(0)`
+does it and nothing else. On ETC one call every 45 minutes keeps all 32 readings, and the index
+holds on 24.
+
+The first successful call in a bucket is credited `readingBounty` from the readings pot, or
+what the pot holds if that is less (`DifficultyRead` names the caller and the amount, and
+`getMarket().readingDue` says what a call in this block would be paid). The pot is filled by
+requests: each one, a liquidator's notice included, tops it up to a bounty for every bucket of
+a notice and of one window more, `noticeBlocks / readingBlocks + windowReadings` of them, 98 on
+ETC, and pays the difference. A request falls due within its notice, so what it leaves in the
+pot outlasts it:
+
+> While any request is waiting out its notice, the reading of every bucket is paid for in full.
+
+That is checked from the events in the randomised runs and held as a property in fuzzing. So
+whenever something is waiting to be settled at the index, a bucket nobody has read is money for
+the first account that reads it, and stopping the index takes every such account staying away,
+not one.
+
+Because a request fills the pot and does not add to it, requests pay between them what readers
+were paid, and never more than one full pot beyond that. A request made just after another pays
+its execution bounty alone; the first request after three quiet days pays for all 98 readings.
+Who pays is therefore uneven by up to 0.03 coin on ETC, and what is paid in all is the cost of
+the readings: 32 bounties a day, 0.0096 coin, whatever the number of requests. (As first written
+every request added 98 bounties whatever the pot held, and a market with ten requests a day
+would have put thirty times the cost of its readings into a pot that could never pay it out.)
+
+The extra window carries a market over its quiet stretches: on ETC one request every three days
+pays for every reading there is. With fewer the pot runs out and readings are a favour again.
+Anyone can then pay for them: `fundReadings()` adds what it is sent to the pot, and it is not
+returned. It is for whoever wants the index kept up when no request is paying, a holder of a
+position that has years to run, or a venue that lists the market. Without an index nothing can
+be requested, so funding the pot is the only way to pay for the readings that bring one back;
+otherwise somebody who wants it back makes those calls for nothing. A producer can always take
+the bounty in its own block; it is a reading all the same.
+
+The bounty is the same for the ninth bucket of a silence as for the first. Letting unread
+buckets' bounties roll over to the next reader would raise the prize for breaking a silence,
+and was considered. It was left out because it pays a reader for staying away: with one keeper
+in the market, which is the likely case, the keeper that reads every bucket earns a bounty a
+call, and the keeper that reads every ninth earns nine bounties for one call's gas. A bounty
+that is lost when its bucket passes is what makes reading every bucket the keeper's best
+course.
+
+When the window has fewer than `minReadings`:
+
+- `requestOpen`, `removeMargin` and `liquidate` revert with `IndexNotReady`, and take no reading.
+- `poke` takes its reading and executes nothing. Requests that are due wait.
+- `requestClose`, `addMargin`, `deposit` and `withdraw` work as usual, without executing anything.
+- Nothing accrues. `getIndex` and every preview return the last index there was, at the reward
+  of the current block, `getMarket().ready` is false, and no position is reported as
+  `liquidatable`. `dueRequests` still counts by the notice alone.
+- Readings are paid for as at any other time.
+
+A bucket that went unread cannot be read later, and it counts against the window until it leaves
+it. So the standstill is as long as it takes the unread buckets to leave, not as long as the
+silence was: on ETC eight unread buckets, six hours, cost nothing, and a ninth stops the index
+for the next 23 buckets, 17 h 15 min, with a call in every one of them or without. A silence of
+a week costs the same 17 h 15 min. `getMarket().ready` is still true all through the bucket that
+decides it, because the view counts the reading a call in that block would take; `readings`
+equal to `minReadings` in a bucket that has no reading yet is the warning.
+
+The first call after the window has its readings back accrues the whole gap in one step: profit
+and loss from the last index to the new one, funding for every block between at the old index.
+Every position that crossed its maintenance line meanwhile can be given notice in that block, in
+a bucket known hours ahead, without the index having shown a value in between; an owner who
+watches can add margin or ask to close during the standstill. A position in a stopped market
+rides whatever happened meanwhile. This is the price of not settling anything at an index made
+of two or three readings somebody chose.
+
+During a standstill only an owner can give notice for its position, by asking to close; a
+liquidator's call reverts. An owner who sees that its position will be below maintenance when
+the index returns leaves for the price of a request and pays no penalty. With a request waiting
+the readings are paid for and a standstill should not happen; in a market so quiet that the pot
+is empty, it can.
+
+A call that reverts takes no reading. `requestOpen`, `removeMargin` and `liquidate` revert while
+there is no index, so a keeper that only liquidates never brings the index back; `poke` does.
 
 **The queue needs executors, and pays them.** A request is executed only when somebody calls the
 contract after it is due. Ordinary use does this two requests at a time, and `poke(n)` does it for
 the bounties alone. `dueRequests()` returns how many requests can be executed in the current block.
 If no one else comes, an owner can execute its own request with `poke`; because the queue is first
 in, first out, it executes the older requests on the way and is paid their bounties. Liquidations
-need a caller as before, and pay one.
+need a caller as before, and pay one. An executor takes the reading of its bucket on the way and
+is paid for that as well, so the account that executes requests has every reason to be the one
+that reads.
 
 If the chain's difficulty opcode stops reporting proof-of-work difficulty the index stops meaning
 anything; the constructor refuses to deploy on such a chain, and requests can still be made and
-executed.
+executed. A block whose difficulty reads zero uses up its bucket without a reading.
 
 ## 8. Parameters
 
@@ -451,7 +649,10 @@ executed.
 | ------------------------- | ---------- | ----------- | ----------------------------------------------- |
 | `eraLength`               | 2,000,000  | 5,000,000   | ECIP-1017 era length                            |
 | `unitHashrate`            | 1e3 (kH/s) | 1e9 (GH/s)  | Hashes per second in one unit                   |
-| `noticeBlocks`            | 300        | 6,600       | Blocks from a request to its earliest execution |
+| `noticeBlocks`            | 300        | 13,200      | Blocks from a request to its earliest execution |
+| `readingBlocks`           | 10         | 200         | Blocks in a bucket: one reading each            |
+| `windowReadings`          | 15         | 32          | Buckets in the index's window                   |
+| `minReadings`             | 3          | 24          | Readings the window needs for an index          |
 | `fundingIntervalBlocks`   | 6,600      | 6,600       | About a day                                     |
 | `initialMarginRatio`      | 1.5        | 1.5         | Of notional at the index of the request         |
 | `maintenanceMarginRatio`  | 0.85       | 0.85        | Of notional at the current index; at most 1     |
@@ -460,22 +661,59 @@ executed.
 | `premiumScale`            | 0.1        | 0.1         | Mark premium at full skew                       |
 | `fundingK`                | 0.125      | 0.125       | Rate per interval per unit of premium           |
 | `fundingCap`              | 0.01       | 0.01        | Per interval                                    |
-| `minNotional`             | 0.02 coin  | 0.1 coin    | Dust floor                                      |
+| `minNotional`             | 0.02 coin  | 0.5 coin    | Dust floor                                      |
 | `maxOpenInterest`         | 1,000      | 10,000      | Units per side, waiting positions included      |
-| `executionBounty`         | 0.002 coin | 0.002 coin  | Paid by each request to whoever executes it     |
+| `executionBounty`         | 0.001 coin | 0.002 coin  | Paid by each request to whoever executes it     |
+| `readingBounty`           | 0.00002    | 0.0003 coin | Paid from the pot to whoever takes a reading    |
 
-**`noticeBlocks`.** 6,600 blocks on ETC is about a day and four to five time constants of
-difficulty's response to a change in hashrate. By the model it leaves 0.18% of a 22% move and no
-measurable edge to a trader who reads difficulty's trend (section 4). The cost is that every entry
-and exit is decided a day ahead. Mordor's 300 blocks is a functional-test setting: long enough to
-show the queue working, far too short to do the notice's job.
+A request costs at most `executionBounty + readingBounty × (noticeBlocks / readingBlocks +
+windowReadings)` besides its margin, when the pot is empty: 0.0019 coin on Mordor, where that
+is 45 readings, and 0.0314 coin on ETC, where it is 98. With the pot full it costs the
+execution bounty.
+
+**`readingBlocks`, `windowReadings`.** Together the window: 200 × 32 = 6,400 blocks, 24 hours at
+the 13.5 seconds ETC averaged over the month of headers. The window has to be a day, because the
+cycle it is there to remove is a day long; 5% off and 0.3% of the timed trade is back (model).
+A reading every 100 blocks keeps the mean within 0.03% of the mean over every block and one every
+270 within 0.09% (model, standard deviations), and 32 readings bound the work of the first call after a silence: it looks at one
+stored reading for every bucket missed, which with the payment costs 117,000 gas after 31 of
+them (`test/HashPerp.gas.test.js`). The constructor refuses a window of more than 256 readings.
+
+**`minReadings`.** How much of the window may be missing. With 24 of 32 the index survives six
+hours without a call, and a reader with nobody beside it, in a market so quiet that readings
+are not being paid for, can leave out a quarter of the day, which leans the mean by 0.5%. Once more than that is missing the index is gone for
+`minReadings − 1` buckets, however short the silence over the line was (section 7). Lower, and a
+sole reader can lean it further but a silence has to be longer to stop the market and stops it
+for less; higher, the reverse. With 16 of 32 it would take 12 h 45 min of silence to stop the
+market for 11 h 15 min.
+
+**`noticeBlocks`.** 13,200 blocks on ETC is a little over two days: the window, and then five
+time constants of difficulty's response to a change in hashrate. By the model it leaves 0.03% of
+a 22% move (section 4), and the replay leaves 0.04%. The constructor refuses a notice shorter
+than the window and the deployment script one shorter than twice the window. The cost is that
+every entry and exit is decided two days ahead. Mordor's 300 blocks is a functional-test setting:
+long enough to show the queue working, far too short to do the notice's job.
 
 **`executionBounty`.** Executing a request costs about 50,000 gas after refunds
 (`test/HashPerp.gas.test.js` measures 49,222 to make a position active and 46,070 to close one).
 0.002 coin pays for that at a gas price of up to about 40 gwei, and the test requires that a queue
-of 90 requests is still worth executing at 20 gwei. A position pays the bounty twice, to open and
-to close, so the deployment script refuses a bounty above a tenth of `minNotional`; Mordor's
-`minNotional` is 0.02 coin for that reason. The constructor refuses a bounty above one coin.
+of 90 requests is still worth executing at 20 gwei. The constructor refuses a bounty above one
+coin.
+
+**`readingBounty`.** What the first call in a bucket is paid. It has to be worth the call at the
+gas prices the chain sees, or the pot is full and nobody comes. A call that only takes a
+reading and is paid for it uses between 109,000 and 131,000 gas, the most when the caller has no margin balance yet (`test/HashPerp.gas.test.js`), so 0.0003 coin is
+worth collecting up to a gas price of about 2.3 gwei. Above that the bounty goes
+uncollected until gas falls, and the index has the six hours `minReadings` allows. The draft
+figure is thin on purpose and is the one to settle before ETC: the execution bounty is sized
+for 40 gwei, and a reading bounty sized the same way would be about 0.005 coin, half a coin
+for a full pot. What a larger bounty costs is 32 of them a day between all requests, and a
+first request after a quiet stretch that pays for 98. That request is why the deployment
+script refuses a `REQUEST_PRICE` above a tenth of `minNotional`: a position can pay it twice.
+ETC's `minNotional` is 0.5 coin for that reason, and a bounty of 0.001 coin would make it one
+coin. Set to zero, nothing is paid and the index depends on whoever
+calls, as v0.4.0 was first written; the script refuses that. The constructor refuses a bounty
+above one coin.
 
 **`closeoutMarginRatio`.** The line below which a position leaves without notice has to be out of
 reach of a trend that is already public. From its maintenance line to 25% of notional a short
@@ -483,14 +721,27 @@ needs the index to rise by 44%, inside the one notice a liquidator has started. 
 expected path that takes hashrate falling by about half. The deployment script refuses a close-out margin above half of
 maintenance or below twice the penalty.
 
-**`maxOpenInterest`.** A request settles at the index of one block, and a miner with a position can
-move it by pausing hashrate before its close: 30% of the network paused for 300 blocks lifts the
-index about 8% and costs the miner about 123 block rewards of revenue. The gain is that 8% of the
-notional it holds, so the pause pays only above a notional of about 1,500 block rewards, and less
-than that if the paused machines earn elsewhere meanwhile. A side's limit in block rewards is
-`86400 × unitHashrate × maxOpenInterest / difficulty`, which the deployment script prints from the
-chain before it sends anything. Keep it to a few hundred. Raising the limit later means a new
-deployment, and should come with settlement over more than one block.
+**`maxOpenInterest`.** This is what one side can lose to whoever can move the index, and it is
+the only bound on that. Two ways of moving it are known.
+
+A producer's timestamps (section 4) cost it nothing, so no size of position makes them
+unprofitable: with 30% of blocks one change of stamping moves 7% to 13% of matched notional from
+one side to the other, and the two changes in sequence 14% to 24%. The limit is a budget for
+that loss and not a deterrent.
+
+A pause has a price. 30% of the network paused for 300 blocks does not mine about 123 block
+rewards and lifts the index 2% (replay; one block's difficulty moves 8%). But the machines that
+are off burn no power, so what is lost is the margin `m` on that revenue; and while difficulty is
+low afterwards the network makes up blocks and the miner takes its share `p` of them, 34 of the
+123 here. For a short pause it pays above a notional of about `6,400 × (m − p)` block rewards
+(model, `scripts/research/pause.js`): 4,500 for a 30% miner whose power is free, 1,400 at a
+margin of half its revenue, and at any size once its margin is no larger than its share.
+
+A side's limit in block rewards is `86400 × unitHashrate × maxOpenInterest / difficulty`, which
+the deployment script prints from the chain before it sends anything: 414 for the draft's 10,000
+units, about 680 coin. At that limit a pause pays for a miner with 5% of hashrate if its margin
+is under 11.5% of revenue, and one change of stamps by a producer with 30% takes at most 47 to 88
+coin from a full side. Raising the limit later means a new deployment.
 
 **The rest.** Funding in v0.1.0 ran on a 270-block interval, which at full skew moved about 1.25%
 of matched notional an hour; the interval has been a day since v0.2.0. The ETC column is a draft:
@@ -501,20 +752,22 @@ The constructor refuses parameters that break the contract's arithmetic. `script
 additionally refuses parameter files that would deploy a market nobody should use: a notice under
 100 blocks, a dust floor under 0.01 coin, a penalty below 0.1%, a close-out margin above half of
 maintenance or below twice the penalty, initial margin below notional, maintenance below 1%, a funding interval under 100 blocks, a funding
-cap above 10% per interval, no execution bounty, or one above a tenth of the dust floor.
+cap above 10% per interval, no execution bounty, no reading bounty, a request that costs more
+than a tenth of the dust floor, a notice under twice the index's window, a window of fewer than
+8 readings, or `minReadings` below 2.
 
-Mordor's hashrate is tiny and erratic (a few hundred kH/s in total, with the index swinging
-severalfold within a month); its unit is chosen so that the index is a readable number, between
-about 8 and 30 coin per kH/s per day through 2026, not to model anything. The deployment script
+Mordor's hashrate is tiny and erratic (a few hundred kH/s in total; its difficulty moved by a
+factor of 200 and of 81 within single stretches of 6,600 blocks); its unit is chosen so that the
+index is a readable number, not to model anything. The deployment script
 prints the starting index before it sends anything.
 
-## 9. Differences from the original concept note and from v0.2.0
+## 9. Differences from the original concept note and from earlier versions
 
 | Concept note                            | Contract                                                                                                                 | Why                                                                     |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
 | Unspecified counterparty                | Skew-scaled pari-mutuel pots                                                                                             | Solvent by construction with no pool, oracle or admin                   |
 | Index includes fees                     | Subsidy only                                                                                                             | Fees are not readable on chain                                          |
-| Windowed TWAP of difficulty             | The current block's difficulty                                                                                           | The rule bounds one block's move; an average lags and needs a keeper    |
+| Windowed TWAP of difficulty             | Mean of `1 / difficulty` over a day of readings                                                                          | What a day of mining earns; carries neither the hour nor one block      |
 | Era step left in the index              | In the index, not in profit and loss                                                                                     | A scheduled step is not a risk, and settling it pays the last to arrive |
 | Open and close at once                  | Requested, and executed a notice later                                                                                   | The index's direction is public hours before it has moved               |
 | Margin below notional                   | 150% of notional at the request, 85% at the current index                                                                | A short's loss is unbounded; a requirement fixed at entry goes stale    |
@@ -525,15 +778,32 @@ prints the starting index before it sends anything.
 | Liquidation penalty on remaining margin | Bounty as a share of current notional; at removal, topped up from the side's pot                                         | Does not shrink as the position decays                                  |
 | —                                       | `poke(n)`, `dueRequests`, `getRequests`, `getMark`, `getMarket`, `getPositions`, `previewPosition`, `getParams` and more | Executors and the dapp need them                                        |
 
-**From v0.2.0.** v0.3.0 is a change of mechanism, not a repair. It reverses two decisions.
+**From v0.3.0.** v0.4.0 changes the index and nothing else in the mechanism.
 
-- **The smoothed index is gone.** The design chosen for v0.1.0 and kept in v0.2.0 averaged
-  difficulty over a window. v0.3.0 reads the current block's difficulty. The average protected
-  nothing that the difficulty rule does not already bound (section 1), and it was the source of
-  two findings: its lag made the index's next move public, and its sampling needed an unpaid keeper
-  and gave the caller a choice of sample. `emaWindowBlocks` and `emaSampleCapBlocks` no longer
-  exist.
-- **The fees are gone.** Entry fees, exit fees and the lead priced a trade at an index known to be
+- **The index is a mean again.** v0.3.0 read the current block's difficulty, on the argument that
+  the rule bounds what a block producer can do to it. A month of headers showed what that left
+  out: the hour of the day, worth 5% of notional every 41 hours to a position timed to it, and a
+  pause by a large miner (section 1). v0.4.0 takes the mean of `1 / difficulty` over a day of
+  readings. `readingBlocks`, `windowReadings` and `minReadings` are new, as are the
+  `DifficultyRead` event, the `IndexNotReady` error and `spotIndex`, `readings` and `ready` in
+  `getMarket`. `lastDifficulty` is replaced by `lastInverse`.
+- **The notice is two days**, to outlast the mean's lag: 13,200 blocks on ETC, from 6,600.
+- **The market can stand still.** With too few readings there is no index and nothing is
+  executed, liquidated or accrued until there is (section 7). v0.3.0 could always settle.
+- **Unchanged:** the queue, the bounties, liquidation by notice, the close-out line, funding, the
+  era rebase, the pots and the solvency rules.
+
+**From v0.2.0 to v0.3.0.** A change of mechanism, not a repair. It reversed two decisions, and
+v0.4.0 has taken the first of them back in a different form.
+
+- **The smoothed index went.** The design chosen for v0.1.0 and kept in v0.2.0 averaged
+  difficulty with an exponential average. v0.3.0 read the current block's difficulty. The average
+  was the source of two findings: its lag made the index's next move public, and its sampling
+  needed an unpaid keeper and gave the caller a choice of sample. `emaWindowBlocks` and
+  `emaSampleCapBlocks` no longer exist. v0.4.0's mean has the lag and the reader again; the
+  reader is paid out of what requests pay (section 7), and there is no trade inside the lag,
+  because of the next point.
+- **The fees went.** Entry fees, exit fees and the lead priced a trade at an index known to be
   about to move. They did not price it fully, and the rules for who is paid were themselves open to
   attack (section 4). The notice removes the trade instead. `feeRatio`, `maxFee`, `minPaid`, the
   index band and `previewEntryFee` no longer exist.
@@ -543,6 +813,9 @@ What else changed:
 - **Opens and closes take a notice.** `openPosition` and `closePosition` are replaced by
   `requestOpen` and `requestClose`, a first-in-first-out queue and an execution bounty. `poke()`
   is now `poke(maxRequests)`.
+- **A request pays for the index's readings** as well as for its own execution, and whoever
+  takes a reading is paid from that (section 7). Anyone else may pay for them too
+  (`fundReadings`).
 - **Funding is charged at the index the period began with**, not the one it ended with
   (section 3).
 - **Liquidation gives notice.** Below maintenance a position is charged the penalty and leaves a
@@ -550,6 +823,6 @@ What else changed:
 - **Unchanged:** the pari-mutuel pots, the era rebase, margin measured at the current index,
   the bounty for removing a position topped up from its side's pot, and the solvency rules.
 
-What v0.3.0 gives up is immediacy. A hedger cannot enter or leave on the day, and a position that
-wants out of a move in progress rides it for a notice. That is the price of settling at an index
+What the notice gives up is immediacy. A hedger cannot enter or leave on the day, or on ETC the
+day after, and a position that wants out of a move in progress rides it for a notice. That is the price of settling at an index
 instead of a traded price without paying whoever reads block times first.

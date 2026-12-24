@@ -18,7 +18,7 @@
     "constructorArgs": {},
     "deployerAddress": "0x30000",
     "senderAddresses": ["0x10000", "0x20000", "0x30000"],
-    "blockNumberDelayMax": 600,
+    "blockNumberDelayMax": 60,
     "blockTimestampDelayMax": 7800,
     "transactionGasLimit": 12500000,
     "testing": {

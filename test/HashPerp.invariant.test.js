@@ -10,6 +10,10 @@ const {
   request,
   settleQueue,
   initialMargin,
+  meanHashprice,
+  indexAt,
+  requestPrice,
+  blockReward,
   paramsOf,
   balanceOf,
   eventsOf,
@@ -33,6 +37,7 @@ const EXPECTED_ERRORS = new Set([
   "InsufficientMargin",
   "CloseAlreadyRequested",
   "IndexUnavailable",
+  "IndexNotReady",
   "NotActive",
   "NotionalTooSmall",
   "NotLiquidatable",
@@ -59,12 +64,29 @@ function mulberry32(seed) {
 function paramsFor(seed, rand, block) {
   const pick = (list) => list[Math.floor(rand() * list.length)];
   const leveraged = seed % 2 === 0;
+  const noticeBlocks = pick([1n, 4n, 30n, 300n]);
+  // The index's window: blocks in a bucket, buckets, and readings needed. One block, or one
+  // that fits inside the notice.
+  const [readingBlocks, windowReadings, minReadings] = pick(
+    [
+      [1n, 1n, 1n],
+      [1n, 4n, 2n],
+      [3n, 8n, 3n],
+      [10n, 12n, 6n],
+      [60n, 5n, 2n],
+    ].filter(([blocks, readings]) => blocks * readings <= noticeBlocks),
+  );
   return {
+    readingBlocks,
+    windowReadings,
+    minReadings,
     // Every third seed crosses an era boundary part way through.
     ...(seed % 3 === 0 ? { eraLength: block + 400n } : {}),
     maxOpenInterest: pick([10n ** 30n, 10n ** 30n, 500n * UNIT]),
-    noticeBlocks: pick([1n, 4n, 30n, 300n]),
+    noticeBlocks,
     executionBounty: pick([0n, 10n ** 14n, 10n ** 16n]),
+    // Readings paid for in two runs of three.
+    readingBounty: [10n ** 13n, 0n, 10n ** 12n][seed % 3],
     fundingIntervalBlocks: pick([1n, 20n, 270n]),
     initialMarginRatio: leveraged ? WAD / 5n : (WAD * 150n) / 100n,
     maintenanceMarginRatio: leveraged ? WAD / 10n : (WAD * 85n) / 100n,
@@ -83,8 +105,16 @@ describe("HashPerp invariants (randomised)", function () {
   // The runs must actually have traded, or they proved nothing. Counted over all of them: a seed
   // whose difficulty runs away under a low open interest limit has most of its requests refused.
   let requested = 0;
+  // Steps that ended with an index, and without one.
+  let ready = 0;
+  let notReady = 0;
+  // Readings taken inside some request's notice, and paid for.
+  let covered = 0;
   after(function () {
+    expect(covered, "readings paid for inside a notice").to.be.gt(RUNS * 3);
     expect(requested, "positions requested").to.be.gt(RUNS * 10);
+    expect(ready, "steps with an index").to.be.gt((RUNS * STEPS) / 4);
+    if (RUNS >= 6 && FIRST_SEED === 1) expect(notReady, "steps without an index").to.be.gt(10);
   });
 
   for (let run = 0; run < RUNS; run++) {
@@ -100,10 +130,19 @@ describe("HashPerp invariants (randomised)", function () {
       for (const s of signers) await setBalance(s.address, 10n ** 27n);
       const perp = await deployPerp(paramsFor(seed, rand, BigInt(await ethers.provider.getBlockNumber())));
       const p = await paramsOf(perp);
+      const price = requestPrice(p);
+      // What each request pays for readings; the pot as the events make it; and the last block
+      // any request so far falls due in.
+      const fee = price - p.executionBounty;
+      let pot = 0n;
+      let lastDue = 0n;
       const address = await perp.getAddress();
       let difficulty = DEFAULT_DIFFICULTY;
       let worstDust = 0n;
       const counts = {};
+      // Every reading the contract has reported, by bucket, and the last block looked at.
+      const readings = new Map();
+      let scanned = Number(perp.deploymentTransaction().blockNumber) - 1;
 
       async function attempt(name, send) {
         try {
@@ -129,6 +168,11 @@ describe("HashPerp invariants (randomised)", function () {
           const who = pick(signers);
           await attempt("deposit", () => perp.connect(who).deposit({ value: amount(50) }));
         },
+        async fund() {
+          // Any amount, so that the pot can end on part of a bounty.
+          const value = BigInt(1 + Math.floor(rand() * 3e13));
+          await attempt("fund", () => perp.connect(pick(signers)).fundReadings({ value }));
+        },
         async withdraw() {
           const who = pick(signers);
           const balance = await perp.marginBalance(who.address);
@@ -146,8 +190,9 @@ describe("HashPerp invariants (randomised)", function () {
           // From slightly too little to four times the requirement.
           const required = initialMargin(size, index, p);
           const margin = (required * BigInt(98 + int(300))) / 100n;
-          // Usually with the bounty; sometimes without, which fails unless the balance has it.
-          const value = margin + (rand() < 0.9 ? p.executionBounty : 0n);
+          // Usually with the price of the request; sometimes without, which fails unless the
+          // balance has it.
+          const value = margin + (rand() < 0.9 ? price : 0n);
           await attempt("request", () => perp.connect(who).requestOpen(isLong, size, margin, { value }));
         },
         async requestClose() {
@@ -156,7 +201,7 @@ describe("HashPerp invariants (randomised)", function () {
           // Any position: one that is waiting, or already closing, is refused.
           const view = pick(all);
           const owner = signers.find((s) => s.address === view.position.owner);
-          await attempt("requestClose", () => perp.connect(owner).requestClose(view.id, { value: p.executionBounty }));
+          await attempt("requestClose", () => perp.connect(owner).requestClose(view.id, { value: price }));
         },
         async addMargin() {
           const all = await positions();
@@ -194,6 +239,15 @@ describe("HashPerp invariants (randomised)", function () {
         async wait() {
           await mine(pick([1, 3, 30, 300, 3000]));
         },
+        async read() {
+          // A call in each of the next few buckets, so that the index has its readings.
+          for (let i = 0; i < 1 + int(Number(p.windowReadings)); i++) {
+            const next = BigInt(await ethers.provider.getBlockNumber()) + 1n;
+            const wait = p.readingBlocks - (next % p.readingBlocks);
+            if (wait < p.readingBlocks) await mine(wait);
+            await (await perp.connect(pick(signers)).poke(0)).wait();
+          }
+        },
         async poke() {
           // Never allowed to revert, however many requests it is asked to execute.
           const receipt = await (await perp.connect(pick(signers)).poke(pick([0, 1, 2, 5, 200]))).wait();
@@ -203,6 +257,7 @@ describe("HashPerp invariants (randomised)", function () {
       };
       const weighted = [
         ["deposit", 4],
+        ["fund", 2],
         ["withdraw", 4],
         ["request", 22],
         ["requestClose", 12],
@@ -211,6 +266,7 @@ describe("HashPerp invariants (randomised)", function () {
         ["liquidate", 14],
         ["moveDifficulty", 16],
         ["wait", 10],
+        ["read", 14],
         ["poke", 10],
       ].flatMap(([name, weight]) => Array(weight).fill(name));
 
@@ -227,18 +283,70 @@ describe("HashPerp invariants (randomised)", function () {
         ]);
 
         // 1. Every wei the contract holds is a margin balance, in a pot, the margin of a position
-        //    that is waiting, or the bounty of a request that is waiting. Checked against storage
+        //    that is waiting, the bounty of a request that is waiting, or held to pay for
+        //    readings. Checked against storage
         //    and against the view's pending accrual, which only moves wei between the pots.
         expect(held, `${where}: balance != balances + pots + pending margin + bounties (stored)`).to.equal(
           market.totalMarginBalance +
             long.pot +
             short.pot +
             market.pendingMargin +
+            market.readingPot +
             BigInt(queue.length) * p.executionBounty,
         );
         expect(market.longPot + market.shortPot, `${where}: accrual created or destroyed wei`).to.equal(
           long.pot + short.pot,
         );
+
+        // 1b. The index is the mean of the readings the contract's own events record for the
+        //     buckets of the window, with the one a call in this block would add; and there is
+        //     an index exactly when there are enough of them.
+        //
+        // 1c. The readings pot, from the events alone: every request ever queued filled it to
+        //     the readings of a notice and a window, whoever funded it added to it, and every
+        //     reading took a bounty from it, or what was left. A reading taken while a request was still waiting out its
+        //     notice was paid in full.
+        for (const log of await perp.queryFilter("*", scanned + 1, block)) {
+          const name = log.fragment?.name;
+          if (name === "PositionRequested" || name === "CloseRequested") {
+            if (pot < fee) pot = fee;
+            const due = name === "PositionRequested" ? log.args.activeFromBlock : log.args.closeFromBlock;
+            if (due > lastDue) lastDue = due;
+          }
+          if (name === "ReadingsFunded") pot += log.args.amount;
+          if (name !== "DifficultyRead") continue;
+          readings.set(log.args.bucket, log.args.difficulty);
+          const paid = pot < p.readingBounty ? pot : p.readingBounty;
+          expect(log.args.paid, `${where}: reading of bucket ${log.args.bucket} paid`).to.equal(paid);
+          if (lastDue >= BigInt(log.blockNumber)) {
+            expect(paid, `${where}: a reading inside a notice was not paid in full`).to.equal(p.readingBounty);
+            if (paid > 0n) covered++;
+          }
+          pot -= paid;
+        }
+        scanned = block;
+        expect(market.readingPot, `${where}: readings pot`).to.equal(pot);
+        expect(await perp.readingPot(), `${where}: readings pot (stored)`).to.equal(pot);
+        expect(market.readingDue, `${where}: reading due`).to.equal(
+          readings.has(BigInt(block) / p.readingBlocks + 1n) ? 0n : pot < p.readingBounty ? pot : p.readingBounty,
+        );
+        const bucket = BigInt(block) / p.readingBlocks + 1n;
+        const inWindow = [...readings].filter(([b]) => b <= bucket && b + p.windowReadings > bucket).map(([, d]) => d);
+        if (!readings.has(bucket)) inWindow.push(market.difficulty);
+        expect(market.readings, `${where}: readings in the window`).to.equal(BigInt(inWindow.length));
+        expect(market.ready, `${where}: ready`).to.equal(BigInt(inWindow.length) >= p.minReadings);
+        if (market.ready) {
+          expect(market.index, `${where}: index is not the mean of the readings`).to.equal(
+            meanHashprice(blockReward(BigInt(block), p.eraLength), inWindow, p.unitHashrate),
+          );
+          ready++;
+        } else {
+          // The last index there was, at this block's reward.
+          expect(market.index, `${where}: index moved without readings`).to.equal(
+            indexAt(blockReward(BigInt(block), p.eraLength), await perp.lastInverse(), p.unitHashrate),
+          );
+          notReady++;
+        }
 
         // 2. The total of margin balances matches the accounts.
         let balances = 0n;
@@ -286,11 +394,12 @@ describe("HashPerp invariants (randomised)", function () {
           const below = v.equity < v.maintenanceMargin;
           const line = (v.notional * p.closeoutMarginRatio) / WAD;
           const closing = v.position.closeFromBlock !== 0n;
-          const cannotPay = v.closeValue < p.executionBounty || v.equity - p.executionBounty < line;
+          const cannotPay = v.closeValue < price || v.equity - price < line;
           const closeout = below && (v.equity < line || (!closing && cannotPay));
           expect(v.closeout, `${where}: closeout`).to.equal(closeout);
+          // And nothing is, while there is no index.
           expect(v.liquidatable, `${where}: liquidatable`).to.equal(
-            below && (closeout || v.position.closeFromBlock === 0n),
+            market.ready && below && (closeout || v.position.closeFromBlock === 0n),
           );
         });
         expect(sum.long.size, `${where}: long open interest`).to.equal(market.longOpenInterest);
@@ -361,23 +470,27 @@ describe("HashPerp invariants (randomised)", function () {
       await settleQueue(perp, signers[0]);
       for (const view of await positions()) {
         const owner = signers.find((s) => s.address === view.position.owner);
-        await (await perp.connect(owner).requestClose(view.id, { value: p.executionBounty })).wait();
+        await (await perp.connect(owner).requestClose(view.id, { value: price })).wait();
       }
       await settleQueue(perp, signers[0]);
       expect(await perp.positionCount()).to.equal(0);
       expect(await perp.queuedRequests()).to.equal(0);
       expect(await perp.pendingMargin()).to.equal(0);
+      const potBefore = await perp.readingPot();
       for (const s of signers) {
         const balance = await perp.marginBalance(s.address);
         if (balance > 0n) await (await perp.connect(s).withdraw(balance)).wait();
       }
       const [long, short] = [await perp.longSide(), await perp.shortSide()];
-      expect(await perp.totalMarginBalance()).to.equal(0);
+      // A withdrawal that is the first call in its bucket is paid for the reading like any other
+      // call, after its balance was read here: that, and nothing else, is still in a balance.
+      expect(await perp.totalMarginBalance()).to.equal(potBefore - (await perp.readingPot()));
       expect(long.openInterest + short.openInterest + long.pending + short.pending).to.equal(0);
-      // What stays behind is rounding dust in the pots: wei, not coins.
+      // What stays behind is rounding dust in the pots, wei and not coins, and what requests
+      // paid for readings nobody has yet taken.
       const residue = await balanceOf(address);
-      expect(residue).to.equal(long.pot + short.pot);
-      expect(residue, `seed ${seed}: residue is more than dust`).to.be.lt(10n ** 6n);
+      expect(residue).to.equal(long.pot + short.pot + potBefore);
+      expect(residue - potBefore, `seed ${seed}: residue is more than dust`).to.be.lt(10n ** 6n);
       expect(worstDust, `seed ${seed}: pot exceeded position equity by more than dust`).to.be.lt(10n ** 6n);
 
       if (process.env.HASHPERP_INVARIANT_VERBOSE) {

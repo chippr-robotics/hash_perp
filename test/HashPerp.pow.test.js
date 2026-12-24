@@ -1,7 +1,7 @@
 const { expect } = require("chai");
 const { ethers, network } = require("hardhat");
-const { takeSnapshot } = require("@nomicfoundation/hardhat-network-helpers");
-const { params, blockReward, hashprice } = require("./helpers");
+const { mine, takeSnapshot } = require("@nomicfoundation/hardhat-network-helpers");
+const { params, blockReward, hashprice, meanHashprice, inverseOf } = require("./helpers");
 
 // The production contract, not the harness: these tests drive the DIFFICULTY opcode itself.
 // Hardhat runs post-merge rules, where opcode 0x44 returns the block's prevrandao, and lets a test
@@ -39,7 +39,7 @@ describe("HashPerp on the DIFFICULTY opcode", function () {
     await setDifficulty(largest);
     // With the largest unit the index is still above zero there.
     const perp = await (await ethers.getContractFactory("HashPerp")).deploy(params({ unitHashrate: 10n ** 18n }));
-    expect(await perp.lastDifficulty()).to.equal(largest);
+    expect(await perp.lastInverse()).to.equal(inverseOf(largest));
     const at = BigInt(await ethers.provider.getBlockNumber());
     const index = hashprice(blockReward(at, 5_000_000n), largest, 10n ** 18n);
     expect(index).to.be.gt(0n);
@@ -51,6 +51,8 @@ describe("HashPerp on the DIFFICULTY opcode", function () {
     // A difficulty too large for the unit, and an era length that has already run the reward out.
     await setDifficulty(2n ** 128n - 1n);
     await expect(Factory.deploy(params())).to.be.revertedWithCustomError(Factory, "IndexUnavailable");
+    // With an era a block long the reward is gone after a few hundred blocks.
+    await mine(1_000);
     await setDifficulty(3_000_000_000_000_000n);
     await expect(Factory.deploy(params({ eraLength: 1n }))).to.be.revertedWithCustomError(Factory, "IndexUnavailable");
     // The smallest index there is: one wei.
@@ -75,7 +77,7 @@ describe("HashPerp on the DIFFICULTY opcode", function () {
     await perp.waitForDeployment();
     const deployedAt = BigInt(perp.deploymentTransaction().blockNumber ?? (await ethers.provider.getBlockNumber()));
     expect(await mixHashOf(deployedAt)).to.equal(first);
-    expect(await perp.lastDifficulty()).to.equal(first);
+    expect(await perp.lastInverse()).to.equal(inverseOf(first));
     expect(await perp.lastIndex()).to.equal(hashprice(blockReward(deployedAt, p.eraLength), first, p.unitHashrate));
 
     const second = 4_500_000_000_000_000n;
@@ -83,7 +85,7 @@ describe("HashPerp on the DIFFICULTY opcode", function () {
     await perp.poke(0);
     const block = BigInt(await ethers.provider.getBlockNumber());
     expect(await mixHashOf(block)).to.equal(second);
-    expect(await perp.lastDifficulty()).to.equal(second);
+    expect(await perp.lastInverse()).to.equal(inverseOf(second));
     expect(await perp.lastIndex()).to.equal(hashprice(blockReward(block, p.eraLength), second, p.unitHashrate));
   });
 
@@ -95,9 +97,52 @@ describe("HashPerp on the DIFFICULTY opcode", function () {
     const index = await perp.lastIndex();
     await setDifficulty(0n);
     await perp.poke(0);
-    expect(await perp.lastDifficulty()).to.equal(first);
+    // No reading is taken from such a block. The one reading there was has left the window, so
+    // there is no index, and the market stays where it was.
+    expect(await perp.lastInverse()).to.equal(inverseOf(first));
     expect(await perp.lastIndex()).to.equal(index);
-    expect((await perp.getMarket()).difficulty).to.equal(first);
+    const market = await perp.getMarket();
+    expect(market.difficulty).to.equal(0n);
+    expect(market.ready).to.equal(false);
+    expect(market.readings).to.equal(0n);
+    expect(market.index).to.equal(index);
+  });
+
+  it("leaves a bucket whose block reports zero without a reading, and keeps the others", async function () {
+    const first = 3_000_000_000_000_000n;
+    const second = 4_000_000_000_000_000n;
+    const p = params({ readingBlocks: 2n, windowReadings: 4n, minReadings: 2n, noticeBlocks: 8n });
+    await setDifficulty(first);
+    const perp = await (await ethers.getContractFactory("HashPerp")).deploy(p);
+    await perp.waitForDeployment();
+    const next = async () => BigInt(await ethers.provider.getBlockNumber()) + 1n;
+    /** A poke in the first block of the next bucket, at `difficulty`. */
+    const read = async (difficulty) => {
+      while ((await next()) % 2n !== 0n) {
+        await setDifficulty(first);
+        await network.provider.send("evm_mine");
+      }
+      await setDifficulty(difficulty);
+      return (await perp.poke(0)).wait();
+    };
+    await read(second);
+    const reward = blockReward(await next(), p.eraLength);
+    const mean = meanHashprice(reward, [first, second], p.unitHashrate);
+    expect(await perp.lastIndex()).to.equal(mean);
+
+    // The bucket's first call finds zero. It takes no reading and the bucket has none: a later
+    // call in the same bucket, with a difficulty to read, does not take one either.
+    const receipt = await read(0n);
+    expect(receipt.logs.filter((log) => log.fragment?.name === "DifficultyRead")).to.have.lengthOf(0);
+    let market = await perp.getMarket();
+    expect(market.readings).to.equal(2n);
+    expect(market.ready).to.equal(true);
+    expect(market.index).to.equal(mean);
+    await setDifficulty(second);
+    await perp.poke(0);
+    market = await perp.getMarket();
+    expect(market.readings).to.equal(2n);
+    expect(await perp.lastIndex()).to.equal(mean);
   });
 
   it("runs a request through its notice on the opcode's own difficulty", async function () {

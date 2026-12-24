@@ -8,6 +8,7 @@ import { AccountCard } from "./AccountCard";
 import { IndexChart } from "./IndexChart";
 import { OpenInterest } from "./OpenInterest";
 import { AllPositions, YourPositions } from "./Positions";
+import { EdgeNotice, IndexNotice } from "./Readings";
 import { Ticket } from "./Ticket";
 import { Stat } from "./ui";
 
@@ -15,6 +16,8 @@ export function Desk({ data }: { data: AppData }) {
   return (
     <div className="grid min-w-0 gap-4">
       <DeploymentNotice data={data} />
+      <IndexNotice data={data} />
+      <EdgeNotice data={data} />
       <Stats data={data} />
       <IndexChart data={data} />
       {data.live ? (
@@ -83,13 +86,37 @@ function Stats({ data }: { data: AppData }) {
 
   return (
     <section className="grid grid-cols-2 gap-3 lg:grid-cols-5" aria-label="Market summary">
-      <Stat
-        label={market ? "Hashprice index" : "Spot hashprice"}
-        value={index !== undefined ? formatIndex(index) : "—"}
-        unit={`${symbol} / ${unit} / day`}
-        hint={noDifficulty ? "headers carry no difficulty" : windowChange !== undefined ? `${formatPercent(windowChange, 2, true)} over the chart` : undefined}
-        tone={windowChange !== undefined && windowChange < 0n ? "copper" : "jade"}
-      />
+      {market && params ? (
+        // The contract's index: the mean of the window's readings. The figure at this block's
+        // difficulty alone is beside it, for comparison; nothing is settled at it.
+        <Stat
+          label={market.ready ? "Hashprice index" : "Last index"}
+          value={formatIndex(market.index)}
+          unit={`${symbol} / ${unit} / day`}
+          testId="index-value"
+          hint={
+            <>
+              <span data-testid="index-readings">
+                {market.ready
+                  ? `mean of ${market.readings.toString()} of ${params.windowReadings.toString()} readings`
+                  : `no index: ${market.readings.toString()} of ${params.minReadings.toString()} readings needed`}
+              </span>
+              <span className="block text-muted" data-testid="index-spot">
+                this block alone {formatIndex(market.spotIndex)}
+              </span>
+            </>
+          }
+          tone={market.ready ? "neutral" : "copper"}
+        />
+      ) : (
+        <Stat
+          label={market ? "Hashprice index" : "Spot hashprice"}
+          value={index !== undefined ? formatIndex(index) : "—"}
+          unit={`${symbol} / ${unit} / day`}
+          hint={noDifficulty ? "headers carry no difficulty" : windowChange !== undefined ? `${formatPercent(windowChange, 2, true)} over the chart` : undefined}
+          tone={windowChange !== undefined && windowChange < 0n ? "copper" : "jade"}
+        />
+      )}
       <Stat
         label="Mark"
         value={market ? formatIndex(market.mark) : "—"}

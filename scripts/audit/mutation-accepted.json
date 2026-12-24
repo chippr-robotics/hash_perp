@@ -13,5 +13,9 @@
   "contracts/HashPerp.sol | return equity <= 0 ? 0 : Math.min(uint256(equity), pot); | return equity < 0 ? 0 : Math.min(uint256(equity), pot);": "Zero equity gives min(0, pot) = 0, the same as the other branch.",
   "contracts/HashPerp.sol | residual > 0 | residual >= 0": "Reached only with residual != 0.",
   "contracts/HashPerp.sol | if (bounty < penalty) bounty += _takeFromSide(positionId, isLong, penalty - bounty); | if (bounty <= penalty) bounty += _takeFromSide(positionId, isLong, penalty - bounty);": "When the bounty equals the penalty the mutant asks the side for zero, and _takeFromSide returns before it changes or emits anything.",
-  "contracts/HashPerp.sol | if (offset >= total) return new Request[](0); | if (offset > total) return new Request[](0);": "When offset equals the length of the queue, the page length is min(limit, 0) = 0 either way."
+  "contracts/HashPerp.sol | if (offset >= total) return new Request[](0); | if (offset > total) return new Request[](0);": "When offset equals the length of the queue, the page length is min(limit, 0) = 0 either way.",
+  "contracts/HashPerp.sol | if (bucket == last) return (w, false); | if (bucket == last) return (w, true);": "The flag says a reading was taken. Its only reader, _accrue, looks at it when the window's bucket has changed, which is not this branch.",
+  "contracts/HashPerp.sol | if (bucket - last >= size) { | if (bucket - last > size) {": "When exactly a window of buckets has passed, the loop in the other branch visits every slot once and drops every reading the window held: the same empty window, for more gas.",
+  "contracts/HashPerp.sol | if (pot < full) { | if (pot <= full) {": "When the pot holds exactly the full amount, the fee is 0 and the pot is set to what it already holds.",
+  "contracts/HashPerp.sol | m.requestPrice = EXECUTION_BOUNTY + (left < full ? full - left : 0); | m.requestPrice = EXECUTION_BOUNTY + (left <= full ? full - left : 0);": "When what is left equals the full amount, full - left is 0 on both branches."
 }

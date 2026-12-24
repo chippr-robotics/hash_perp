@@ -19,7 +19,9 @@ import {
   type LiquidationOutcome,
   type Params,
   type PositionStatus,
+  windowBlocks,
 } from "../lib/perp";
+import { FundReadings, ReadingStrip, TakeReading, bucketNote, potNote, spareNote } from "./Readings";
 import { describeLiquidation } from "./Ticket";
 import { Button, Card, Empty, Field, Mini, cn } from "./ui";
 
@@ -52,6 +54,7 @@ function outcomeOf(view: PositionView, data: AppData): LiquidationOutcome | unde
     { active: p.active, closeFromBlock: p.closeFromBlock, equity: view.equity, closeValue: view.closeValue, notional: view.notional },
     p.isLong ? market.longPot : market.shortPot,
     params,
+    data.requestPrice,
   );
 }
 
@@ -104,7 +107,11 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
   const maintenance = params?.maintenanceMarginRatio ?? 0n;
   const closeout = params?.closeoutMarginRatio ?? 0n;
   const initial = params?.initialMarginRatio ?? 0n;
-  const bounty = params?.executionBounty ?? 0n;
+  // What a request to close costs now: its execution and what the readings pot is short of full.
+  // The transaction is funded for the most it can cost; what is not used stays in the balance.
+  const mostPrice = data.maxRequestPrice ?? 0n;
+  const price = min(data.requestPrice ?? mostPrice, mostPrice);
+  const forReadings = price - min(price, params?.executionBounty ?? 0n);
   // The bar runs from zero to twice the initial ratio, with a tick at maintenance and one at close-out.
   const scaleTop = initial > 0n ? initial * 2n : WAD;
   const fill = Number((max(0n, min(ratio, scaleTop)) * 1000n) / scaleTop) / 10;
@@ -130,10 +137,13 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
   const addProblem =
     data.blocked ??
     (amount === null ? "Enter an amount." : data.walletBalance !== undefined && max(0n, amount - balance) > data.walletBalance ? "Your wallet and margin balance do not cover that." : undefined);
-  const removeProblem = data.blocked ?? (amount === null ? "Enter an amount." : amount > removable ? `At most ${formatCoin(removable)} ${symbol} can be removed.` : undefined);
-  const bountyFromWallet = max(0n, bounty - balance);
+  const removeProblem = data.blocked ?? data.noIndex ?? (amount === null ? "Enter an amount." : amount > removable ? `At most ${formatCoin(removable)} ${symbol} can be removed.` : undefined);
+  const priceFromWallet = max(0n, mostPrice - balance);
   const closeProblem =
-    data.blocked ?? (data.walletBalance !== undefined && bountyFromWallet > data.walletBalance ? `The execution bounty of ${formatCoin(bounty, 6)} ${symbol} is more than your margin balance and wallet hold.` : undefined);
+    data.blocked ??
+    (data.walletBalance !== undefined && priceFromWallet > data.walletBalance
+      ? `The request can cost up to ${formatCoin(mostPrice, 6)} ${symbol}, more than your margin balance and wallet hold.`
+      : undefined);
 
   return (
     <li className="rounded-xl border border-line bg-bg-raise p-3" data-testid={`position-${id.toString()}`} data-state={status.state}>
@@ -205,7 +215,7 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
         <p className="mt-2 text-xs text-copper" data-testid="margin-warning">
           Below maintenance. Anyone can give notice for this position now.
           {outcome?.kind === "notice"
-            ? ` That takes ${formatCoin(outcome.bounty)} ${symbol} from it for whoever does it, and ${formatCoin(bounty, 6)} ${symbol} for the request to close it.`
+            ? ` That takes ${formatCoin(outcome.bounty)} ${symbol} from it for whoever does it, and ${formatCoin(price, 6)} ${symbol} for the request to close it.`
             : ""}{" "}
           It then closes {blocks(params.noticeBlocks)} later at the index of that block, and keeps its exposure until then. Adding margin first brings it back
           above maintenance.
@@ -242,7 +252,13 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
           value={amountText}
           onChange={(e) => setAmountText(e.target.value)}
           className="min-w-0 flex-1 basis-40"
-          hint={pending ? "Margin can be added while the position waits, but not removed." : `Removable now: ${formatCoin(removable)} ${symbol}`}
+          hint={
+            pending
+              ? "Margin can be added while the position waits, but not removed."
+              : data.noIndex
+                ? "Margin can be added, but not removed while there is no index."
+                : `Removable now: ${formatCoin(removable)} ${symbol}`
+          }
         />
         <div className="flex flex-wrap gap-2 sm:pb-5">
           <Button
@@ -273,12 +289,12 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
             <Button
               variant="primary"
               disabled={busy || Boolean(closeProblem)}
-              title={closeProblem ?? `Costs the execution bounty of ${formatCoin(bounty, 6)} ${symbol}`}
+              title={closeProblem ?? `Costs ${formatCoin(price, 6)} ${symbol} now, and ${formatCoin(mostPrice, 6)} ${symbol} at most: the price of a request`}
               onClick={() =>
                 void send(`Request close of ${p.isLong ? "long" : "short"} #${id.toString()}`, {
                   functionName: "requestClose",
                   args: [id],
-                  value: bountyFromWallet,
+                  value: priceFromWallet,
                 })
               }
             >
@@ -289,7 +305,17 @@ function PositionCard({ view, data }: { view: PositionView; data: AppData }) {
       </div>
       {status.state === "active" && params ? (
         <p className="mt-2 text-xs text-muted" data-testid="close-terms">
-          Requesting a close costs the execution bounty of {formatCoin(bounty, 6)} {symbol} and cannot be withdrawn. The position closes{" "}
+          Requesting a close costs <span data-testid="close-price" data-wei={price.toString()}>{formatCoin(price, 6)}</span> {symbol} now
+          {params.readingBounty > 0n
+            ? forReadings > 0n
+              ? `: ${formatCoin(params.executionBounty, 6)} for whoever executes it and ${formatCoin(forReadings, 6)} to fill the readings pot`
+              : `, the execution bounty: the readings pot is full, so earlier requests have paid for the readings`
+            : ", the execution bounty"}
+          .{" "}
+          {params.readingBounty > 0n
+            ? `It can cost up to ${formatCoin(mostPrice, 6)} ${symbol} if readings are paid from the pot before the request is mined. The transaction covers that, and what is not used stays in your margin balance. `
+            : ""}
+          It cannot be withdrawn. The position closes{" "}
           {blocks(params.noticeBlocks)} later ({formatBlocksDuration(params.noticeBlocks, blockTimeMs)}) at the index of that block, and keeps its exposure until then.
         </p>
       ) : null}
@@ -312,12 +338,13 @@ function Waiting({ status, view, data }: { status: PositionStatus; view: Positio
             {opening
               ? "The notice has run out. This position opens in the next transaction that touches the market, at the index of that block."
               : `The notice has run out. This position closes in the next transaction that touches the market, at the index of that block. It would be paid ${formatCoin(view.closeValue)} ${symbol} now.`}
+            {data.noIndex ? " Nothing is executed while there is no index: the window needs more readings first." : ""}
           </p>
           <Button
             variant="primary"
             className="min-h-9"
-            disabled={busy || Boolean(data.blocked)}
-            title={data.blocked ?? "Calls poke, which executes requests that are due, oldest first"}
+            disabled={busy || Boolean(data.blocked) || Boolean(data.noIndex)}
+            title={data.blocked ?? data.noIndex ?? "Calls poke, which executes requests that are due, oldest first"}
             onClick={() => void send("Poke: execute due requests", POKE_CALL)}
           >
             {opening ? "Open it now" : "Close it now"}
@@ -409,9 +436,10 @@ export function AllPositions({ data }: { data: AppData }) {
           <span className="font-mono text-xs text-muted" data-testid="queue">
             Queue: {queued.toString()} waiting, {dueText} due
           </span>
+          <TakeReading data={data} />
           <Button
-            disabled={busy || Boolean(data.blocked)}
-            title={data.blocked ?? `Bring the index and funding forward to the current block and execute up to ${POKE_REQUESTS.toString()} due requests`}
+            disabled={busy || Boolean(data.blocked) || Boolean(data.noIndex)}
+            title={data.blocked ?? data.noIndex ?? `Bring the index and funding forward to the current block and execute up to ${POKE_REQUESTS.toString()} due requests`}
             onClick={() => void send(due > 0 ? "Poke: execute due requests" : "Poke: update index and funding", POKE_CALL)}
           >
             Poke
@@ -425,6 +453,20 @@ export function AllPositions({ data }: { data: AppData }) {
         {params ? (due > 0 ? `, so it would earn ${formatCoin(min(BigInt(due), POKE_REQUESTS) * bounty, 6)} ${symbol} now.` : ".") : ""}
         {next !== undefined ? ` The oldest request is due in ${blocks(next)}.` : ""}
       </p>
+      {market && params ? (
+        <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm text-muted" data-testid="readings-note">
+          <p className="min-w-0 flex-1 basis-80">
+            The index is the mean of the readings in a window of {params.windowReadings.toString()} buckets of {blocks(params.readingBlocks)} (
+            {formatBlocksDuration(windowBlocks(params), data.blockTimeMs)}). As of this block the contract counts{" "}
+            {market.readings.toString()} readings in it, and at least {params.minReadings.toString()} are needed for anything to be opened, executed or liquidated. The first call in a bucket takes
+            its reading, whatever else the call does. <span data-testid="readings-pot">{potNote(data)}</span> {bucketNote(data)}{" "}
+            <span data-testid="readings-spare">{spareNote(data)}</span>
+          </p>
+          <ReadingStrip data={data} />
+          {/* While there is no index the notice at the top of the desk carries the form. */}
+          <FundReadings data={data} id="fund-pot" open={market.ready && market.readingPot < params.readingBounty} className="basis-full" />
+        </div>
+      ) : null}
       <p className="mb-3 text-sm text-muted" data-testid="liquidation-note">
         Anyone may give notice for an open position whose equity is below its maintenance margin
         {params ? `, ${formatPercent(params.maintenanceMarginRatio, 0)} of its notional at the current index` : ""}. Whoever does is credited a penalty
@@ -492,8 +534,8 @@ export function AllPositions({ data }: { data: AppData }) {
                           <Button
                             variant={actionable ? "copper" : "outline"}
                             className="min-h-9 whitespace-nowrap"
-                            disabled={busy || !actionable || Boolean(data.blocked)}
-                            title={data.blocked ?? why}
+                            disabled={busy || !actionable || Boolean(data.blocked) || Boolean(data.noIndex)}
+                            title={data.blocked ?? data.noIndex ?? why}
                             onClick={() =>
                               void send(removal ? `Remove position #${key}` : `Give notice for #${key}`, { functionName: "liquidate", args: [view.id] })
                             }
