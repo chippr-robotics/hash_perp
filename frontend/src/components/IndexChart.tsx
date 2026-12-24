@@ -2,7 +2,7 @@ import { formatUnits } from "viem";
 import { Area, ComposedChart, Line, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { symbol } from "../config/chains";
 import type { AppData } from "../hooks/useAppData";
-import { Card, Empty } from "./ui";
+import { Card, Disclosure, Empty } from "./ui";
 
 type ChartRow = { t: number; block: number; spot: number; index?: number; mark?: number };
 
@@ -62,11 +62,13 @@ export function IndexChart({ data }: { data: AppData }) {
         </div>
       }
     >
-      <p className="mb-3 text-sm text-muted">
-        {symbol} earned per {unit} per day at each block's own difficulty, computed in your browser from the block's height and difficulty.
-        {span > 0 ? ` Last ${span.toLocaleString("en-US")} blocks.` : ""}
-        {market ? " The contract's index is the mean of the readings in its window, so it moves more slowly than the one-block figure." : ""}
-      </p>
+      <Disclosure name="chart" title="What this chart shows" summary={span > 0 ? `last ${span.toLocaleString("en-US")} blocks` : undefined} className="mb-2">
+        <p data-testid="chart-note">
+          {symbol} earned per {unit} per day at each block's own difficulty, computed in your browser from the block's height and difficulty.
+          {span > 0 ? ` Last ${span.toLocaleString("en-US")} blocks.` : ""}
+          {market ? " The contract's index is the mean of the readings in its window, so it moves more slowly than the one-block figure." : ""}
+        </p>
+      </Disclosure>
       {data.headersError ? (
         <Empty>The RPC endpoint did not return block headers. The chart will retry.</Empty>
       ) : rows.length < 2 ? (

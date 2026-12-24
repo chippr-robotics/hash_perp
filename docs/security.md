@@ -268,7 +268,12 @@ safety.
     active for the move. In the replay it takes 6.4% of its notional starting and 7.8% stopping,
     from the side it faces (review of v0.4.0, H-1). Hedgers who mine are made whole by their own
     blocks; whoever holds a position without hashrate behind it is not. It shows in the headers
-    as timestamp differences that are multiples of 9 too often, by producer.
+    as timestamp differences that are multiples of 9 too often, by producer. On ETC the headers
+    show the reverse already in use: in a month's sample the largest producer, with 45.6% of
+    blocks, never has a difference that is a multiple of 9 (0 of 91,177) and has 16.9% one
+    second under, against about 9% for everyone else. That holds difficulty about 2% above
+    where it would settle, and it is that producer's to stop: an index move of about 2% that
+    one party can time ([mechanism.md](mechanism.md), section 4; provisional, one sample).
   - _A pause._ 30% of the network stopped for 300 blocks lifts the mean 2.0% (one block's
     difficulty, which v0.3.0 used, 8.2%). It costs the margin on the revenue not mined, less the
     miner's share of the blocks made up afterwards: it pays above about

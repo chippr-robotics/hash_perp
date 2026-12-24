@@ -236,6 +236,40 @@ async function waitForText(locator, pattern, what) {
   }
 }
 
+/**
+ * Opens the folded explanations of that name inside `scope`, as a reader would: by pressing the
+ * caret. What a closed one holds is not in the page.
+ */
+async function unfold(scope, name) {
+  await scope.locator(`[data-disclosure="${name}"]`).first().waitFor({ timeout: 30_000 });
+  const closed = scope.locator(`[data-disclosure="${name}"][aria-expanded="false"]`);
+  for (let n = await closed.count(); n > 0; n = await closed.count()) await closed.first().click();
+}
+
+/** The element with that test id, once the explanation that holds it has been opened. */
+async function behind(scope, name, testId) {
+  await unfold(scope, name);
+  return scope.getByTestId(testId);
+}
+
+/** The explanations the page folds away. The form that funds the pot opens by itself when the pot cannot pay, so it is counted apart. */
+const FOLDED = '[data-disclosure]:not([data-disclosure="fund"])';
+
+/** Opens every folded explanation on the page, and the form that funds the pot if asked. */
+async function unfoldAll(page, { fund = false } = {}) {
+  const closed = page.locator(`${fund ? "[data-disclosure]" : FOLDED}[aria-expanded="false"]`);
+  for (let n = await closed.count(); n > 0; n = await closed.count()) await closed.first().click();
+}
+
+/** Closes every explanation again, as the page is when it loads. */
+async function foldAll(page) {
+  const open = page.locator(`${FOLDED}[aria-expanded="true"]`);
+  for (let n = await open.count(); n > 0; n = await open.count()) await open.first().click();
+}
+
+/** How far the page is wider than the window. */
+const overflowOf = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+
 /** Wait until a button can be pressed. */
 async function waitForEnabled(button, what) {
   const deadline = Date.now() + 30_000;
@@ -299,7 +333,68 @@ async function main() {
     await page.getByRole("button", { name: /^0x7099…79C8$/i }).waitFor();
     ok("connects an EIP-6963 wallet and shows the address");
 
-    await waitForText(page.getByTestId("oi-summary"), /No positions are open/, "empty market summary");
+    // The desk shows figures, state and actions. What explains them is folded behind a caret and
+    // is not in the page until it is asked for. The warning that a request is binding is not folded.
+    await page.getByTestId("ticket-binding").waitFor({ timeout: 30_000 });
+    await page.locator('[data-disclosure="readings"]').waitFor({ timeout: 30_000 });
+    const folded = await page.locator(FOLDED).count();
+    if (folded < 10) throw new Error(`the desk folds only ${folded} explanations`);
+    const openAtLoad = await page.locator(`${FOLDED}[aria-expanded="true"]`).count();
+    if (openAtLoad) throw new Error(`${openAtLoad} explanations are open when the desk loads`);
+    for (const id of ["chart-note", "ticket-price-note", "ticket-liquidation", "oi-summary", "queue-note", "liquidation-note"]) {
+      if (await page.getByTestId(id).count()) throw new Error(`"${id}" is in the page although its caret is closed`);
+    }
+    if (!(await page.getByTestId("ticket-binding").isVisible())) throw new Error("the binding warning is not in view");
+    const chartCaret = page.locator('[data-disclosure="chart"]');
+    await chartCaret.click();
+    await waitForText(page.getByTestId("chart-note"), /computed in your browser from the block's height and difficulty/, "what the chart shows, once opened");
+    await waitForAttribute(chartCaret, "aria-expanded", "true", "the caret after a press");
+    const panel = await chartCaret.getAttribute("aria-controls");
+    if (!panel || !(await page.locator(`[id="${panel}"]`).count())) throw new Error("the caret does not name the panel it opens");
+    // The keyboard does the same: Enter closes it, Space opens it again.
+    await chartCaret.focus();
+    await page.keyboard.press("Enter");
+    await waitForAttribute(chartCaret, "aria-expanded", "false", "the caret after Enter");
+    if (await page.getByTestId("chart-note").count()) throw new Error("the chart's explanation is still in the page after it was closed");
+    await page.keyboard.press("Space");
+    await waitForAttribute(chartCaret, "aria-expanded", "true", "the caret after Space");
+    await page.keyboard.press("Enter");
+    ok(`folds ${folded} explanations behind carets: closed on load, opened by a press and by the keyboard, with the binding warning in view throughout`);
+
+    // What one figure is comes from the icon beside it: on focus and on hover, and gone on Escape.
+    const noticeTip = page.getByRole("button", { name: "About: Notice", exact: true });
+    if (await page.getByRole("tooltip").count()) throw new Error("a tip is open before anyone asked for it");
+    await noticeTip.focus();
+    const tip = page.getByRole("tooltip");
+    await waitForText(tip, /How long after the request is mined the position opens\./, "the tip on the notice");
+    if ((await noticeTip.getAttribute("aria-describedby")) !== (await tip.getAttribute("id"))) throw new Error("the icon does not name its tip");
+    await waitForAttribute(noticeTip, "aria-expanded", "true", "the icon with its tip open");
+    const tipBox = await tip.boundingBox();
+    if (!tipBox || tipBox.x < 0 || tipBox.x + tipBox.width > 1280) throw new Error("the tip is not inside the window");
+    if (SHOTS_DIR) {
+      mkdirSync(SHOTS_DIR, { recursive: true });
+      const at = await noticeTip.boundingBox();
+      await page.screenshot({ path: `${SHOTS_DIR}/infotip-desktop.png`, clip: { x: Math.max(0, at.x - 330), y: Math.max(0, at.y - 150), width: 520, height: 300 } });
+    }
+    await page.keyboard.press("Escape");
+    if (await page.getByRole("tooltip").count()) throw new Error("Escape did not close the tip");
+    const size = await noticeTip.boundingBox();
+    if (size.width < 24 || size.height < 24) throw new Error(`the icon is ${size.width} by ${size.height}px, too small to press`);
+    const markTip = page.getByRole("button", { name: "About: Mark", exact: true });
+    await markTip.hover();
+    await waitForText(page.getByRole("tooltip"), /Nothing is settled at the mark/, "the tip on the mark, on hover");
+    await page.mouse.move(640, 5);
+    if (await page.getByRole("tooltip").count()) throw new Error("the tip stayed after the pointer left");
+    // A press keeps it open until the next press.
+    await markTip.click();
+    await page.mouse.move(640, 5);
+    await page.getByRole("tooltip").waitFor();
+    await markTip.click();
+    if (await page.getByRole("tooltip").count()) throw new Error("a second press did not close the tip");
+    await page.evaluate(() => document.activeElement?.blur?.());
+    ok("explains a figure from its info icon: opens on focus, on hover and on a press, inside the window, and closes on Escape");
+
+    await waitForText(await behind(page, "matching", "oi-summary"), /No positions are open/, "empty market summary");
     await waitForText(page.getByTestId("queue"), /Queue: 0 waiting, 0 due/, "empty queue");
     ok("reads the market and the request queue from the contract");
 
@@ -316,10 +411,12 @@ async function main() {
     ok("shows the index as the mean of the window's readings, with the one-block figure beside it");
 
     // Nobody has made a request yet, so the readings pot is empty and a reading pays nothing.
+    // What the pot holds is in view; the rule it follows is one press away.
+    await waitForText(page.getByTestId("readings-pot"), /^It is empty: readings are unpaid until the next request, or until somebody funds it\.$/, "the empty readings pot");
     await waitForText(
-      page.getByTestId("readings-pot"),
-      /^Whoever takes a reading is credited 0\.000020 \S+ from the readings pot\. Every request tops the pot up to 0\.000160 \S+, 8 readings, and anyone can add to it\. It is empty: readings are unpaid until the next request, or until somebody funds it\.$/,
-      "the empty readings pot",
+      await behind(page, "readings", "readings-pot-rule"),
+      /^Whoever takes a reading is credited 0\.000020 \S+ from the readings pot\. Every request tops the pot up to 0\.000160 \S+, 8 readings, and anyone can add to it\.$/,
+      "what the readings pot pays and who fills it",
     );
     // With the pot able to pay for nothing, the form that funds it is open under the positions.
     await waitForText(page.getByTestId("readings-note").getByTestId("fund-note"), /It pays for readings when no request does, and it is the only way to pay for the readings that bring a lapsed\s+index back\. What you add comes from your wallet and is not returned\./, "what funding the pot is for");
@@ -348,7 +445,7 @@ async function main() {
     await page.getByText("· to fill the readings pot").waitFor();
     await waitForText(page.getByTestId("ticket-price-max"), /^0\.001160/, "the most the request can cost");
     await waitForText(
-      page.getByTestId("ticket-price-note"),
+      await behind(page, "ticket-price", "ticket-price-note"),
       /The rest of the price fills the readings pot, which pays whoever takes the index's readings: a request leaves it\s+holding 8 readings of 0\.000020 \S+, one for each of the\s+4 buckets of the notice and the 4 of one window more\.\s+A request pays what has been paid out of the pot since the last one.*cover the most it can be, 0\.001160 \S+, and what is not used\s+stays in your margin balance\./s,
       "what the readings part of the price is for",
     );
@@ -357,7 +454,7 @@ async function main() {
     await waitForText(page.getByTestId("ticket-maintenance"), /^3\.5647 \(\+78%\)$/, "index at which the position would open below maintenance");
     await waitForText(page.getByTestId("ticket-closeout"), /^12\.1200 \(\+506%\)$/, "index at which the position would open below close-out");
     await waitForText(
-      page.getByTestId("ticket-liquidation"),
+      await behind(page, "ticket-liquidation", "ticket-liquidation"),
       /below 85% of notional, the maintenance margin\. Anyone can then give notice for it: a penalty of\s+5% of notional .* closes 8 blocks later .* below 25% of notional, the\s+close-out margin, and anyone can remove it at once/,
       "the liquidation terms on the ticket",
     );
@@ -384,7 +481,7 @@ async function main() {
     // its bucket's reading, so nothing was paid for that.
     await waitForText(page.getByTestId("margin-balance"), /^84\.8488/, "margin balance after the request");
     await waitForText(page.getByTestId("long-pending"), /^5 kH\/s/, "long size waiting to open");
-    await waitForText(page.getByTestId("oi-summary"), /No positions are open yet\..*5 kH\/s long and 0 kH\/s short/, "summary with a request waiting");
+    await waitForText(await behind(page, "matching", "oi-summary"), /No positions are open yet\..*5 kH\/s long and 0 kH\/s short/, "summary with a request waiting");
     await waitForText(page.getByTestId("queue"), /Queue: 1 waiting, 0 due/, "queue with one request waiting");
     const longRow = page.getByTestId("row-1");
     await waitForText(longRow.getByTestId("status"), /Opening in [1-8] blocks?/, "status of the requested position in the table");
@@ -393,6 +490,16 @@ async function main() {
     if (await mine.getByRole("button", { name: "Request close" }).count()) throw new Error("a position waiting to open offers Request close");
     ok("requests a long: margin and the price of the request leave the balance, and the position waits on no side");
     await shot(page, "desk-pending-desktop");
+    // The desk as it loads, with everything folded, and with everything open.
+    await foldAll(page);
+    await shot(page, "desk-collapsed-desktop");
+    const collapsedHeight = await page.evaluate(() => document.documentElement.scrollHeight);
+    await unfoldAll(page);
+    const openHeight = await page.evaluate(() => document.documentElement.scrollHeight);
+    if (openHeight <= collapsedHeight) throw new Error("opening every explanation did not lengthen the page");
+    if ((await overflowOf(page)) > 0) throw new Error("the desk overflows horizontally with every explanation open");
+    await shot(page, "desk-open-desktop");
+    console.log(`  desk height at 1280px: ${collapsedHeight}px folded, ${openHeight}px with every explanation open`);
 
     // The request put eight readings' worth into the pot. In a bucket nobody has called in yet,
     // the page offers the reading with what it pays, and taking it credits the bounty.
@@ -421,12 +528,13 @@ async function main() {
     await mineNotice(operator);
     await waitForText(mine.getByTestId("waiting"), /The notice has run out\. This position opens in the next transaction/, "the due notice");
     await waitForText(page.getByTestId("queue"), /Queue: 1 waiting, 1 due/, "queue with one request due");
-    await waitForText(page.getByTestId("queue-note"), /it would earn 0\.001000/, "bounty offered for the due request");
+    await waitForText(page.getByTestId("queue-state"), /^1 due now\. Poke would earn 0\.001000 \S+\.$/, "bounty offered for the due request");
+    await waitForText(await behind(page, "queue", "queue-note"), /it would earn 0\.001000/, "bounty offered for the due request, in the explanation");
     await shot(page, "desk-due-desktop");
     await mine.getByRole("button", { name: "Open it now" }).click();
     await confirmed(page, "Poke: execute due requests");
     await waitForText(mine.getByTestId("state"), /^Open$/, "state after the request is executed");
-    await waitForText(page.getByTestId("oi-summary"), /No shorts are open/, "summary with a lone long");
+    await waitForText(await behind(page, "matching", "oi-summary"), /No shorts are open/, "summary with a lone long");
     // The execution bounty of 0.001, and a reading bounty too where the call was the first in its bucket.
     await waitForText(page.getByTestId("margin-balance"), /^84\.8499/, "margin balance after the bounty");
     await waitForText(page.getByTestId("queue"), /Queue: 0 waiting, 0 due/, "queue after execution");
@@ -446,7 +554,7 @@ async function main() {
     await waitForText(page.getByTestId("ticket-readings"), /^0\.000000/, "what a request pays into a full pot");
     await page.getByText("· readings pot is full").waitFor();
     await waitForText(page.getByTestId("ticket-price-max"), /^0\.001160/, "the most a request can cost, with the pot full");
-    await waitForText(page.getByTestId("ticket-price-note"), /The pot is full now: earlier requests have paid for the readings, and this one pays the execution bounty alone\./, "why the request costs the bounty alone");
+    await waitForText(await behind(page, "ticket-price", "ticket-price-note"), /The pot is full now: earlier requests have paid for the readings, and this one pays the execution bounty alone\./, "why the request costs the bounty alone");
     await shot(page, "ticket-pot-full-desktop");
 
     // The counterparty requests a short of 2 units over JSON-RPC, sending the most a request can
@@ -462,7 +570,7 @@ async function main() {
     await mineNotice(operator);
     await sendAs(operator, "poke", [8n]);
     await waitForText(
-      page.getByTestId("oi-summary"),
+      await behind(page, "matching", "oi-summary"),
       /Longs are the heavier side and are scaled to 40\.0%/,
       "skew summary",
     );
@@ -503,7 +611,12 @@ async function main() {
     await emptyWindow();
     const notReady = page.getByTestId("index-not-ready");
     await notReady.waitFor({ timeout: 30_000 });
-    await waitForText(notReady, /No index right now.*last 4 buckets of 2 blocks: 8 blocks.*at least 2 readings\. As\s+of this block the contract counts 1\./s, "the notice that there is no index");
+    // The headline, what it stops and the count are in view without opening anything.
+    if ((await notReady.locator('[data-disclosure="no-index"]').getAttribute("aria-expanded")) !== "false") throw new Error("the explanation in the no-index notice is open before anyone asked for it");
+    await waitForText(notReady, /^No index right now\s+Until there is one, positions cannot be requested, requests that are due are not executed, margin cannot be removed, and no position can be given notice or\s+removed\./, "the headline of the no-index notice and what it stops");
+    await waitForText(notReady.getByTestId("not-ready-readings"), /^1$/, "readings the contract counts without an index");
+    await waitForText(notReady.getByTestId("not-ready-pot-state"), /^(It cannot pay for a reading\. Anyone who wants the index back can fund it below\.|It holds 0\.\d{6} \S+, enough for \d+ readings\.)$/, "whether the pot can pay, in view");
+    await waitForText(await behind(notReady, "no-index", "not-ready-why"), /last 4 buckets of 2 blocks: 8 blocks.*at least 2 readings\. As\s+of this block the contract counts 1\./s, "why there is no index");
     await waitForText(page.getByTestId("not-ready-bucket"), /This bucket has no reading yet: the next call to the contract takes it, and the window then holds 1\./, "what a call would do");
     // The earliest there can be an index: a reading in the bucket that starts with the next block,
     // and a second in the bucket after it, which starts three blocks from the latest.
@@ -532,6 +645,8 @@ async function main() {
     await page.getByLabel("Withdraw").fill("");
     await mine.getByLabel("Margin amount").fill("");
     await shot(page, "desk-not-ready-desktop");
+    await foldAll(page);
+    await shot(page, "desk-no-index-desktop");
     ok("says there is no index once the window is out of date, refuses opening, removing margin, liquidating and executing with that reason, and leaves the rest available");
 
     // Readings bring the index back: one in each of two buckets. The first is taken in the first
@@ -554,7 +669,7 @@ async function main() {
     // it back. The notice says so and carries the form that funds the pot. The amount it suggests
     // is what an index needs: two readings here. The transaction is mined in the second block of
     // this bucket, takes no reading, and puts all it sent in the pot.
-    await waitForText(page.getByTestId("not-ready-pot"), /Nothing can be requested without an index, so no request can pay for the readings that bring it back\..*Anyone who wants the index back can pay for them by funding the pot\./s, "who pays for readings without an index");
+    await waitForText(await behind(notReady, "no-index", "not-ready-pot"), /Nothing can be requested without an index, so no request can pay for the readings that bring it back\..*Anyone who wants the index back can pay for them by funding the pot\./s, "who pays for readings without an index");
     await waitForText(notReady.getByTestId("fund-note"), /the only way to pay for the readings that bring a lapsed\s+index back/, "what funding the pot is for, in the notice");
     await waitForText(notReady.getByTestId("fund-suggest"), /^2 readings, what an index needs: 0\.000040 \S+$/, "the amount the form suggests without an index");
     await notReady.getByTestId("fund-suggest").click();
@@ -567,9 +682,14 @@ async function main() {
     smallPage.on("pageerror", (error) => errors.push(error.message));
     await smallPage.goto(APP_URL);
     await smallPage.getByTestId("index-not-ready").getByTestId("fund-note").waitFor({ timeout: 30_000 });
-    const overflowNotReady = await smallPage.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    const overflowNotReady = await overflowOf(smallPage);
     if (overflowNotReady > 0) throw new Error(`the no-index notice overflows horizontally by ${overflowNotReady}px at 375px`);
+    if (!(await smallPage.getByTestId("index-not-ready").getByText("No index right now").isVisible())) throw new Error("the no-index headline is not in view at 375px");
     await shot(smallPage, "desk-not-ready-mobile");
+    await shot(smallPage, "desk-no-index-mobile");
+    await unfoldAll(smallPage, { fund: true });
+    const overflowNotReadyOpen = await overflowOf(smallPage);
+    if (overflowNotReadyOpen > 0) throw new Error(`the desk without an index overflows horizontally by ${overflowNotReadyOpen}px at 375px with every explanation open`);
     await small.close();
     const potBeforeFunding = await readAs("readingPot", []);
     await notReady.getByTestId("fund-submit").click();
@@ -618,7 +738,8 @@ async function main() {
     await waitForText(edge, /The index stops unless this bucket is read/, "the warning in the bucket that decides");
     await waitForText(edge.getByTestId("edge-blocks-left"), /^2 blocks$/, "blocks left to take the reading in");
     await waitForText(edge.getByTestId("edge-buckets"), /^1 bucket$/, "how long the index would be gone");
-    await waitForText(edge, /there is no index for the next\s+1 bucket, 2 blocks \(.*whatever is done\s+afterwards.*nothing can be opened, executed or liquidated/s, "what is lost if the bucket goes unread");
+    await waitForText(edge, /there is no index for the next\s+1 bucket, 2 blocks \(.*\)\. In that time nothing can be\s+opened, executed or liquidated\./s, "what is lost if the bucket goes unread");
+    await waitForText(await behind(edge, "edge", "edge-why"), /the index is gone whatever is done afterwards: a bucket that went unread cannot be read later/, "why the bucket decides it");
     await waitForAttribute(edge.getByTestId("reading-strip"), "data-taken", "1", "buckets with a reading at the edge");
     await waitForText(page.getByTestId("readings-spare"), /^The window has no reading to spare\.$/, "readings to spare at the edge");
     if (await page.getByTestId("index-not-ready").count()) throw new Error("the page says there is no index while there still is one");
@@ -654,7 +775,8 @@ async function main() {
       /Below maintenance \(85% of notional\)\. Giving notice credits you 0\.3400 \S+, taken from the position\. It is not removed: it stays open and exposed, and closes from about block [\d,]+, 8 blocks after/,
       "what giving notice does",
     );
-    await waitForText(page.getByTestId("liquidation-note"), /Of 2 open positions, 1 can be given notice and 0 removed now\./, "count of positions below maintenance");
+    await waitForText(page.getByTestId("liquidation-count"), /^Of 2 open positions, 1 can be given notice and 0 removed now\.$/, "count of positions below maintenance");
+    await waitForText(await behind(page, "liquidation", "liquidation-note"), /Anyone may give notice for an open position whose equity is below its maintenance margin, 85% of its notional/, "the liquidation rule, behind its caret");
     await shot(page, "desk-notice-desktop");
     const beforeNotice = await page.getByTestId("margin-balance").innerText();
     await giveNotice.click();
@@ -669,7 +791,7 @@ async function main() {
     await waitForText(shortNote, /already closing, from block [\d,]+\. Notice is given once, .* falls below 25% of notional/, "why nothing can be done after notice");
     await waitForText(shortRow, /2\.85\d\d/, "equity of the short after the penalty and the price of its request");
     await waitForText(page.getByTestId("queue"), /Queue: 1 waiting, 0 due/, "queue with the short's close waiting");
-    await waitForText(page.getByTestId("oi-summary"), /Longs are the heavier side and are scaled to 40\.0%/, "the short still counted on its side");
+    await waitForText(await behind(page, "matching", "oi-summary"), /Longs are the heavier side and are scaled to 40\.0%/, "the short still counted on its side");
     ok(`gives notice for the short below maintenance and is credited the penalty; the short stays open and closing (${beforeNotice} → ${afterNotice})`);
     await shot(page, "desk-notice-given-desktop");
 
@@ -695,15 +817,16 @@ async function main() {
     const afterRemoval = await waitForChange(page.getByTestId("margin-balance"), beforeRemoval, "margin balance after the removal");
     if (Math.abs(parseFloat(afterRemoval) - parseFloat(beforeRemoval) - 0.42) > 0.00011)
       throw new Error(`removing credited ${parseFloat(afterRemoval) - parseFloat(beforeRemoval)}, not the penalty of 0.42`);
-    await waitForText(page.getByTestId("oi-summary"), /No shorts are open/, "summary after the short is removed");
+    await waitForText(await behind(page, "matching", "oi-summary"), /No shorts are open/, "summary after the short is removed");
     ok(`removes the short once it is below close-out and is credited the penalty (${beforeRemoval} → ${afterRemoval})`);
     await settleIndexAt(4.2, operator);
 
     // Request the close. It costs the price of a request, the position stays open and exposed, and a second
     // request is not offered. The close that was queued for the short is still in the queue: its
     // position is gone, and it is skipped when it comes due.
+    await waitForText(mine.getByTestId("close-cost"), /^A close costs 0\.001\d{3} \S+ now, 0\.001160 at most, and takes 8 blocks \(.*\)\. It cannot be withdrawn\.$/, "cost of a close, in view");
     await waitForText(
-      mine.getByTestId("close-terms"),
+      await behind(mine, "close-terms", "close-terms"),
       /Requesting a close costs 0\.001\d{3} \S+ now(: 0\.001000 for whoever executes it and 0\.000\d{3} to fill the readings pot|, the execution bounty: the readings pot is full, so earlier requests have paid for the readings)\.\s+It can cost up to 0\.001160 \S+ if readings are paid from the pot before the request is mined\. The transaction covers that, and what is not used stays in your margin balance\.\s+It cannot be withdrawn\. The position closes\s+8 blocks later/,
       "terms of a close",
     );
@@ -748,13 +871,28 @@ async function main() {
     const overflow = await phone.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     if (overflow > 0) throw new Error(`the page overflows horizontally by ${overflow}px at 375px`);
     await shot(phone, "desk-connected-mobile");
+    await shot(phone, "desk-collapsed-mobile");
+    // Every explanation open, and a tip open at each edge of the screen: nothing is wider than it.
+    await unfoldAll(phone, { fund: true });
+    const overflowOpen = await overflowOf(phone);
+    if (overflowOpen > 0) throw new Error(`the page overflows horizontally by ${overflowOpen}px at 375px with every explanation open`);
+    for (const name of ["About: Mark", "About: Notice", "About: Short pot"]) {
+      const icon = phone.getByRole("button", { name, exact: true }).first();
+      await icon.scrollIntoViewIfNeeded();
+      await icon.focus();
+      const box = await phone.getByRole("tooltip").boundingBox();
+      if (!box || box.x < 0 || box.x + box.width > 375) throw new Error(`the tip "${name}" is not inside a 375px screen`);
+      if ((await overflowOf(phone)) > 0) throw new Error(`the tip "${name}" widens the page at 375px`);
+      await phone.keyboard.press("Escape");
+    }
+    await shot(phone, "desk-open-mobile");
     await phone.getByRole("button", { name: "How it works" }).click();
     await phone.getByText("Side pots: where losses go").waitFor();
     const overflowMechanics = await phone.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     if (overflowMechanics > 0) throw new Error(`the mechanism page overflows horizontally by ${overflowMechanics}px at 375px`);
     await shot(phone, "how-it-works-mobile");
     await mobile.close();
-    ok("fits a 375px viewport without horizontal overflow");
+    ok("fits a 375px viewport without horizontal overflow, also with every explanation and a tip open");
 
     await page.getByRole("button", { name: "How it works" }).click();
     await page.getByText("requestOpen(bool isLong, uint256 size, uint256 margin) payable → uint256").waitFor();

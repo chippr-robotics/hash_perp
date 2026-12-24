@@ -360,8 +360,24 @@ ends 1.8% ahead. In the second the account beside the two leavers is paid nothin
   rule and holds for any index made from difficulty; v0.3.0 had it too. Nothing in the contract
   prevents it. What a side can lose to it is bounded by `maxOpenInterest` (section 8), and it
   can be seen: such a producer's blocks have timestamp differences that are multiples of 9 far
-  more often than one in nine. Whether any producer on ETC stamps this way has been asked of the
-  chain's headers and is not in yet.
+  more often than one in nine.
+
+  One producer on ETC does stamp by a rule, the other way. In 200,000 consecutive ETC blocks
+  (about a month; headers, one sample, so provisional) the largest producer mined 45.6% of
+  blocks and not one of its 91,177 had a timestamp difference that is a multiple of 9, in any
+  week. It has 16.9% at one second under a multiple where every other producer has about 9%: it
+  stamps a second early whenever the clock would give a multiple. The five next producers,
+  52% of blocks between them, are alike and show nothing of the kind. A block stamped that way
+  is heavier than a rival at the same height, which wins ties; it is the practice described for
+  Ethereum's proof of work as "Uncle Maker" (Yaish, Stern and Zohar), and it was there before
+  this contract and without regard to it. Its effect on the index is real and is in the index:
+  difficulty sits about 2% above where it would settle if that producer stamped as the others
+  do (arithmetic on the sample: its blocks average 1.010 nines against 1.06 to 1.13 for the
+  rest, and the mean block time is 13.5 seconds where the others' stamps would give about
+  13.2), and a hash earns that much less. What matters here is that one party can end it.
+  If that producer changed its stamps the index would move about 2% over the following days,
+  and it alone knows when. That is the finding above with a name on the chain and a size.
+
 - **A close is paid at most what its side holds.** A close is binding and carries no minimum. If a
   position on the same side is under water when the close is executed, the pot may be short and the
   close is paid what is there (section 6). Anyone can liquidate the position that is under water
@@ -711,7 +727,10 @@ for a full pot. What a larger bounty costs is 32 of them a day between all reque
 first request after a quiet stretch that pays for 98. That request is why the deployment
 script refuses a `REQUEST_PRICE` above a tenth of `minNotional`: a position can pay it twice.
 ETC's `minNotional` is 0.5 coin for that reason, and a bounty of 0.001 coin would make it one
-coin. Set to zero, nothing is paid and the index depends on whoever
+coin. Mordor's 0.00002 coin tests the accounting and not the incentive: in the first
+hours of the deployment a call that took a paid reading used a median 96,000 gas, which at the 1
+gwei Mordor's miners accept costs five times the bounty, and the keeper there came out ahead
+only on what it was paid for executing requests. Set to zero, nothing is paid and the index depends on whoever
 calls, as v0.4.0 was first written; the script refuses that. The constructor refuses a bounty
 above one coin.
 
