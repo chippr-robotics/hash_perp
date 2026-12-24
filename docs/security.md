@@ -98,10 +98,10 @@ between maintenance and close-out. The small step and the keeper's handler were 
 ### Mutation testing
 
 `npm run test:mutation` changes the two production files one operator or one statement at a time
-(365 mutants: arithmetic, comparisons, rounding direction, removed checks, removed re-entrancy
+(460 mutants: arithmetic, comparisons, rounding direction, removed checks, removed re-entrancy
 guards, removed state writes) and requires the test suite to fail for each. A mutant the suite
-passes is a line no test pins down. The current result is 348 killed, 1 that does not compile and
-16 that cannot change behaviour (15 distinct changes); those are listed with the argument for
+passes is a line no test pins down. The current result is 439 killed, 1 that does not compile and
+20 that cannot change behaviour (19 distinct changes); those are listed with the argument for
 each in `scripts/audit/mutation-accepted.json`. Anything else that survives fails the nightly run.
 
 Two things the pipeline does not gate, and why:

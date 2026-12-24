@@ -7,7 +7,7 @@ Collateral and settlement are the chain's native coin.
 One immutable contract. No owner, no upgrade path, no oracle, no pool, no token. The index is
 computed from two things the EVM already knows: the block height and the block difficulty.
 
-> **Status: testnet research code, unaudited.** The code here is v0.4.0 and is not deployed. Do not
+> **Status: testnet research code, unaudited.** The code here is v0.4.0, deployed on the Mordor testnet. Do not
 > use it with funds that matter. Every open and close is requested and executed after a notice,
 > and there are no fees between positions. v0.4.0 changes the index: it is the mean of a day of
 > difficulty readings, where v0.3.0 used one block's, because a month of ETC headers showed that
@@ -19,7 +19,9 @@ computed from two things the EVM already knows: the block height and the block d
 > [docs/security.md](docs/security.md).
 
 - Dapp: <https://chippr-robotics.github.io/hash_perp/>
-- Mordor deployment: none of v0.4.0 yet; the dapp shows that state until there is one. v0.2.0 and
+- Mordor deployment: v0.4.0 is at
+  [`0x78F8f9de398516f1381DDefBFC367297Cc6FC737`](https://etc-mordor.blockscout.com/address/0x78F8f9de398516f1381DDefBFC367297Cc6FC737#code)
+  ([record](deployments/mordor.json)), deployed at block 17,654,482. v0.2.0 and
   v0.3.0 were not deployed. v0.1.0 is at
   [`0x57dcA20C28c07184184904E8F94241d285ada396`](https://etc-mordor.blockscout.com/address/0x57dcA20C28c07184184904E8F94241d285ada396#code)
   ([record](deployments/archive/mordor-v0.1.0.json)) and is superseded: its rules and its interface
