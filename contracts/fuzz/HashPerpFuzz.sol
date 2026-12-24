@@ -34,6 +34,11 @@ contract HashPerpFuzz {
     uint256 internal constant MIN_DIFFICULTY = 1e9;
     uint256 internal constant MAX_DIFFICULTY = 1e22;
     uint256 internal constant BOUNTY = 1e15;
+    uint256 internal constant READING = 2e13;
+    /// @dev What a request leaves in the readings pot, a reading for each of the 12 buckets of its
+    ///      notice and the 6 of a window, and the most it costs: that and its execution.
+    uint256 internal constant FULL_POT = 18 * READING;
+    uint256 internal constant PRICE = BOUNTY + FULL_POT;
 
     HashPerpHarness public immutable PERP;
     FuzzActor[ACTORS] internal _actors;
@@ -48,6 +53,12 @@ contract HashPerpFuzz {
                 unitHashrate: 1e9,
                 // Well under the fuzzer's largest gap between blocks, so that requests fall due.
                 noticeBlocks: 250,
+                // A window of 120 blocks that needs half its buckets read. The fuzzer moves up to
+                // 60 blocks between calls (medusa.json), so the index is usually there, is
+                // missing at the start of every sequence, and goes missing after a few long gaps.
+                readingBlocks: 20,
+                windowReadings: 6,
+                minReadings: 3,
                 fundingIntervalBlocks: 50,
                 initialMarginRatio: 0.2e18,
                 maintenanceMarginRatio: 0.1e18,
@@ -58,9 +69,11 @@ contract HashPerpFuzz {
                 fundingCap: 0.05e18,
                 minNotional: 1e12,
                 maxOpenInterest: 1e30,
-                executionBounty: BOUNTY
+                executionBounty: BOUNTY,
+                readingBounty: READING
             })
         );
+        assert(PERP.REQUEST_PRICE() == PRICE);
         for (uint256 i = 0; i < ACTORS; ++i) {
             _actors[i] = new FuzzActor(PERP);
         }
@@ -76,9 +89,25 @@ contract HashPerpFuzz {
         FuzzActor actor = _actor(actorSeed);
         uint256 value = _bound(amount, 1, 1_000 ether);
         uint256 before = PERP.marginBalance(address(actor));
+        uint256 reading = _readingDue();
         (bool ok, ) = actor.forward{value: value}(abi.encodeCall(HashPerp.deposit, ()), value);
         assert(ok);
-        assert(PERP.marginBalance(address(actor)) == before + value);
+        // Whoever makes the first call in a bucket is paid for the reading, whatever the call.
+        assert(PERP.marginBalance(address(actor)) == before + value + reading);
+    }
+
+    function fundReadings(uint8 actorSeed, uint64 amount) external {
+        FuzzActor actor = _actor(actorSeed);
+        // Any amount, so that the pot can end on part of a bounty.
+        uint256 value = _bound(amount, 1, 100 * READING);
+        uint256 before = PERP.marginBalance(address(actor));
+        uint256 reading = _readingDue();
+        uint256 pot = PERP.readingPot();
+        (bool ok, ) = actor.forward{value: value}(abi.encodeCall(HashPerp.fundReadings, ()), value);
+        assert(ok);
+        // The caller is paid for the reading like any other, and all it sent is in the pot.
+        assert(PERP.marginBalance(address(actor)) == before + reading);
+        assert(PERP.readingPot() == pot - reading + value);
     }
 
     function withdraw(uint8 actorSeed, uint256 amount) external {
@@ -87,16 +116,26 @@ contract HashPerpFuzz {
         if (balance == 0) return;
         uint256 value = _bound(amount, 1, balance);
         uint256 held = address(actor).balance;
+        uint256 reading = _readingDue();
         (bool ok, ) = actor.forward(abi.encodeCall(HashPerp.withdraw, (value)), 0);
         // A withdrawal within the balance always succeeds and pays exactly that much.
         assert(ok);
         assert(address(actor).balance == held + value);
-        assert(PERP.marginBalance(address(actor)) == balance - value);
+        assert(PERP.marginBalance(address(actor)) == balance - value + reading);
     }
 
     function request(uint8 actorSeed, bool isLong, uint256 notionalSeed, uint256 marginSeed) external {
         uint256 index = PERP.getIndex();
         if (index == 0) return;
+        if (!_ready()) {
+            // Without an index nothing can be requested, whatever is sent with the request.
+            (bool ok, ) = _actor(actorSeed).forward{value: 1 ether}(
+                abi.encodeCall(HashPerp.requestOpen, (isLong, WAD, 1 ether - PRICE)),
+                1 ether
+            );
+            assert(!ok);
+            return;
+        }
         // One request in four is small enough for the price of a request to matter beside it.
         uint256 notional =
             notionalSeed % 4 == 0
@@ -117,10 +156,11 @@ contract HashPerpFuzz {
         uint256 executed = due < PERP.REQUESTS_PER_CALL() ? due : PERP.REQUESTS_PER_CALL();
         // What the queue should hold and the actor should at least have afterwards.
         uint256 queued = PERP.queuedRequests() - executed + 1;
-        uint256 balance = PERP.marginBalance(address(actor)) + executed * BOUNTY;
-        (bool ok, ) = actor.forward{value: margin + BOUNTY}(
+        uint256 balance = PERP.marginBalance(address(actor)) + executed * BOUNTY + _readingDue();
+        uint256 pot = PERP.readingPot() - _readingDue();
+        (bool ok, ) = actor.forward{value: margin + PRICE}(
             abi.encodeCall(HashPerp.requestOpen, (isLong, size, margin)),
-            margin + BOUNTY
+            margin + PRICE
         );
         // The index cannot move between the caller's view and the call: both run in this block.
         // A fully margined request inside the caps must succeed.
@@ -132,6 +172,8 @@ contract HashPerpFuzz {
         // them may have paid the actor as well.
         assert(PERP.queuedRequests() == queued);
         assert(PERP.marginBalance(address(actor)) >= balance);
+        // The request left the pot full, and paid no more than it took to fill it.
+        assert(PERP.readingPot() == (pot < FULL_POT ? FULL_POT : pot));
         // Nothing but the request added to the margin that is waiting.
         assert(PERP.pendingMargin() <= pendingBefore + margin);
     }
@@ -143,9 +185,9 @@ contract HashPerpFuzz {
         (bool found, HashPerp.PositionView memory v) = _pick(positionSeed);
         if (!found) return;
         uint256 queuedBefore = PERP.queuedRequests();
-        (bool ok, ) = FuzzActor(payable(v.position.owner)).forward{value: BOUNTY}(
+        (bool ok, ) = FuzzActor(payable(v.position.owner)).forward{value: PRICE}(
             abi.encodeCall(HashPerp.requestClose, (v.id)),
-            BOUNTY
+            PRICE
         );
         if (flush) {
             // An owner can always ask to close an active position, once.
@@ -162,8 +204,18 @@ contract HashPerpFuzz {
     /// @dev Executes the oldest request, if it is due, and checks what it did.
     function executeNext() external {
         if (PERP.dueRequests() == 0) return;
+        if (!_ready()) {
+            // Nothing is executed without an index, and nobody is paid for trying.
+            uint256 queued = PERP.queuedRequests();
+            uint256 held = PERP.marginBalance(address(this)) + _readingDue();
+            (, uint256 executed) = PERP.poke(1);
+            assert(executed == 0 && PERP.queuedRequests() == queued);
+            // A reading is paid for with or without an index; an execution is not made.
+            assert(PERP.marginBalance(address(this)) == held);
+            return;
+        }
         HashPerp.Request memory r = PERP.getRequests(0, 1)[0];
-        uint256 keeperBefore = PERP.marginBalance(address(this));
+        uint256 keeperBefore = PERP.marginBalance(address(this)) + _readingDue();
         if (!r.isClose) {
             HashPerp.PositionView memory v = PERP.previewPosition(r.positionId);
             HashPerp.MarketView memory m = PERP.getMarket();
@@ -216,10 +268,12 @@ contract HashPerpFuzz {
         // A position that gave all it had for its notice has no margin left to take.
         if (!found || v.position.margin == 0) return;
         uint256 value = _bound(amount, 1, uint256(v.position.margin));
+        bool ready = _ready();
         (bool ok, ) = FuzzActor(payable(v.position.owner)).forward(
             abi.encodeCall(HashPerp.removeMargin, (v.id, value)),
             0
         );
+        if (!ready) assert(!ok);
         if (ok) {
             // Only from an active position, and whatever is taken out leaves it at or above the
             // initial requirement.
@@ -254,11 +308,15 @@ contract HashPerpFuzz {
     function _liquidate(FuzzActor keeper, HashPerp.PositionView memory v) internal {
         uint256 ownerBefore = PERP.marginBalance(v.position.owner);
         uint256 keeperBefore = PERP.marginBalance(address(keeper));
+        // The callers have made a call in this block already, so this one takes no reading.
+        uint256 potBefore = PERP.readingPot();
+        bool ready = _ready();
         (bool ok, bytes memory result) = keeper.forward(abi.encodeCall(HashPerp.liquidate, (v.id)), 0);
-        // Liquidation succeeds exactly when the view says the position is liquidatable, which it
-        // never says of a position that is waiting, nor of one that has had its notice and is
-        // above its close-out margin.
+        // Liquidation succeeds exactly when there is an index and the view says the position is
+        // liquidatable, which it never says of a position that is waiting, nor of one that has
+        // had its notice and is above its close-out margin.
         assert(ok == v.liquidatable);
+        if (!ready) assert(!v.liquidatable);
         if (!ok) return;
         assert(v.position.active);
         assert(v.equity < int256(v.maintenanceMargin));
@@ -266,7 +324,8 @@ contract HashPerpFuzz {
         uint256 penalty = (v.notional * PERP.LIQUIDATION_PENALTY_RATIO()) / WAD;
         assert(bounty <= penalty);
         if (!v.closeout) {
-            _checkNotice(v, bounty, penalty);
+            _checkNotice(v, bounty, penalty, BOUNTY + (potBefore < FULL_POT ? FULL_POT - potBefore : 0));
+            assert(PERP.readingPot() == (potBefore < FULL_POT ? FULL_POT : potBefore));
             // Only the liquidator is paid. The owner is paid when the close is executed.
             assert(PERP.marginBalance(address(keeper)) == keeperBefore + bounty);
             if (v.position.owner != address(keeper)) assert(PERP.marginBalance(v.position.owner) == ownerBefore);
@@ -288,19 +347,20 @@ contract HashPerpFuzz {
     /// @dev What a liquidation that gave notice must leave: the position in place and exposed,
     ///      worth what it was less the bounty and the price of its request, and due to close a
     ///      notice from now.
-    function _checkNotice(HashPerp.PositionView memory v, uint256 bounty, uint256 penalty) internal view {
+    function _checkNotice(HashPerp.PositionView memory v, uint256 bounty, uint256 penalty, uint256 paid) internal view {
         assert(v.position.closeFromBlock == 0);
         // The penalty, unless the position would be paid less than that after its request, or
         // would be left below its close-out margin.
         int256 line = int256((v.notional * PERP.CLOSEOUT_MARGIN_RATIO()) / WAD);
-        assert(v.closeValue >= BOUNTY && v.equity - int256(BOUNTY) >= line);
-        uint256 most = v.closeValue - BOUNTY;
-        if (uint256(v.equity - line) - BOUNTY < most) most = uint256(v.equity - line) - BOUNTY;
+        assert(v.closeValue >= PRICE && v.equity - int256(PRICE) >= line);
+        uint256 most = v.closeValue - PRICE;
+        if (uint256(v.equity - line) - PRICE < most) most = uint256(v.equity - line) - PRICE;
         assert(bounty == (penalty < most ? penalty : most));
         HashPerp.PositionView memory left = PERP.previewPosition(v.id);
         assert(left.position.active && left.position.size == v.position.size);
         assert(left.position.closeFromBlock == block.number + PERP.NOTICE_BLOCKS());
-        assert(left.equity == v.equity - int256(bounty + BOUNTY));
+        // It paid for its request what the pot was short of and no more.
+        assert(paid <= PRICE && left.equity == v.equity - int256(bounty + paid));
         assert(left.effectiveSize == v.effectiveSize);
         // Notice is given once, and does not leave the position where it can be removed.
         assert(left.equity >= line);
@@ -311,9 +371,11 @@ contract HashPerpFuzz {
     function liquidateBehindQueue(uint8 actorSeed, uint256 positionSeed) external {
         (bool found, HashPerp.PositionView memory v) = _pick(positionSeed);
         if (!found) return;
+        bool ready = _ready();
         (bool ok, ) = _actor(actorSeed).forward(abi.encodeCall(HashPerp.liquidate, (v.id)), 0);
-        // Requests executed on the way can close the position, never make a healthy one fail.
-        if (ok) assert(v.position.active);
+        // Requests executed on the way can close the position, or make one that was due active
+        // below its maintenance margin. Nothing is liquidated without an index, or while it waits.
+        if (ok) assert(ready && (v.position.active || v.position.activeFromBlock <= block.number));
     }
 
     /// @dev Moves difficulty by a factor between 0.5x and 2x, with an occasional 10x shock.
@@ -338,10 +400,11 @@ contract HashPerpFuzz {
 
     function poke(uint8 max) external {
         uint256 due = PERP.dueRequests();
-        uint256 before = PERP.marginBalance(address(this));
+        uint256 before = PERP.marginBalance(address(this)) + _readingDue();
+        bool ready = _ready();
         (, uint256 executed) = PERP.poke(max);
-        // As many as were due, up to what the caller allowed, each paid for.
-        assert(executed == (due < max ? due : max));
+        // As many as were due, up to what the caller allowed, each paid for; none without an index.
+        assert(executed == (ready ? (due < max ? due : max) : 0));
         assert(PERP.marginBalance(address(this)) == before + executed * BOUNTY);
     }
 
@@ -350,13 +413,32 @@ contract HashPerpFuzz {
     // ---------------------------------------------------------------------------------------------
 
     /// @notice Every wei the market holds is a margin balance, sits in a pot, is the margin of a
-    ///         position that is waiting, or is the bounty of a request that is waiting.
+    ///         position that is waiting, is the bounty of a request that is waiting, or is held
+    ///         to pay for readings.
     function property_balance_equals_liabilities() external view returns (bool) {
         HashPerp.Side memory long = PERP.longSide();
         HashPerp.Side memory short = PERP.shortSide();
         return
             address(PERP).balance ==
-            PERP.totalMarginBalance() + long.pot + short.pot + PERP.pendingMargin() + PERP.queuedRequests() * BOUNTY;
+            PERP.totalMarginBalance() +
+                long.pot +
+                short.pot +
+                PERP.pendingMargin() +
+                PERP.queuedRequests() * BOUNTY +
+                PERP.readingPot();
+    }
+
+    /// @notice While a request is waiting out its notice, the pot holds a bounty for every bucket
+    ///         from this one to the one the request falls due in that has no reading yet.
+    function property_pot_pays_through_the_notice() external view returns (bool) {
+        uint256 queued = PERP.queuedRequests();
+        if (queued == 0) return true;
+        // Notices are all of one length, so the newest request is the last to fall due.
+        uint256 due = PERP.getRequests(queued - 1, 1)[0].executableFromBlock;
+        if (due < block.number) return true;
+        uint256 blocks = PERP.READING_BLOCKS();
+        uint256 buckets = due / blocks - block.number / blocks + (PERP.unread() ? 1 : 0);
+        return PERP.readingPot() >= buckets * READING;
     }
 
     /// @notice Accrual only moves wei between the two pots.
@@ -447,6 +529,24 @@ contract HashPerpFuzz {
         return waiting == opening;
     }
 
+    /// @notice The window is what its slots hold: its count and sum are those of the readings whose
+    ///         buckets are among the last `WINDOW_READINGS` up to the window's own.
+    function property_window_matches_readings() external view returns (bool) {
+        HashPerp.Window memory w = PERP.window();
+        uint256 size = PERP.WINDOW_READINGS();
+        uint256 count = 0;
+        uint256 sum = 0;
+        for (uint256 slot = 0; slot < size; ++slot) {
+            HashPerp.Reading memory r = PERP.reading(slot);
+            if (r.bucket == 0 || r.bucket > w.bucket || r.bucket + size <= w.bucket) continue;
+            // A reading sits in the slot its bucket gives it.
+            if (r.bucket % size != slot) return false;
+            ++count;
+            sum += r.inverse;
+        }
+        return count == w.count && sum == w.sum && w.bucket <= block.number / PERP.READING_BLOCKS() + 1;
+    }
+
     /// @notice The market can always be brought forward and its whole queue executed. A revert
     ///         here would freeze every position.
     function property_poke_never_reverts() external returns (bool) {
@@ -474,6 +574,16 @@ contract HashPerpFuzz {
     // ---------------------------------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------------------------------
+
+    /// @dev What a call made now would be paid for taking this bucket's reading.
+    function _readingDue() internal view returns (uint256) {
+        return PERP.getMarket().readingDue;
+    }
+
+    /// @dev Whether a call made now would find an index.
+    function _ready() internal view returns (bool) {
+        return PERP.getMarket().ready;
+    }
 
     function _actor(uint256 seed) internal view returns (FuzzActor) {
         return _actors[seed % ACTORS];

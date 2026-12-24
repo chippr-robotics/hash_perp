@@ -19,6 +19,8 @@ library Hashprice {
     /// @notice Last era the closed form is evaluated for; the reward is below one gwei long before.
     uint256 internal constant MAX_ERA = 110;
     uint256 internal constant SECONDS_PER_DAY = 86_400;
+    /// @notice Scale of an inverse difficulty: `INVERSE_ONE / difficulty`.
+    uint256 internal constant INVERSE_ONE = 1 << 160;
 
     /// @notice ECIP-1017 era of a block. Block 0 and blocks 1..eraLength are era 0.
     function era(uint256 blockNumber, uint256 eraLength) internal pure returns (uint256) {
@@ -33,12 +35,26 @@ library Hashprice {
         return Math.mulDiv(INITIAL_REWARD, DISINFLATION_NUMERATOR ** e, DISINFLATION_DENOMINATOR ** e);
     }
 
-    /// @notice Hashprice in wei per `unitHashrate` hashes per second, per day.
-    /// @param reward Block reward in wei.
-    /// @param difficulty Network difficulty (expected hashes per block). Zero yields zero.
-    /// @param unitHashrate Hashes per second in one contract unit (1e9 for GH/s, 1e6 for MH/s).
-    function index(uint256 reward, uint256 difficulty, uint256 unitHashrate) internal pure returns (uint256) {
-        if (difficulty == 0) return 0;
-        return Math.mulDiv(SECONDS_PER_DAY * unitHashrate, reward, difficulty);
+    /// @notice One over a difficulty, scaled by `INVERSE_ONE` and rounded to the nearest.
+    ///         Hashprice is proportional to it, so the mean of several of these is the mean
+    ///         hashprice at one reward. Zero yields zero. At most `INVERSE_ONE`.
+    function inverse(uint256 difficulty) internal pure returns (uint256) {
+        return difficulty == 0 ? 0 : (INVERSE_ONE + difficulty / 2) / difficulty;
+    }
+
+    /// @notice Hashprice in wei per `unitHashrate` hashes per second, per day, from an inverse
+    ///         difficulty or from the mean of several: `86400 * unitHashrate * reward / difficulty`
+    ///         to the nearest wei, exactly so wherever that quotient is whole.
+    /// @param reward Block reward in wei, at most 5 ether.
+    /// @param inverseDifficulty As returned by `inverse`.
+    /// @param unitHashrate Hashes per second in one contract unit (1e9 for GH/s), at most 1e18.
+    function fromInverse(
+        uint256 reward,
+        uint256 inverseDifficulty,
+        uint256 unitHashrate
+    ) internal pure returns (uint256) {
+        uint256 perHash = SECONDS_PER_DAY * unitHashrate * reward;
+        uint256 whole = Math.mulDiv(perHash, inverseDifficulty, INVERSE_ONE);
+        return mulmod(perHash, inverseDifficulty, INVERSE_ONE) >= INVERSE_ONE / 2 ? whole + 1 : whole;
     }
 }

@@ -1,7 +1,10 @@
 {
   "eraLength": "5000000",
   "unitHashrate": "1000000000",
-  "noticeBlocks": "6600",
+  "noticeBlocks": "13200",
+  "readingBlocks": "200",
+  "windowReadings": "32",
+  "minReadings": "24",
   "fundingIntervalBlocks": "6600",
   "initialMarginRatio": "1500000000000000000",
   "maintenanceMarginRatio": "850000000000000000",
@@ -10,7 +13,8 @@
   "premiumScale": "100000000000000000",
   "fundingK": "125000000000000000",
   "fundingCap": "10000000000000000",
-  "minNotional": "100000000000000000",
+  "minNotional": "500000000000000000",
   "maxOpenInterest": "10000000000000000000000",
-  "executionBounty": "2000000000000000"
+  "executionBounty": "2000000000000000",
+  "readingBounty": "300000000000000"
 }

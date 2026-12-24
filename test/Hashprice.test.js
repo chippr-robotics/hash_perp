@@ -56,16 +56,59 @@ describe("Hashprice", function () {
     });
   });
 
-  describe("index", function () {
-    it("is 86400 * unit * reward / difficulty", async function () {
-      const reward = ethers.parseEther("1.6384");
-      const difficulty = 2_300_000_000_000_000n;
-      const unit = 10n ** 9n;
-      const expected = (86_400n * unit * reward) / difficulty;
-      expect(await lib.index(reward, difficulty, unit)).to.equal(expected);
-      expect(expected).to.equal(hashprice(reward, difficulty, unit));
+  describe("inverse and fromInverse", function () {
+    const ONE = 1n << 160n;
+    const nearest = (a, b) => (a + b / 2n) / b;
+    const index = async (reward, difficulty, unit) => lib.fromInverse(reward, await lib.inverse(difficulty), unit);
+
+    it("takes one over a difficulty, scaled by 2^160 and rounded to the nearest", async function () {
+      expect(await lib.inverse(1)).to.equal(ONE);
+      expect(await lib.inverse(2)).to.equal(ONE / 2n);
+      for (const d of [3n, 7n, 2_300_000_000_000_000n, 2n ** 128n - 1n]) {
+        expect(await lib.inverse(d)).to.equal(nearest(ONE, d));
+      }
+      // 2^160 / 3 leaves a third and is rounded down; 2^161 / 3 leaves two thirds and is rounded up.
+      expect(await lib.inverse(3)).to.equal(ONE / 3n);
+      expect(await lib.inverse(3n * 2n ** 100n)).to.equal(ONE / (3n * 2n ** 100n));
+      expect(await lib.inverse(6n)).to.equal(ONE / 6n + 1n);
+    });
+
+    it("rounds a half up and anything under it down, to nothing in the end", async function () {
+      expect(await lib.inverse(2n * ONE)).to.equal(1n);
+      expect(await lib.inverse(2n * ONE + 1n)).to.equal(0n);
+      expect(await lib.inverse(2n * ONE - 1n)).to.equal(1n);
+      expect(await lib.inverse(ethers.MaxUint256)).to.equal(0n);
+    });
+
+    it("returns zero for zero difficulty instead of reverting", async function () {
+      expect(await lib.inverse(0)).to.equal(0n);
+      expect(await index(ethers.parseEther("5"), 0n, 10n ** 9n)).to.equal(0n);
+    });
+
+    it("is 86400 * unit * reward * inverse / 2^160, to the nearest wei", async function () {
+      const cases = [
+        [ethers.parseEther("1.6384"), 2_300_000_000_000_000n, 10n ** 9n],
+        [ethers.parseEther("5"), 216_000_000n, 1000n],
+        [ethers.parseEther("2.048"), 13n * 10n ** 15n, 10n ** 6n],
+        [1n, 7n, 1n],
+      ];
+      for (const [reward, difficulty, unit] of cases) {
+        const inverse = nearest(ONE, difficulty);
+        const expected = nearest(86_400n * unit * reward * inverse, ONE);
+        expect(await lib.fromInverse(reward, inverse, unit)).to.equal(expected);
+        expect(expected).to.equal(hashprice(reward, difficulty, unit));
+        // Within a wei of the plain quotient.
+        expect(expected).to.be.closeTo((86_400n * unit * reward) / difficulty, 1n);
+      }
       // About 0.0615 ETC per GH/s per day at 2.3 PH difficulty.
-      expect(expected).to.be.closeTo(ethers.parseEther("0.0615"), ethers.parseEther("0.0001"));
+      expect(await index(...cases[0])).to.be.closeTo(ethers.parseEther("0.0615"), ethers.parseEther("0.0001"));
+    });
+
+    it("rounds a half wei up and anything under it down", async function () {
+      // 86400 * 2^152 / 2^160 = 337.5.
+      expect(await lib.fromInverse(1, 1n << 152n, 1)).to.equal(338n);
+      expect(await lib.fromInverse(1, (1n << 152n) - 1n, 1)).to.equal(337n);
+      expect(await lib.fromInverse(1, (1n << 152n) + 1n, 1)).to.equal(338n);
     });
 
     it("equals blocksPerDay * reward / networkHashrate for any block time", async function () {
@@ -74,7 +117,7 @@ describe("Hashprice", function () {
       const difficulty = 13n * 10n ** 15n;
       const unit = 10n ** 9n;
       const viaBlockTime = (T) => (((86_400n * reward) / T) * unit * T) / difficulty;
-      const direct = await lib.index(reward, difficulty, unit);
+      const direct = await index(reward, difficulty, unit);
       for (const T of [10n, 13n, 15n]) {
         expect(direct).to.be.closeTo(viaBlockTime(T), direct / 10n ** 12n);
       }
@@ -82,17 +125,15 @@ describe("Hashprice", function () {
 
     it("halves when difficulty doubles and scales with the unit", async function () {
       const reward = ethers.parseEther("5");
-      const a = await lib.index(reward, 10n ** 15n, 10n ** 9n);
-      expect(await lib.index(reward, 2n * 10n ** 15n, 10n ** 9n)).to.equal(a / 2n);
-      expect(await lib.index(reward, 10n ** 15n, 10n ** 6n)).to.equal(a / 1000n);
+      const a = await index(reward, 10n ** 15n, 10n ** 9n);
+      expect(await index(reward, 2n * 10n ** 15n, 10n ** 9n)).to.be.closeTo(a / 2n, 1n);
+      expect(await index(reward, 10n ** 15n, 10n ** 6n)).to.be.closeTo(a / 1000n, 1n);
     });
 
-    it("returns zero for zero difficulty instead of reverting", async function () {
-      expect(await lib.index(ethers.parseEther("5"), 0, 10n ** 9n)).to.equal(0);
-    });
-
-    it("does not overflow at the largest inputs the contract accepts", async function () {
-      expect(await lib.index(ethers.parseEther("5"), 1, 10n ** 18n)).to.equal(86_400n * 10n ** 18n * 5n * WAD);
+    it("is exact at a difficulty of one and does not overflow at the largest inputs", async function () {
+      expect(await index(ethers.parseEther("5"), 1n, 10n ** 18n)).to.equal(86_400n * 10n ** 18n * 5n * WAD);
+      // The mean of 256 readings of the largest inverse there is.
+      expect(await lib.fromInverse(ethers.parseEther("5"), ONE, 10n ** 18n)).to.equal(86_400n * 10n ** 18n * 5n * WAD);
     });
   });
 });

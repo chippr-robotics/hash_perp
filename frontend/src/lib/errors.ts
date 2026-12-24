@@ -1,14 +1,33 @@
 import { BaseError, ContractFunctionRevertedError, UserRejectedRequestError } from "viem";
-import { formatCoin } from "./format";
+import { formatBlocksDuration, formatCoin } from "./format";
 
 type Args = readonly unknown[] | undefined;
 const coin = (value: unknown): string => (typeof value === "bigint" ? formatCoin(value, 6) : "?");
+const count = (value: unknown): string => (typeof value === "bigint" ? value.toLocaleString("en-US") : "?");
 
-const MESSAGES: Record<string, (args: Args, symbol: string) => string> = {
+/** What a message can say about this deployment. Both are optional: a message does without them. */
+export type ErrorContext = {
+  /** Blocks in a bucket of readings, from the contract's parameters. */
+  readingBlocks?: bigint;
+  /** Mean block time, for turning blocks into a duration. */
+  blockTimeMs?: bigint;
+};
+
+/** How often a reading can be taken, from the deployment's own bucket length. */
+function bucketText(context: ErrorContext): string {
+  const blocks = context.readingBlocks;
+  if (blocks === undefined) return "one call in each bucket of blocks";
+  const length = `${blocks.toLocaleString("en-US")} ${blocks === 1n ? "block" : "blocks"}`;
+  const time = context.blockTimeMs ? ` (${formatBlocksDuration(blocks, context.blockTimeMs)})` : "";
+  return `one call in each bucket of ${length}${time}`;
+}
+
+const MESSAGES: Record<string, (args: Args, symbol: string, context: ErrorContext) => string> = {
   ZeroAmount: () => "The amount must be greater than zero.",
   InsufficientBalance: (a, s) => `Not enough balance: ${coin(a?.[0])} ${s} available, ${coin(a?.[1])} ${s} needed.`,
   TransferFailed: () => "The withdrawal could not be delivered to your address.",
   IndexUnavailable: () => "The index is zero, so positions cannot be requested.",
+  IndexNotReady: (a, _s, c) => `There is no index right now: it needs ${count(a?.[1])} readings and has ${count(a?.[0])}. Anyone can take one: ${bucketText(c)}.`,
   SizeTooSmall: () => "The size is below the contract minimum.",
   NotionalTooSmall: (a, s) => `The position is too small: notional ${coin(a?.[0])} ${s}, minimum ${coin(a?.[1])} ${s}.`,
   OpenInterestCap: () => "That would take this side over its open interest limit, counting positions that are waiting to open.",
@@ -22,15 +41,20 @@ const MESSAGES: Record<string, (args: Args, symbol: string) => string> = {
   ReentrancyGuardReentrantCall: () => "Re-entrant call rejected.",
 };
 
+/** The sentence for one of the contract's own errors, or undefined when the page has none for it. */
+export function describeRevert(name: string, args: Args, symbol: string, context: ErrorContext = {}): string | undefined {
+  return MESSAGES[name]?.(args, symbol, context);
+}
+
 /** Turn a failed simulation or transaction into one plain sentence. */
-export function describeError(error: unknown, symbol: string): string {
+export function describeError(error: unknown, symbol: string, context: ErrorContext = {}): string {
   if (error instanceof BaseError) {
     if (error.walk((e) => e instanceof UserRejectedRequestError)) return "You rejected the request in your wallet.";
     const reverted = error.walk((e) => e instanceof ContractFunctionRevertedError);
     if (reverted instanceof ContractFunctionRevertedError) {
       const name = reverted.data?.errorName;
-      const known = name ? MESSAGES[name] : undefined;
-      if (known) return known(reverted.data?.args, symbol);
+      const known = name ? describeRevert(name, reverted.data?.args, symbol, context) : undefined;
+      if (known) return known;
       return reverted.reason ? `The contract rejected the call: ${reverted.reason}.` : `The contract rejected the call (${name ?? "no reason given"}).`;
     }
     return error.shortMessage;

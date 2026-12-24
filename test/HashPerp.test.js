@@ -26,6 +26,7 @@ const {
   paramsOf,
   balanceOf,
   mine,
+  inverseOf,
 } = require("./helpers");
 
 const ETHER = WAD;
@@ -67,7 +68,7 @@ describe("HashPerp", function () {
       const expected = hashprice(blockReward(block, p.eraLength), DEFAULT_DIFFICULTY, p.unitHashrate);
       expect(await perp.lastIndex()).to.equal(expected);
       expect(await perp.getIndex()).to.equal(expected);
-      expect(await perp.lastDifficulty()).to.equal(DEFAULT_DIFFICULTY);
+      expect(await perp.lastInverse()).to.equal(inverseOf(DEFAULT_DIFFICULTY));
       expect(await perp.nextPositionId()).to.equal(1);
       expect(await perp.MIN_SIZE()).to.equal(10n ** 12n);
       expect(await perp.MAX_OPEN_INTEREST()).to.equal(10n ** 30n);
@@ -171,6 +172,7 @@ describe("HashPerp", function () {
       const calls = {
         poke: [1n],
         deposit: [],
+        fundReadings: [],
         withdraw: [1n],
         requestOpen: [true, UNIT, ETHER / 2n],
         requestClose: [1n],
@@ -187,7 +189,7 @@ describe("HashPerp", function () {
         expect(await actor.reentrySucceeded(), name).to.equal(false);
         expect(await actor.reentryResult(), name).to.equal(guard);
       }
-      expect(await perp.marginBalance(await actor.getAddress())).to.equal(ETHER - 8000n);
+      expect(await perp.marginBalance(await actor.getAddress())).to.equal(ETHER - 9000n);
       expect(await perp.positionCount()).to.equal(0);
     });
 
@@ -1217,7 +1219,7 @@ describe("HashPerp", function () {
       );
 
       // One step of difficulty further and it is under the line, closing or not.
-      await perp.setDifficulty((await perp.lastDifficulty()) - 1n);
+      await perp.setDifficulty((await perp.getMarket()).difficulty - 1n);
       await perp.poke(0);
       view = await perp.previewPosition(long.id);
       expect(view.equity).to.be.lt(mulDiv(view.notional, p.closeoutMarginRatio, WAD));
@@ -1626,7 +1628,7 @@ describe("HashPerp", function () {
       expect((await perp.shortSide()).pot).to.equal(after.shortPot);
       expect((await perp.longSide()).openInterest).to.equal(after.longOpenInterest);
       expect(await perp.lastIndex()).to.equal(after.index);
-      expect(await perp.lastDifficulty()).to.equal(after.difficulty);
+      expect(await perp.lastInverse()).to.equal(inverseOf(after.difficulty));
       const page = await perp.getPositions(0, 10);
       expect(page[0].equity).to.equal(await perp.previewEquity(long.id));
       expect(page[1].equity).to.equal((await perp.previewPosition(short.id)).equity);

@@ -11,6 +11,7 @@ contract HashPerpHarness is HashPerp {
     ///      initialised, so zero stands for the default.
     uint256 public constant DEFAULT_DIFFICULTY = 2_000_000_000_000_000;
     uint256 public mockDifficulty;
+    bool public rawDifficulty;
 
     constructor(Params memory p) HashPerp(p) {}
 
@@ -26,7 +27,27 @@ contract HashPerpHarness is HashPerp {
         return _short;
     }
 
+    function window() external view returns (Window memory) {
+        return _window;
+    }
+
+    function reading(uint256 slot) external view returns (Reading memory) {
+        return _readings[slot];
+    }
+
+    /// @notice Whether a call in this block would take a reading.
+    function unread() external view returns (bool) {
+        return block.number / READING_BLOCKS + 1 != _window.bucket && _difficulty() != 0;
+    }
+
+    /// @notice Reports exactly `difficulty` from now on, zero included.
+    function setRawDifficulty(uint256 difficulty) external {
+        mockDifficulty = difficulty;
+        rawDifficulty = true;
+    }
+
     function _difficulty() internal view override returns (uint256) {
+        if (rawDifficulty) return mockDifficulty;
         return mockDifficulty == 0 ? DEFAULT_DIFFICULTY : mockDifficulty;
     }
 }
@@ -41,8 +62,16 @@ contract HashpriceHarness {
         return Hashprice.blockReward(blockNumber, eraLength);
     }
 
-    function index(uint256 reward, uint256 difficulty, uint256 unitHashrate) external pure returns (uint256) {
-        return Hashprice.index(reward, difficulty, unitHashrate);
+    function inverse(uint256 difficulty) external pure returns (uint256) {
+        return Hashprice.inverse(difficulty);
+    }
+
+    function fromInverse(
+        uint256 reward,
+        uint256 inverseDifficulty,
+        uint256 unitHashrate
+    ) external pure returns (uint256) {
+        return Hashprice.fromInverse(reward, inverseDifficulty, unitHashrate);
     }
 }
 

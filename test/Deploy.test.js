@@ -9,9 +9,11 @@ const {
   PARAM_KEYS,
   loadParams,
   checkParams,
+  requestPrice,
   resolveSalt,
   plan,
 } = require("../scripts/deploy/create2");
+const { inverseOf } = require("./helpers");
 
 describe("CREATE2 deployment", function () {
   let snapshot;
@@ -33,8 +35,20 @@ describe("CREATE2 deployment", function () {
       expect(await perp.ERA_LENGTH()).to.equal(name === "mordor" ? 2_000_000n : 5_000_000n);
       expect(await perp.UNIT_HASHRATE()).to.equal(name === "mordor" ? 10n ** 3n : 10n ** 9n);
       // About a day on ETC; about an hour on Mordor, where the deployment is a functional test.
-      expect(await perp.NOTICE_BLOCKS()).to.equal(name === "mordor" ? 300n : 6_600n);
-      expect(await perp.EXECUTION_BOUNTY()).to.equal(2n * 10n ** 15n);
+      expect(await perp.NOTICE_BLOCKS()).to.equal(name === "mordor" ? 300n : 13_200n);
+      // The notice is two of the index's windows or more.
+      const window = (await perp.READING_BLOCKS()) * (await perp.WINDOW_READINGS());
+      expect(window).to.equal(name === "mordor" ? 150n : 6_400n);
+      expect(window * 2n).to.be.lte(await perp.NOTICE_BLOCKS());
+      expect(await perp.MIN_READINGS()).to.equal(name === "mordor" ? 3n : 24n);
+      expect(await perp.EXECUTION_BOUNTY()).to.equal(name === "mordor" ? 10n ** 15n : 2n * 10n ** 15n);
+      // A reading is paid for, and a request pays for those of its notice and of one window:
+      // 98 buckets on ETC, 45 on Mordor.
+      expect(await perp.READING_BOUNTY()).to.equal(name === "mordor" ? 2n * 10n ** 13n : 3n * 10n ** 14n);
+      expect(await perp.REQUEST_PRICE()).to.equal(
+        name === "mordor" ? 10n ** 15n + 45n * 2n * 10n ** 13n : 2n * 10n ** 15n + 98n * 3n * 10n ** 14n,
+      );
+      expect(await perp.REQUEST_PRICE()).to.equal(requestPrice(params));
     });
   }
 
@@ -42,8 +56,15 @@ describe("CREATE2 deployment", function () {
     const good = loadParams("etc");
     expect(checkParams(good)).to.deep.equal([]);
     const cases = {
-      "noticeBlocks is below 100": { noticeBlocks: 99n },
-      "minNotional is below 0.01 coin": { minNotional: 10n ** 16n - 1n, executionBounty: 10n ** 14n },
+      "noticeBlocks is below 100": { noticeBlocks: 99n, readingBlocks: 4n, windowReadings: 8n, minReadings: 2n },
+      "noticeBlocks is below twice the index window": { noticeBlocks: 2n * 200n * 32n - 1n },
+      "the index window holds fewer than 8 readings": { windowReadings: 7n, minReadings: 5n },
+      "minReadings is below 2": { minReadings: 1n },
+      "minNotional is below 0.01 coin": {
+        minNotional: 10n ** 16n - 1n,
+        executionBounty: 10n ** 14n,
+        readingBounty: 10n ** 12n,
+      },
       "the close-out margin is above half of maintenance": {
         closeoutMarginRatio: good.maintenanceMarginRatio / 2n + 1n,
       },
@@ -60,7 +81,10 @@ describe("CREATE2 deployment", function () {
       "fundingIntervalBlocks is below 100": { fundingIntervalBlocks: 99n },
       "fundingCap is above 10% per interval": { fundingCap: 10n ** 17n + 1n },
       "executionBounty is zero": { executionBounty: 0n },
-      "executionBounty is above a tenth of minNotional": { executionBounty: good.minNotional / 10n + 1n },
+      "readingBounty is zero": { readingBounty: 0n },
+      "the price of a request is above a tenth of minNotional": {
+        executionBounty: good.minNotional / 10n - 98n * good.readingBounty + 1n,
+      },
     };
     for (const [problem, overrides] of Object.entries(cases)) {
       expect(checkParams({ ...good, ...overrides }), problem).to.deep.equal([problem]);
@@ -70,8 +94,13 @@ describe("CREATE2 deployment", function () {
       checkParams({
         ...good,
         noticeBlocks: 100n,
+        readingBlocks: 6n,
+        windowReadings: 8n,
+        minReadings: 2n,
         minNotional: 10n ** 16n,
-        executionBounty: 10n ** 15n,
+        // 100 blocks of notice in buckets of 6, and a window of 8: 24 readings.
+        executionBounty: 10n ** 15n - 24n * 10n ** 13n,
+        readingBounty: 10n ** 13n,
         closeoutMarginRatio: good.maintenanceMarginRatio / 2n,
         liquidationPenaltyRatio: good.maintenanceMarginRatio / 4n,
         initialMarginRatio: 10n ** 18n,
@@ -116,7 +145,7 @@ describe("CREATE2 deployment", function () {
     expect(await ethers.provider.getCode(p.address)).to.not.equal("0x");
     const stored = await perp.getParams();
     for (const key of PARAM_KEYS) expect(stored[key], key).to.equal(params[key]);
-    expect(await perp.lastDifficulty()).to.equal(3_000_000_000n);
+    expect(await perp.lastInverse()).to.equal(inverseOf(3_000_000_000n));
   });
 
   it("gives a different address for a different salt, factory or parameter", async function () {

@@ -2,7 +2,6 @@ import { formatUnits } from "viem";
 import { Area, ComposedChart, Line, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { symbol } from "../config/chains";
 import type { AppData } from "../hooks/useAppData";
-import { hashprice } from "../lib/hashprice";
 import { Card, Empty } from "./ui";
 
 type ChartRow = { t: number; block: number; spot: number; index?: number; mark?: number };
@@ -23,7 +22,7 @@ function formatValue(value: number, digits: number): string {
 const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 export function IndexChart({ data }: { data: AppData }) {
-  const { headers, market, unit, unitHashrate } = data;
+  const { headers, market, unit } = data;
 
   const rows: ChartRow[] = (headers?.points ?? [])
     .filter((p) => p.spot > 0n)
@@ -42,7 +41,7 @@ export function IndexChart({ data }: { data: AppData }) {
       // Estimated from the mean block time; the header for this block has not been sampled yet.
       t: last.t + Math.max(1, (Number(market.blockNumber) - last.block) * Number(headers?.blockTimeMs || 13_000n)),
       block: Number(market.blockNumber),
-      spot: toNumber(hashprice(market.blockReward, market.difficulty, unitHashrate)),
+      spot: toNumber(market.spotIndex),
       index: toNumber(market.index),
       mark: toNumber(market.mark),
     });
@@ -57,15 +56,16 @@ export function IndexChart({ data }: { data: AppData }) {
       title="Hashprice"
       aside={
         <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-xs text-muted">
-          <Legend swatch="bg-jade/40" label="Spot, from headers" />
-          {market ? <Legend swatch="bg-jade" label="Contract index" /> : null}
+          <Legend swatch="bg-jade/40" label="One block, from headers" />
+          {market ? <Legend swatch="bg-jade" label="Index: mean of readings" /> : null}
           {market ? <Legend swatch="bg-copper" label="Mark" /> : null}
         </div>
       }
     >
       <p className="mb-3 text-sm text-muted">
-        {symbol} earned per {unit} per day, computed in your browser from each block's height and difficulty.
+        {symbol} earned per {unit} per day at each block's own difficulty, computed in your browser from the block's height and difficulty.
         {span > 0 ? ` Last ${span.toLocaleString("en-US")} blocks.` : ""}
+        {market ? " The contract's index is the mean of the readings in its window, so it moves more slowly than the one-block figure." : ""}
       </p>
       {data.headersError ? (
         <Empty>The RPC endpoint did not return block headers. The chart will retry.</Empty>
@@ -109,7 +109,7 @@ export function IndexChart({ data }: { data: AppData }) {
                       <div className="text-muted">
                         Block {row.block.toLocaleString("en-US")} · {clock(row.t)}
                       </div>
-                      <div>Spot {formatValue(row.spot, digits + 1)}</div>
+                      <div>One block {formatValue(row.spot, digits + 1)}</div>
                       {row.index !== undefined ? <div>Index {formatValue(row.index, digits + 1)}</div> : null}
                       {row.mark !== undefined ? <div>Mark {formatValue(row.mark, digits + 1)}</div> : null}
                     </div>

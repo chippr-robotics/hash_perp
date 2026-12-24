@@ -5,7 +5,7 @@ import { useBalance, useBlockNumber, useBytecode, useConnection, usePublicClient
 import { chain } from "../config/chains";
 import { deployment } from "../config/contract";
 import { hashPerpAbi } from "../contracts/hashPerpAbi";
-import type { Params } from "../lib/perp";
+import { bucketStart, windowState, type Params } from "../lib/perp";
 
 export type Market = ContractFunctionReturnType<typeof hashPerpAbi, "view", "getMarket">;
 export type PositionView = ContractFunctionReturnType<typeof hashPerpAbi, "view", "previewPosition">;
@@ -13,6 +13,14 @@ export type QueuedRequest = ContractFunctionReturnType<typeof hashPerpAbi, "view
 
 /** Every query that reads contract state shares this prefix, so one invalidation refreshes them all. */
 export const STATE_KEY = ["hashperp", chain.id, deployment.address ?? "none"] as const;
+
+/** Where the deployment's parameters are cached. They are immutable, so they are read once. */
+export const PARAMS_KEY = ["hashperp-params", chain.id, deployment.address] as const;
+/** `maxRequestPrice` is the contract's `REQUEST_PRICE`: the most a request costs besides margin. */
+export type ParamsData = { params: Params; minSize: bigint; maxRequestPrice: bigint };
+
+/** A reading the contract reported: its bucket, who took it and what they were credited for it. */
+export type ReadingLog = { bucket: bigint; reader: Address | undefined; paid: bigint };
 
 const PAGE_SIZE = 100n;
 /** Requests read from the front of the queue. Enough to count what is due; the total comes from the market. */
@@ -48,16 +56,17 @@ export function useBlockRefresh(): bigint | undefined {
 export function useParams(enabled: boolean) {
   const client = usePublicClient({ chainId: chain.id });
   return useQuery({
-    queryKey: ["hashperp-params", chain.id, deployment.address],
+    queryKey: PARAMS_KEY,
     enabled: enabled && Boolean(client),
     staleTime: Infinity,
-    queryFn: async (): Promise<{ params: Params; minSize: bigint }> => {
+    queryFn: async (): Promise<ParamsData> => {
       const address = deployment.address as Address;
-      const [params, minSize] = await Promise.all([
+      const [params, minSize, maxRequestPrice] = await Promise.all([
         client!.readContract({ abi: hashPerpAbi, address, functionName: "getParams" }),
         client!.readContract({ abi: hashPerpAbi, address, functionName: "MIN_SIZE" }),
+        client!.readContract({ abi: hashPerpAbi, address, functionName: "REQUEST_PRICE" }),
       ]);
-      return { params, minSize };
+      return { params, minSize, maxRequestPrice };
     },
   });
 }
@@ -71,6 +80,38 @@ export function useMarket(enabled: boolean) {
     refetchInterval: POLL_MS,
     queryFn: (): Promise<Market> =>
       client!.readContract({ abi: hashPerpAbi, address: deployment.address as Address, functionName: "getMarket" }),
+  });
+}
+
+/**
+ * The readings of the window's buckets, from the contract's DifficultyRead events. The market view
+ * counts readings but does not say which buckets they are in, and that is what tells a caller
+ * whether a call now would take one. An endpoint that will not serve the logs leaves this
+ * undefined, and the page then says less.
+ */
+export function useReadings(enabled: boolean, params: Params | undefined, blockNumber: bigint | undefined) {
+  const client = usePublicClient({ chainId: chain.id });
+  return useQuery({
+    queryKey: [...STATE_KEY, "readings", blockNumber?.toString()],
+    enabled: enabled && Boolean(client) && Boolean(params) && blockNumber !== undefined,
+    retry: 0,
+    // Keep showing the last answer while the next block's is fetched.
+    placeholderData: (previous: ReadingLog[] | undefined) => previous,
+    queryFn: async (): Promise<ReadingLog[]> => {
+      const oldest = windowState(blockNumber!, params!).bucket - params!.windowReadings + 1n;
+      const windowStart = oldest > 1n ? bucketStart(oldest, params!.readingBlocks) : 0n;
+      const deployedAt = deployment.deployedAtBlock ?? 0n;
+      const logs = await client!.getContractEvents({
+        abi: hashPerpAbi,
+        address: deployment.address as Address,
+        eventName: "DifficultyRead",
+        fromBlock: windowStart > deployedAt ? windowStart : deployedAt,
+        toBlock: "latest",
+      });
+      return logs.flatMap((log) =>
+        log.args.bucket === undefined ? [] : [{ bucket: log.args.bucket, reader: log.args.reader, paid: log.args.paid ?? 0n }],
+      );
+    },
   });
 }
 

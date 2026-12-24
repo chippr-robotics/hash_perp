@@ -3,7 +3,7 @@ import { symbol } from "../config/chains";
 import type { AppData } from "../hooks/useAppData";
 import { useTx } from "../hooks/useTx";
 import { formatBlocksDuration, formatCoin, formatIndex, formatPercent, formatSize, parseAmount } from "../lib/format";
-import { WAD, marginLineIndex, min, mulDivUp, notional, requiredMargin, type LiquidationMove } from "../lib/perp";
+import { WAD, marginLineIndex, maxRequestPrice, min, mulDivUp, notional, readingsPaidFor, requiredMargin, type LiquidationMove } from "../lib/perp";
 import { Button, Card, Field, Row, cn } from "./ui";
 
 const SIZE_PRESETS = ["0.5", "1", "5", "25", "100"];
@@ -51,10 +51,18 @@ export function Ticket({ data }: { data: AppData }) {
   const required = size === null ? 0n : requiredMargin(size, index, params.initialMarginRatio);
   const margin =
     size === null ? 0n : mulDivUp(notional(size, mulDivUp(index, 10_000n + HEADROOM_BPS, 10_000n)), BigInt(multiple) * (WAD / 100n), WAD);
+  // What the request costs besides margin: its execution, and what the readings pot is short of
+  // the readings of a notice and of one window more. That changes with the pot: a reading taken
+  // before the transaction is mined raises it, and another request lowers it. So the transaction
+  // is funded for the most a request can cost, and what is not used stays in the margin balance.
   const bounty = params.executionBounty;
+  const most = data.maxRequestPrice ?? maxRequestPrice(params);
+  const price = min(data.requestPrice ?? most, most);
+  const topUp = price - bounty;
+  const readings = readingsPaidFor(params);
   const balance = data.marginBalance ?? 0n;
-  const fromBalance = min(margin + bounty, balance);
-  const fromWallet = margin + bounty - fromBalance;
+  const fromBalance = min(margin + most, balance);
+  const fromWallet = margin + most - fromBalance;
 
   // The limit counts positions that are waiting to open as well as those that are open.
   const sideTotal = isLong ? market.longOpenInterest + market.longPending : market.shortOpenInterest + market.shortPending;
@@ -73,6 +81,7 @@ export function Ticket({ data }: { data: AppData }) {
 
   const problem =
     data.blocked ??
+    data.noIndex ??
     (index === 0n
       ? "The index is zero."
       : size === null
@@ -159,18 +168,24 @@ export function Ticket({ data }: { data: AppData }) {
           className="mt-3 w-full accent-jade"
         />
         <p className="mt-1 text-xs text-muted">
-          Notional is size × index. The contract requires margin of {formatPercent(params.initialMarginRatio, 0)} of notional at the index of the block that mines your
+          Notional is size × index, and the index is the mean of the window's readings. The contract requires margin of {formatPercent(params.initialMarginRatio, 0)} of notional at the index of the block that mines your
           request. The ticket sizes margin for an index 1% above the one shown, so a small rise before then does not reject it.
         </p>
 
         <dl className="mt-4 grid gap-2 font-mono text-sm">
-          <Row k="Index now" v={<span data-testid="ticket-index">{formatIndex(index)}</span>} />
+          <Row k={market.ready ? "Index now" : "Last index"} v={<span data-testid="ticket-index">{formatIndex(index)}</span>} />
           <Row k="Notional at the index now" v={`${formatCoin(notionalNow)} ${symbol}`} />
           <Row k="Required margin now" v={`${formatCoin(required)} ${symbol}`} />
           <Row k="Margin to lock" v={<span data-testid="ticket-margin">{`${formatCoin(margin)} ${symbol}`}</span>} />
-          <Row k="Execution bounty" v={<span data-testid="ticket-bounty">{`${formatCoin(bounty, 6)} ${symbol}`}</span>} />
-          <Row k="From margin balance" v={`${formatCoin(fromBalance)} ${symbol}`} />
-          <Row k="From wallet" v={`${formatCoin(fromWallet)} ${symbol}`} />
+          <Row k="Price of the request now" v={<span data-testid="ticket-price" data-wei={price.toString()}>{`${formatCoin(price, 6)} ${symbol}`}</span>} />
+          <Row k="· execution bounty" v={<span data-testid="ticket-bounty">{`${formatCoin(bounty, 6)} ${symbol}`}</span>} />
+          <Row
+            k={topUp === 0n ? "· readings pot is full" : "· to fill the readings pot"}
+            v={<span data-testid="ticket-readings">{`${formatCoin(topUp, 6)} ${symbol}`}</span>}
+          />
+          <Row k="Price at most" v={<span data-testid="ticket-price-max">{`${formatCoin(most, 6)} ${symbol}`}</span>} />
+          <Row k="From margin balance" v={<span data-testid="ticket-from-balance">{`${formatCoin(fromBalance)} ${symbol}`}</span>} />
+          <Row k="From wallet" v={<span data-testid="ticket-from-wallet">{`${formatCoin(fromWallet)} ${symbol}`}</span>} />
           <Row k="Notice" v={<span data-testid="ticket-notice">{`${notice.toLocaleString("en-US")} blocks, ${noticeTime}`}</span>} />
           <Row k="Opens from about block" v={<span data-testid="ticket-opens">{opensAt.toLocaleString("en-US")}</span>} />
           <Row k="Opens below maintenance above" v={<span data-testid="ticket-maintenance">{lineText(maintenanceAt)}</span>} />
@@ -180,9 +195,17 @@ export function Ticket({ data }: { data: AppData }) {
           This request is binding. It cannot be withdrawn or changed. The position opens {notice.toLocaleString("en-US")} blocks after the request is mined ({noticeTime}), at the
           index of the block that executes it, whatever that index is. It is not the index shown above.
         </p>
-        <p className="mt-2 text-xs text-muted">
+        <p className="mt-2 text-xs text-muted" data-testid="ticket-price-note">
           The execution bounty is paid to whoever sends the transaction that opens the position once the notice has run out. Any transaction that touches the market
-          does that, yours included. Until the position opens, its margin is held apart: it has no exposure, pays and receives nothing, and nobody can give notice for it or remove it. You
+          does that, yours included. The rest of the price fills the readings pot, which pays whoever takes the index's readings: a request leaves it
+          holding {readings.toString()} readings of {formatCoin(params.readingBounty, 6)} {symbol}, one for each of the{" "}
+          {(params.noticeBlocks / params.readingBlocks).toString()} buckets of the notice and the {params.windowReadings.toString()} of one window more.{" "}
+          {topUp === 0n
+            ? "The pot is full now: earlier requests have paid for the readings, and this one pays the execution bounty alone."
+            : "A request pays what has been paid out of the pot since the last one, so the first request after a quiet stretch pays the most."}{" "}
+          Neither part is returned. The price can change before your transaction is mined: a reading taken in between raises it by one bounty, and another
+          request lowers it. The amounts from your balance and wallet above cover the most it can be, {formatCoin(most, 6)} {symbol}, and what is not used
+          stays in your margin balance. Until the position opens, its margin is held apart: it has no exposure, pays and receives nothing, and nobody can give notice for it or remove it. You
           can add margin while you wait, but not remove it. How much of the position is exposed, and the funding it pays or receives, depend on both sides of the
           market when it opens and change as others open and close.
         </p>

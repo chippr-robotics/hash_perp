@@ -26,6 +26,27 @@ const ACCRUAL_GAS_BOUND = 130_000n;
 // refunds, which is more than is finally charged. REQUEST_GAS_RESERVE in the dapp is this figure.
 const REQUEST_GAS_BOUND = 110_000n;
 const REQUESTS_PER_CALL = 2n;
+// Readings. The first call in a bucket of the index's window stores the bucket's reading and
+// drops the readings that have left the window: it looks at one stored reading for every bucket
+// that has begun since the last call, up to a window of them. It is also paid for the reading
+// while the pot holds a bounty: one more slot written in the pot, and the caller's balance,
+// which costs most when it was nothing. An estimate made in one bucket for a transaction mined
+// in the next sees none of this. READING_GAS_RESERVE in the dapp covers the first figure, a
+// paid reading credited to an empty balance; the second is what such a call can cost after
+// ETC's window has stood unread for all but one of its 32 buckets, and the third the same for
+// the largest window the contract accepts.
+const READING_GAS_BOUND = 54_000n;
+const SILENCE_GAS_BOUND = 135_000n;
+const LARGEST_WINDOW_GAS_BOUND = 975_000n;
+// The pot. A request reads it and, when it is short of the readings a request leaves in it,
+// writes it: 3,000 gas to top it up and 20,000 to fill it from nothing. An estimate made
+// before a reading was paid for, for a request mined after it, misses the first of these and
+// never the second. Adding to the pot is a call of its own, dearest when the pot was empty.
+// The last bound is the whole of a call that does nothing but take a paid reading, in a market
+// with positions on both sides and the index moving: what a reading bounty has to pay for.
+const POT_FILL_GAS_BOUND = 25_000n;
+const FUND_GAS_BOUND = 95_000n;
+const PAID_POKE_GAS_BOUND = 150_000n;
 
 describe("HashPerp gas", function () {
   before(function () {
@@ -247,6 +268,204 @@ describe("HashPerp gas", function () {
     expect(few + many).to.be.lt(8_000_000n);
     // The bounty covers the gas at any price a transaction is likely to pay.
     expect((BOUNTY * 90n) / many).to.be.gte(20n * 10n ** 9n);
+  });
+
+  describe("readings", function () {
+    const latest = async () => BigInt(await ethers.provider.getBlockNumber());
+    const READING = 3n * 10n ** 14n;
+    /** A poke in the first block of the bucket `ahead` buckets after the current one. */
+    async function pokeAhead(perp, blocks, ahead, caller) {
+      const target = ((await latest()) / blocks + BigInt(ahead)) * blocks;
+      const wait = target - 1n - (await latest());
+      if (wait > 0n) await mine(wait);
+      const receipt = await (await perp.connect(caller ?? (await ethers.getSigners())[0]).poke(0)).wait();
+      expect(BigInt(receipt.blockNumber)).to.equal(target);
+      return receipt.gasUsed;
+    }
+
+    it("bounds what a reading adds to a call, paid for or not, one bucket on and after a long silence", async function () {
+      const [, alice, warm, cold, late, other] = await ethers.getSigners();
+      // ETC's window, in buckets of four blocks, with readings paid for.
+      const blocks = 4n;
+      const perp = await deployPerp({
+        readingBlocks: blocks,
+        windowReadings: 32n,
+        minReadings: 24n,
+        noticeBlocks: 128n,
+        executionBounty: BOUNTY,
+        readingBounty: READING,
+      });
+      for (let i = 0; i < 40; i++) await pokeAhead(perp, blocks, 1);
+      expect((await perp.getMarket()).readings).to.equal(32n);
+
+      // A call in a bucket that has its reading, and the first call in the next. Nothing has
+      // been requested yet, so the pot is empty and the reading is not paid for.
+      const without = (await (await perp.poke(0)).wait()).gasUsed;
+      const unpaid = await pokeAhead(perp, blocks, 1);
+      expect(unpaid - without).to.be.gt(0n);
+
+      // A request fills the pot. A paid reading also moves a bounty from the pot to the
+      // caller's balance: dearest for a caller whose balance was nothing.
+      await request(perp, alice, true, UNIT);
+      expect(await perp.readingPot()).to.equal(64n * READING);
+      await pokeAhead(perp, blocks, 1, warm);
+      const paidWarm = await pokeAhead(perp, blocks, 1, warm);
+      const paidCold = await pokeAhead(perp, blocks, 1, cold);
+      expect(await perp.marginBalance(cold.address)).to.equal(READING);
+      expect(paidWarm).to.be.gt(unpaid);
+      expect(paidCold).to.be.gt(paidWarm);
+      expect(paidCold - without).to.be.lt(READING_GAS_BOUND);
+
+      // Thirty-one buckets with no call: every reading but the last has left, and the call that
+      // finds it so looks at each of their slots, and is paid for its own.
+      const silence = await pokeAhead(perp, blocks, 31, late);
+      expect(await perp.marginBalance(late.address)).to.equal(READING);
+      expect((await perp.getMarket()).readings).to.equal(2n);
+      expect(silence - without).to.be.lt(SILENCE_GAS_BOUND);
+      // One bucket more and there is nothing to look at.
+      await pokeAhead(perp, blocks, 1);
+      const empty = await pokeAhead(perp, blocks, 32, other);
+      expect((await perp.getMarket()).readings).to.equal(1n);
+      expect(empty).to.be.lt(paidCold);
+      if (process.env.HASHPERP_GAS_VERBOSE) {
+        console.log(
+          `      reading +${unpaid - without} unpaid, +${paidWarm - without} paid to a balance, ` +
+            `+${paidCold - without} paid to an empty one (${paidCold} in all); ` +
+            `after 31 silent buckets +${silence - without}, after 32 ${empty}`,
+        );
+      }
+    });
+
+    it("bounds what the pot adds to a request, and what adding to the pot costs", async function () {
+      const [, alice, warm, funder] = await ethers.getSigners();
+      const blocks = 4n;
+      const perp = await deployPerp({
+        readingBlocks: blocks,
+        windowReadings: 32n,
+        minReadings: 24n,
+        noticeBlocks: 128n,
+        executionBounty: BOUNTY,
+        readingBounty: READING,
+      });
+      for (let i = 0; i < 40; i++) await pokeAhead(perp, blocks, 1);
+      await perp.connect(alice).deposit({ value: 1_000n * ETHER });
+      await perp.connect(warm).deposit({ value: ETHER });
+      const size = UNIT / 10n;
+      const margin = 100n * ETHER;
+      // Each request is made in a bucket whose reading has been taken, with every request
+      // before it executed, from a balance, and is not the first of the market. Only what the
+      // pot holds differs.
+      const ask = async () => {
+        await pokeAhead(perp, blocks, 1, warm);
+        await perp.connect(warm).poke(10);
+        expect(await perp.queuedRequests()).to.equal(0n);
+        return (await (await perp.connect(alice).requestOpen(true, size, margin)).wait()).gasUsed;
+      };
+      const wait = async (buckets) => {
+        for (let i = 0; i < buckets; i++) await pokeAhead(perp, blocks, 1, warm);
+      };
+      await ask();
+      expect(await perp.readingPot()).to.equal(64n * READING);
+      // Sixty-four paid readings empty the pot. The request that fills it from nothing pays most.
+      await wait(64);
+      expect(await perp.readingPot()).to.equal(0n);
+      const empty = await ask();
+      expect(await perp.readingPot()).to.equal(64n * READING);
+      // A notice later 31 readings are left. With 34 more, the pot is full once the next
+      // reading has been paid for, and the request only reads it.
+      await wait(33);
+      await perp.connect(funder).fundReadings({ value: 34n * READING });
+      const full = await ask();
+      expect(await perp.readingPot()).to.equal(64n * READING);
+      // And a notice after that, 30 are left when the request is made: it writes the pot.
+      await wait(33);
+      const part = await ask();
+      expect(await perp.readingPot()).to.equal(64n * READING);
+      expect(part).to.be.gt(full);
+      expect(empty).to.be.gt(part);
+      expect(empty - full).to.be.lt(POT_FILL_GAS_BOUND);
+
+      // Adding to the pot, in a bucket that has its reading: to a pot that holds something and,
+      // after another 64 readings, to one that holds nothing.
+      await pokeAhead(perp, blocks, 1, warm);
+      const more = (await (await perp.connect(funder).fundReadings({ value: READING })).wait()).gasUsed;
+      for (let i = 0; i < 64; i++) await pokeAhead(perp, blocks, 1, warm);
+      expect(await perp.readingPot()).to.equal(0n);
+      const fresh = (await (await perp.connect(funder).fundReadings({ value: READING })).wait()).gasUsed;
+      expect(fresh).to.be.gt(more);
+      expect(fresh).to.be.lt(FUND_GAS_BOUND);
+      if (process.env.HASHPERP_GAS_VERBOSE) {
+        console.log(
+          `      a request with the pot full ${full}, +${part - full} topping it up, +${empty - full} filling it from nothing; ` +
+            `fundReadings ${more} to a pot that holds something, ${fresh} to an empty one`,
+        );
+      }
+    });
+
+    it("bounds a call that does nothing but take a paid reading in a market with positions", async function () {
+      const [, alice, bob, keeper, warm, cold] = await ethers.getSigners();
+      // ETC's window and funding interval, in buckets of four blocks, with a long and a short
+      // open and the index moving, so that accrual moves margin between the sides.
+      const blocks = 4n;
+      const perp = await deployPerp({
+        readingBlocks: blocks,
+        windowReadings: 32n,
+        minReadings: 24n,
+        noticeBlocks: 128n,
+        fundingIntervalBlocks: 6600n,
+        executionBounty: BOUNTY,
+        readingBounty: READING,
+      });
+      for (let i = 0; i < 40; i++) await pokeAhead(perp, blocks, 1);
+      for (const who of [alice, bob, warm]) await perp.connect(who).deposit({ value: 1_000n * ETHER });
+      await perp.connect(alice).requestOpen(true, (3n * UNIT) / 10n, 200n * ETHER);
+      await perp.connect(bob).requestOpen(false, (2n * UNIT) / 10n, 200n * ETHER);
+      for (let i = 0; i < 34; i++) await pokeAhead(perp, blocks, 1, keeper);
+      await perp.connect(keeper).poke(10);
+      expect((await perp.getMarket()).longOpenInterest).to.equal((3n * UNIT) / 10n);
+      // Another request keeps the pot full for what follows.
+      await perp.connect(alice).requestOpen(true, UNIT / 10n, 100n * ETHER);
+      await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 103n);
+      await pokeAhead(perp, blocks, 1, keeper);
+      await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 101n);
+
+      const idle = (await (await perp.connect(warm).poke(0)).wait()).gasUsed;
+      const paidWarm = await pokeAhead(perp, blocks, 1, warm);
+      await perp.setDifficulty((DEFAULT_DIFFICULTY * 100n) / 104n);
+      const paidCold = await pokeAhead(perp, blocks, 1, cold);
+      expect(await perp.marginBalance(cold.address)).to.equal(READING);
+      expect(paidWarm).to.be.gt(idle);
+      expect(paidCold).to.be.gt(paidWarm);
+      expect(paidCold).to.be.lt(PAID_POKE_GAS_BOUND);
+      if (process.env.HASHPERP_GAS_VERBOSE) {
+        console.log(
+          `      poke(0) in a market with positions: ${idle} with no reading to take, ` +
+            `${paidWarm} taking a paid reading with a balance, ${paidCold} without one`,
+        );
+      }
+    });
+
+    it("keeps the dearest call of the largest window well inside a block", async function () {
+      const [, alice, cold] = await ethers.getSigners();
+      const perp = await deployPerp({
+        readingBlocks: 1n,
+        windowReadings: 256n,
+        minReadings: 1n,
+        noticeBlocks: 256n,
+        executionBounty: BOUNTY,
+        readingBounty: READING,
+      });
+      for (let i = 0; i < 260; i++) await perp.poke(0);
+      expect((await perp.getMarket()).readings).to.equal(256n);
+      await request(perp, alice, true, UNIT);
+      expect(await perp.readingPot()).to.equal(512n * READING);
+      await mine(254);
+      const receipt = await (await perp.connect(cold).poke(0)).wait();
+      expect((await perp.getMarket()).readings).to.equal(2n);
+      expect(await perp.marginBalance(cold.address)).to.equal(READING);
+      if (process.env.HASHPERP_GAS_VERBOSE) console.log(`      255 silent buckets of 256: ${receipt.gasUsed}`);
+      expect(receipt.gasUsed).to.be.lt(LARGEST_WINDOW_GAS_BOUND);
+    });
   });
 
   it("keeps accrual's cost independent of the number of positions and of the queue", async function () {

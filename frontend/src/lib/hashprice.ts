@@ -1,5 +1,7 @@
-// The hashprice index, mirrored from contracts/libraries/Hashprice.sol so the page can compute it
-// from block headers alone. Everything is bigint; nothing here rounds through a float.
+// Hashprice at one block's difficulty, mirrored from contracts/libraries/Hashprice.sol so the page
+// can compute it from block headers alone. The contract's index is the mean of this over the
+// readings in its window, and the page reads that from the contract. Everything is bigint; nothing
+// here rounds through a float.
 
 export const INITIAL_REWARD = 5n * 10n ** 18n;
 export const SECONDS_PER_DAY = 86_400n;

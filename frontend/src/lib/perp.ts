@@ -8,6 +8,12 @@ export type Params = {
   eraLength: bigint;
   unitHashrate: bigint;
   noticeBlocks: bigint;
+  /** Blocks in a bucket. The first call in a bucket takes its reading of difficulty. */
+  readingBlocks: bigint;
+  /** Buckets in the window the index is the mean of. */
+  windowReadings: bigint;
+  /** Readings the window must hold for there to be an index. */
+  minReadings: bigint;
   fundingIntervalBlocks: bigint;
   initialMarginRatio: bigint;
   maintenanceMarginRatio: bigint;
@@ -18,11 +24,193 @@ export type Params = {
   fundingCap: bigint;
   minNotional: bigint;
   maxOpenInterest: bigint;
+  /** Wei a request pays to whoever executes it. */
   executionBounty: bigint;
+  /** Wei paid to whoever takes a bucket's reading, while the readings pot holds it. */
+  readingBounty: bigint;
 };
+
+type PriceParams = Pick<Params, "noticeBlocks" | "readingBlocks" | "windowReadings" | "executionBounty" | "readingBounty">;
+
+/** Buckets a request leaves the pot holding a reading for: those of its notice, and one window more. */
+export function readingsPaidFor(p: Pick<Params, "noticeBlocks" | "readingBlocks" | "windowReadings">): bigint {
+  return p.noticeBlocks / p.readingBlocks + p.windowReadings;
+}
+
+/** A full readings pot: what every request leaves in it, and the most one pays into it. */
+export function fullPot(p: PriceParams): bigint {
+  return p.readingBounty * readingsPaidFor(p);
+}
+
+/** The most a request costs besides margin: the contract's `REQUEST_PRICE`. */
+export function maxRequestPrice(p: PriceParams): bigint {
+  return p.executionBounty + fullPot(p);
+}
+
+/**
+ * What a request costs besides margin when the pot holds `readingPot` and the request's own call
+ * is first credited `pays` for a reading: the execution bounty, and what the pot is then short of
+ * full. Mirrors `getMarket().requestPrice`, for the block a transaction sent now is mined in.
+ */
+export function requestPriceAt(readingPot: bigint, pays: bigint, p: PriceParams): bigint {
+  const left = readingPot - min(pays, readingPot);
+  const full = fullPot(p);
+  return p.executionBounty + (left < full ? full - left : 0n);
+}
+
+/**
+ * What a call in the next block would be credited for taking its bucket's reading: the bounty, or
+ * what the pot still holds, and nothing where the bucket has its reading. `hasReading` is the
+ * window's, for the next block; where the readings are not known bucket by bucket, the contract's
+ * own figure for the latest block is used.
+ */
+export function readingPays(
+  market: { readingPot: bigint; readingDue: bigint },
+  p: Pick<Params, "readingBounty">,
+  hasReading: boolean | undefined,
+): bigint {
+  if (hasReading === undefined) return market.readingDue;
+  return hasReading ? 0n : min(p.readingBounty, market.readingPot);
+}
 
 /** Requests `poke` is asked to execute from this page. */
 export const POKE_REQUESTS = 8n;
+
+type WindowParams = Pick<Params, "readingBlocks" | "windowReadings">;
+
+/** The bucket a block is in. Buckets are numbered from one, as the contract numbers them. */
+export function bucketOf(blockNumber: bigint, readingBlocks: bigint): bigint {
+  return blockNumber / readingBlocks + 1n;
+}
+
+/** The first block of a bucket. */
+export function bucketStart(bucket: bigint, readingBlocks: bigint): bigint {
+  return (bucket - 1n) * readingBlocks;
+}
+
+/** Blocks the window spans: every reading in the index was taken within this many blocks. */
+export function windowBlocks(p: WindowParams): bigint {
+  return p.readingBlocks * p.windowReadings;
+}
+
+/**
+ * The window as a transaction sent now would find it. It is mined in the block after `blockNumber`
+ * at the earliest, so that block's bucket is the one that counts.
+ */
+export type WindowState = {
+  /** Bucket of the next block. */
+  bucket: bigint;
+  /** First block of the bucket after it, and how many blocks that is after `blockNumber`. */
+  nextBucketBlock: bigint;
+  blocksUntilNextBucket: bigint;
+  /** Whether each bucket of the window has a reading, oldest first. Undefined when the readings are not known. */
+  cells: boolean[] | undefined;
+  /** How many of them do: the readings the window holds before a call in the next block adds one. */
+  held: number | undefined;
+  /** Whether the next block's bucket already has its reading: a call in it would take none. */
+  hasReading: boolean | undefined;
+};
+
+/** `readBuckets`: buckets that have a reading, from the contract's DifficultyRead events. */
+export function windowState(blockNumber: bigint, p: WindowParams, readBuckets?: ReadonlyArray<bigint>): WindowState {
+  const next = blockNumber + 1n;
+  const bucket = bucketOf(next, p.readingBlocks);
+  const nextBucketBlock = bucketStart(bucket + 1n, p.readingBlocks);
+  const base = { bucket, nextBucketBlock, blocksUntilNextBucket: nextBucketBlock - blockNumber };
+  if (!readBuckets) return { ...base, cells: undefined, held: undefined, hasReading: undefined };
+  const read = new Set(readBuckets.map(String));
+  const cells: boolean[] = [];
+  // Bucket `b` is in the window of bucket `bucket` when `b + windowReadings > bucket`.
+  for (let b = bucket - p.windowReadings + 1n; b <= bucket; b++) cells.push(b >= 1n && read.has(b.toString()));
+  return { ...base, cells, held: cells.filter(Boolean).length, hasReading: read.has(bucket.toString()) };
+}
+
+/**
+ * How many buckets pass without an index, counted from the first bucket somebody calls in.
+ *
+ * `cells` is the window as `windowState` gives it: one entry per bucket, oldest first, the last
+ * being the bucket a call now would be in. Nobody calls in the first `skip` buckets, starting with
+ * that one; from then on somebody calls in every bucket. A bucket that went unread cannot be read
+ * later and counts against the window until it leaves it, so this can be most of a window however
+ * short the silence was. Zero means the first call finds an index.
+ */
+export function bucketsWithoutIndex(cells: ReadonlyArray<boolean>, minReadings: bigint, skip = 0): number {
+  const window = [...cells];
+  const needed = Number(minReadings);
+  // After a window of buckets with a call in each, every bucket has a reading.
+  for (let k = 0; k <= skip + window.length; k++) {
+    if (k > 0) {
+      window.shift();
+      window.push(false);
+    }
+    if (k < skip) continue;
+    window[window.length - 1] = true;
+    if (window.filter(Boolean).length >= needed) return k - skip;
+  }
+  return window.length;
+}
+
+/** What the window of readings means for the index from here on. */
+export type WindowOutlook = {
+  /**
+   * Readings the window can lose before there is no index: those it would hold after a call in the
+   * next block, less the minimum. Negative while there is no index.
+   */
+  spare: bigint;
+  /** Blocks left in this bucket in which a call can still take its reading. */
+  blocksLeftInBucket: bigint;
+  /**
+   * Set when there is an index now and leaving this one bucket unread would end it: the number of
+   * buckets it would then be gone for, with a call in every one of them. Having no reading to spare
+   * is not enough: where the oldest bucket of the window is itself unread, it leaves as this one
+   * goes unread and nothing is lost yet. `exact` is false when the readings are not known bucket by
+   * bucket; the bucket is then taken to be unread and the number is the most it can be.
+   */
+  edge: { buckets: bigint; exact: boolean } | undefined;
+  /**
+   * Set while there is no index: how many buckets after this one must pass before there can be one
+   * again, with a call in this bucket and in every one after it, and the first block of the bucket
+   * it returns in. `exact` as above.
+   */
+  wait: { buckets: bigint; fromBlock: bigint; blocks: bigint; exact: boolean } | undefined;
+};
+
+/**
+ * `market`: the contract's view at `blockNumber`. Its `readings` counts the reading a call in that
+ * block would take, and is used where the window is not known bucket by bucket.
+ */
+export function windowOutlook(
+  blockNumber: bigint,
+  p: WindowParams & Pick<Params, "minReadings">,
+  market: { ready: boolean; readings: bigint },
+  window: WindowState,
+): WindowOutlook {
+  const known = window.cells !== undefined && window.held !== undefined && window.hasReading !== undefined;
+  const counted = known ? BigInt(window.held! + (window.hasReading ? 0 : 1)) : market.readings;
+  const spare = counted - p.minReadings;
+  // The next block is in this bucket, and so is every block before the next bucket's first.
+  const blocksLeftInBucket = window.blocksUntilNextBucket - 1n;
+  const most = p.minReadings - 1n;
+
+  let edge: WindowOutlook["edge"];
+  let wait: WindowOutlook["wait"];
+  if (market.ready) {
+    if (known) {
+      // The contract's view is of the latest block. Where that was the last of a bucket nobody
+      // called in, the next call may already find no index (`spare` below zero): then this bucket
+      // decides nothing, and the view says so a block later.
+      const gone = window.hasReading || spare < 0n ? 0 : bucketsWithoutIndex(window.cells!, p.minReadings, 1);
+      if (gone > 0) edge = { buckets: BigInt(gone), exact: true };
+    } else if (spare <= 0n) {
+      edge = { buckets: most, exact: false };
+    }
+  } else {
+    const buckets = known ? BigInt(bucketsWithoutIndex(window.cells!, p.minReadings)) : most;
+    const fromBlock = bucketStart(window.bucket + buckets, p.readingBlocks);
+    wait = { buckets, fromBlock, blocks: max(0n, fromBlock - blockNumber), exact: known };
+  }
+  return { spare, blocksLeftInBucket, edge, wait };
+}
 
 export const abs = (x: bigint): bigint => (x < 0n ? -x : x);
 export const min = (a: bigint, b: bigint): bigint => (a < b ? a : b);
@@ -147,8 +335,8 @@ export function liquidationMove(args: {
  * `closing`: nothing, it reverts: the position is below maintenance and above close-out, and is
  * already closing. Notice is given once.
  * `notice`: the position stays open and is queued to close. `bounty` is credited to the caller, and
- * the position is left with `marginAfter`: its equity less that and less the execution bounty of
- * the queued request.
+ * the position is left with `marginAfter`: its equity less that and less the price of the queued
+ * request.
  * `remove`: the position is closed in this block. `bounty` is credited to the caller, `fromPot` of
  * it out of the side's pot because the position could not pay it, and `returned` to the owner.
  */
@@ -165,8 +353,13 @@ export type LiquidationOutcome =
 export function liquidationOutcome(
   v: { active: boolean; closeFromBlock: bigint; equity: bigint; closeValue: bigint; notional: bigint },
   sidePot: bigint,
-  p: Pick<Params, "maintenanceMarginRatio" | "closeoutMarginRatio" | "liquidationPenaltyRatio" | "executionBounty">,
+  p: Pick<Params, "maintenanceMarginRatio" | "closeoutMarginRatio" | "liquidationPenaltyRatio"> & PriceParams,
+  priceNow?: bigint,
 ): LiquidationOutcome {
+  // A position given notice pays for the request that closes it, like any other. The rule leaves
+  // room for the most a request can cost; the position then pays what one costs now.
+  const price = maxRequestPrice(p);
+  const paid = priceNow === undefined ? price : min(priceNow, price);
   if (!v.active) return { kind: "none" };
   if (v.equity >= (v.notional * p.maintenanceMarginRatio) / WAD) return { kind: "none" };
   const penalty = (v.notional * p.liquidationPenaltyRatio) / WAD;
@@ -176,15 +369,15 @@ export function liquidationOutcome(
   // margin. It has to cover the request that will close it.
   const most = v.equity > line ? min(v.equity - line, v.closeValue) : 0n;
   // Removed at once below close-out, or, if it is not closing yet, when it cannot pay for that request and stay at the margin.
-  const closeout = v.equity < line || (!closing && most < p.executionBounty);
+  const closeout = v.equity < line || (!closing && most < price);
   if (closeout) {
     const fromPosition = min(v.closeValue, penalty);
     const fromPot = min(penalty - fromPosition, sidePot - v.closeValue);
     return { kind: "remove", bounty: fromPosition + fromPot, fromPot, returned: v.closeValue - fromPosition };
   }
   if (closing) return { kind: "closing" };
-  const bounty = min(penalty, most - p.executionBounty);
-  return { kind: "notice", bounty, marginAfter: v.equity - bounty - p.executionBounty };
+  const bounty = min(penalty, most - price);
+  return { kind: "notice", bounty, marginAfter: v.equity - bounty - paid };
 }
 
 /**
