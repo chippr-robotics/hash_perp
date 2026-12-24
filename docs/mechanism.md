@@ -727,7 +727,10 @@ for a full pot. What a larger bounty costs is 32 of them a day between all reque
 first request after a quiet stretch that pays for 98. That request is why the deployment
 script refuses a `REQUEST_PRICE` above a tenth of `minNotional`: a position can pay it twice.
 ETC's `minNotional` is 0.5 coin for that reason, and a bounty of 0.001 coin would make it one
-coin. Set to zero, nothing is paid and the index depends on whoever
+coin. Mordor's 0.00002 coin tests the accounting and not the incentive: in the first
+hours of the deployment a call that took a paid reading used a median 96,000 gas, which at the 1
+gwei Mordor's miners accept costs five times the bounty, and the keeper there came out ahead
+only on what it was paid for executing requests. Set to zero, nothing is paid and the index depends on whoever
 calls, as v0.4.0 was first written; the script refuses that. The constructor refuses a bounty
 above one coin.
 
