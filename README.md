@@ -27,6 +27,7 @@ computed from two things the EVM already knows: the block height and the block d
   ([record](deployments/archive/mordor-v0.1.0.json)) and is superseded: its rules and its interface
   are not the ones described here.
 - Mechanism: [docs/mechanism.md](docs/mechanism.md)
+- Who takes each side, and a proposed vault for the long side: [docs/long-vault.md](docs/long-vault.md)
 - Deployment: [docs/deployment.md](docs/deployment.md)
 - Audit pipeline and invariants: [docs/security.md](docs/security.md)
 
@@ -192,6 +193,7 @@ npm run lint              # solhint + eslint
 npm run slither           # needs slither-analyzer 0.11.6
 npm run medusa            # needs medusa 1.5.1 and slither-analyzer (crytic-compile)
 node scripts/research/assumptions.js   # the model behind the figures in docs/mechanism.md
+node scripts/research/funding.js etc.csv   # price, hashrate and funding over ten years, for docs/long-vault.md
 ```
 
 Run the dapp against a local chain:
