@@ -19,7 +19,9 @@
 const { mulberry32, equilibriumBlockTime, UNCLE_RATE } = require("../../test/etc-difficulty");
 
 /**
- * policy(i) -> "honest" | "low" | "high" for block i (applies to the attacker's blocks only).
+ * policy(i) -> "honest" | "low" | "high" | "shy" for block i (applies to the attacker's blocks
+ * only). "shy" is what ETC's largest producer does: the honest stamp, but one second earlier
+ * whenever that would be a multiple of 9 after the parent.
  * Returns ln(difficulty / model equilibrium) per block, each block's real time, and how many of
  * the attacker's blocks carry a lower difficulty than an honest stamp would have given them
  * (those lose a fork race against a competing block; the others do not).
@@ -45,7 +47,15 @@ function simulate(blocks, p, policy, seed, future = 15, uncleRate = UNCLE_RATE) 
       const maxDelta = Math.max(1, Math.floor(now) + future - parentTs);
       // low:  the largest multiple of 9 it may stamp; if it cannot reach 9, the smallest (1)
       // high: 8, or as near to 8 as it may
-      const delta = mode === "low" ? (maxDelta >= 9 ? maxDelta - (maxDelta % 9) : 1) : Math.min(8, maxDelta);
+      const honest = honestTs - parentTs;
+      const delta =
+        mode === "low"
+          ? maxDelta >= 9
+            ? maxDelta - (maxDelta % 9)
+            : 1
+          : mode === "high"
+            ? Math.min(8, maxDelta)
+            : honest - (honest % 9 === 0 ? 1 : 0);
       ts = parentTs + delta;
       if (Math.floor(delta / 9) > Math.floor((honestTs - parentTs) / 9)) lighter++;
     }
@@ -141,10 +151,36 @@ function path(p, future) {
   );
 }
 
+// What ETC's largest producer does today, at the shares of blocks it has had, and where the index
+// would go if it stopped or turned to stamping "low".
+function asFound() {
+  const N = 3_000_000;
+  const from = 100_000;
+  const settle = (p, mode, future) => {
+    const r = simulate(N, p, () => mode, 5, future);
+    return { x: mean(r.x, from, N), blockTime: (r.time[N] - r.time[from]) / (N - from) };
+  };
+  const honest = settle(0, "honest", 0);
+  console.log("\n3. A producer that never stamps a multiple of 9 (stamps a second early instead)");
+  console.log(`   everyone honest: block time ${honest.blockTime.toFixed(2)} s`);
+  console.log(
+    "   share p   difficulty held up by   block time   index if it stops   index if it turns to low (future = 0)",
+  );
+  for (const p of [0.43, 0.5, 0.55, 0.65]) {
+    const shy = settle(p, "shy", 0);
+    const low = settle(p, "low", 0);
+    const up = pct(Math.expm1(shy.x - honest.x), 1);
+    console.log(
+      `   ${pct(p, 0).padStart(5)}     ${up.padStart(8)}               ${shy.blockTime.toFixed(2)} s      +${up.padStart(4)}               +${pct(Math.expm1(shy.x - low.x), 1)}`,
+    );
+  }
+}
+
 if (require.main === module) {
   equilibria();
   path(0.3, 0);
   path(0.1, 0);
   path(0.3, 15);
+  asFound();
 }
 module.exports = { simulate };

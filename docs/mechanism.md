@@ -6,8 +6,9 @@ comments.
 
 Figures marked "model" come from `scripts/research/assumptions.js`, which simulates ETC's
 difficulty rule with random block times. They are not measurements of the chain. Figures marked
-"headers" come from 200,001 ETC block headers, blocks 25,783,750 to 25,983,750, 31 days
-([security.md](security.md#against-the-chain)). Figures marked "replay" come from
+"headers" come from 200,001 ETC block headers, blocks 25,783,750 to 25,983,750, 31 days. Figures
+marked "chain" come from two longer samples, 1.2 million blocks to 28 December 2026 and 1.2
+million to 22 November 2020 ([security.md](security.md#against-the-chain)). Figures marked "replay" come from
 `test/HashPerp.review.test.js`, which runs the contract itself at ETC's parameters.
 
 ## 1. Index
@@ -67,7 +68,8 @@ the block:
 
 - **The hour.** Hashrate on ETC follows the time of day. Over a month, difficulty stood 2.2% above
   its daily mean at 01:00 UTC and 3.4% below it at 18:00 (headers), the same in both halves of the
-  month. That is known a notice ahead and a year ahead. Against v0.3.0 a long that gave every
+  month. The hours change with the season, and there was such a cycle in five of the six months
+  before and in 2020 (chain). That is known a notice ahead. Against v0.3.0 a long that gave every
   notice properly, opened at 01:00 and closed at 18:00 the next day, took 5.1% of its notional in
   41 hours from the positions held through the day (replay).
 - **A pause.** A miner with 30% of hashrate that stops for 300 blocks lifts one block's index by
@@ -225,7 +227,11 @@ over windows of up to 32 blocks difficulty moved as the model says, and over 1,0
 more about twice as far, because real hashrate is not constant. On the mean of a day, after a
 notice of 13,200 blocks, they show nothing to trade on: what could be known when asking, tested
 against the move of the mean after the notice, gave slopes and correlations on both sides of zero
-(headers; one month, so a weak test, and a longer series is being run).
+(headers). Half a year of blocks from 2026 and half a year from 2020 say the same: the last day's
+move, the distance of difficulty from its mean, the hour and the weekend all have slopes whose
+95% intervals include zero, and what is fitted on the first half predicts the second worse than
+its mean does in three cases of four (chain). Each half year holds about 43 independent
+stretches, so a weak signal could still be there.
 
 **Requests.** `requestOpen(isLong, size, margin)` checks the margin against the index of its own
 block (section 5), takes the margin and the price of the request from the caller's balance and
@@ -340,7 +346,8 @@ ends 1.8% ahead. In the second the account beside the two leavers is paid nothin
   of this is a market where nobody at all answers to the bounty, and the bounty is small: at
   the draft's 0.0003 coin it is worth the call up to a gas price of about 2.3 gwei (section 8).
   With nobody collecting, the replay ends as before, 21% of notional to the reader. An attacker
-  cannot keep a collector's transaction out of other producers' blocks, but it can fill those
+  with less than half of all blocks cannot keep a collector's transaction out of other producers'
+  blocks (one with more than half can, and ETC has had one: below), but it can fill those
   blocks above the price a collector bidding up to the bounty will pay: about 40 coin for the
   nine buckets, by arithmetic on the measured gas, which is worth it against a position of
   about 200 coin of notional or more. A counterparty with its own money at stake has reason to
@@ -362,22 +369,31 @@ ends 1.8% ahead. In the second the account beside the two leavers is paid nothin
   can be seen: such a producer's blocks have timestamp differences that are multiples of 9 far
   more often than one in nine.
 
-  One producer on ETC does stamp by a rule, the other way. In 200,000 consecutive ETC blocks
-  (about a month; headers, one sample, so provisional) the largest producer mined 45.6% of
-  blocks and not one of its 91,177 had a timestamp difference that is a multiple of 9, in any
-  week. It has 16.9% at one second under a multiple where every other producer has about 9%: it
-  stamps a second early whenever the clock would give a multiple. The five next producers,
-  52% of blocks between them, are alike and show nothing of the kind. A block stamped that way
-  is heavier than a rival at the same height, which wins ties; it is the practice described for
-  Ethereum's proof of work as "Uncle Maker" (Yaish, Stern and Zohar), and it was there before
-  this contract and without regard to it. Its effect on the index is real and is in the index:
-  difficulty sits about 2% above where it would settle if that producer stamped as the others
-  do (arithmetic on the sample: its blocks average 1.010 nines against 1.06 to 1.13 for the
-  rest, and the mean block time is 13.5 seconds where the others' stamps would give about
-  13.2), and a hash earns that much less. What matters here is that one party can end it.
-  If that producer changed its stamps the index would move about 2% over the following days,
-  and it alone knows when. That is the finding above with a name on the chain and a size.
+  ETC's largest producer does stamp by a rule, the other way. In a million blocks from July to
+  December 2026 not one of its 563,275 blocks (of those within a minute of their parent) had a
+  timestamp difference that is a multiple of 9, in any month. It has 16.7% at one second under a
+  multiple where other producers have about 9%: it stamps a second early whenever the clock would
+  give a multiple. No other producer does it, and none did from June to November 2020 (chain). A block stamped that way is heavier than a rival at the same height, which wins ties;
+  it is the practice described for Ethereum's proof of work as "Uncle Maker" (Yaish, Stern and
+  Zohar), and it was there before this contract and without regard to it.
 
+  Its effect is real and is in the index. The model of the rule, given that habit and the
+  producer's share, has difficulty settle 2.2% higher at 43% of blocks and 3.3% higher at 65%, and
+  blocks come every 13.4 to 13.5 seconds where honest stamps give 13.1
+  (`scripts/research/timestamps.js`, section 3). The chain ran at 13.03 seconds in 2020 and runs at
+  13.53 now. What matters here is that one party can end it, and it alone knows when: the index
+  would rise 2% to 3% over the following days. If it turned to stamping multiples of 9 instead,
+  the rise at 43% of blocks would be 14% without stamping ahead of the clock (model). That is the
+  finding above with a real producer in it, and one with a larger share than the 30% it was
+  written for.
+
+- **A producer with more than half of all blocks.** The same producer mined between 61% and 65% of
+  ETC's blocks in each month from July to October 2026, 50% in November and 44% in December, as
+  counted by the address its blocks pay (chain). A producer with a lasting majority can leave any
+  transaction out of the chain, other producers' blocks included. It could then keep readings,
+  liquidations and executions out for as long as it held the majority, and undo recent blocks. No
+  contract on the chain is safe from that, and paid readings do not help against it. Nothing in
+  the data suggests it was done.
 - **A close is paid at most what its side holds.** A close is binding and carries no minimum. If a
   position on the same side is under water when the close is executed, the pot may be short and the
   close is paid what is there (section 6). Anyone can liquidate the position that is under water
@@ -393,11 +409,11 @@ ends 1.8% ahead. In the second the account beside the two leavers is paid nothin
   notice to leave in. The skew such an event produces moves the mark and the funding rate, and
   funding is capped far below a move of that kind.
 - **Cycles longer than the window.** The mean removes the hour because the window is a day. It
-  does not remove a pattern over a week. In the month of headers the weekly component of
-  difficulty was a fifth the size of the daily one (0.34% against 1.8%, as fitted amplitudes),
-  and the evening fall in hashrate was about twice as deep on weekdays as at weekends; a mean of
-  a day passes most of a weekly cycle through. Nothing was found to trade on (above), on a month
-  of data. A window off a day by 5% brings back 0.3% of the daily trade (model), so the window
+  does not remove a pattern over a week: a mean of a day passes most of one through. How large it
+  is depends on the year. The mean itself carried a weekly swing of 0.15% in the second half of
+  2026, and 2.5% in the second half of 2020, when hashrate ran about 5% higher at weekends (chain,
+  fitted amplitudes; they depend on how the trend is taken out). Nothing was found to trade on
+  after the notice in either (above). A window off a day by 5% brings back 0.3% of the daily trade (model), so the window
   has to be set from the chain's real block time: `scripts/deploy/create2-deploy.js` prints it in
   hours before sending anything.
 - **Spam in the queue.** Requests ahead of yours have to be executed before yours can be. Each one
@@ -687,9 +703,12 @@ windowReadings)` besides its margin, when the pot is empty: 0.0019 coin on Mordo
 is 45 readings, and 0.0314 coin on ETC, where it is 98. With the pot full it costs the
 execution bounty.
 
-**`readingBlocks`, `windowReadings`.** Together the window: 200 × 32 = 6,400 blocks, 24 hours at
-the 13.5 seconds ETC averaged over the month of headers. The window has to be a day, because the
-cycle it is there to remove is a day long; 5% off and 0.3% of the timed trade is back (model).
+**`readingBlocks`, `windowReadings`.** Together the window: 200 × 32 = 6,400 blocks, 24.05 hours
+at the 13.53 seconds ETC averaged from July to December 2026, with no month outside 13.49 to
+13.56. The window has to be a day, because the cycle it is there to remove is a day long; 5% off
+and 0.3% of the timed trade is back (model). On the chain the mean of 32 readings carries a daily swing of 0.02%, and a mean of 30 or 34 one of 0.3%. Block time is not fixed for good: at 2020's 13.03
+seconds 33 readings would have been the day, and the largest producer dropping its stamping
+habit (section 4) would take the chain more than half of the way back there.
 A reading every 100 blocks keeps the mean within 0.03% of the mean over every block and one every
 270 within 0.09% (model, standard deviations), and 32 readings bound the work of the first call after a silence: it looks at one
 stored reading for every bucket missed, which with the payment costs 117,000 gas after 31 of
@@ -720,10 +739,17 @@ coin.
 gas prices the chain sees, or the pot is full and nobody comes. A call that only takes a
 reading and is paid for it uses between 109,000 and 131,000 gas, the most when the caller has no margin balance yet (`test/HashPerp.gas.test.js`), so 0.0003 coin is
 worth collecting up to a gas price of about 2.3 gwei. Above that the bounty goes
-uncollected until gas falls, and the index has the six hours `minReadings` allows. The draft
-figure is thin on purpose and is the one to settle before ETC: the execution bounty is sized
-for 40 gwei, and a reading bounty sized the same way would be about 0.005 coin, half a coin
-for a full pot. What a larger bounty costs is 32 of them a day between all requests, and a
+uncollected until gas falls, and the index has the six hours `minReadings` allows. What ETC asks
+is about 1 gwei: in the last quarter of 2026 the cheapest transaction in a block paid a median of
+1.0 to 1.15 gwei. From July to September the median was 10, but a transaction at 1.5 gwei or less
+was in at least one non-empty block in twenty, and 65% to 77% of all blocks are empty, so space is
+not scarce. The longest stretch in which no block
+carried a transaction at 3 gwei or less was 184 non-empty blocks, or about 790 blocks at that
+month's share of empty ones: four buckets, and the index can lose eight (chain). A cheap
+transaction can be the producer's own, so for a keeper the stretch may have been longer. The
+draft falls just short of 3 gwei: 0.0004 coin covers it for any caller and still fits a
+`minNotional` of 0.5 coin. The execution bounty is sized for 40 gwei, and a
+reading bounty sized the same way would be about 0.005 coin, half a coin for a full pot. What a larger bounty costs is 32 of them a day between all requests, and a
 first request after a quiet stretch that pays for 98. That request is why the deployment
 script refuses a `REQUEST_PRICE` above a tenth of `minNotional`: a position can pay it twice.
 ETC's `minNotional` is 0.5 coin for that reason, and a bounty of 0.001 coin would make it one
@@ -737,7 +763,14 @@ above one coin.
 **`closeoutMarginRatio`.** The line below which a position leaves without notice has to be out of
 reach of a trend that is already public. From its maintenance line to 25% of notional a short
 needs the index to rise by 44%, inside the one notice a liquidator has started. On the rule's
-expected path that takes hashrate falling by about half. The deployment script refuses a close-out margin above half of
+expected path that takes hashrate falling by about half. From July to December 2026 the index
+never rose by more than 14% over a notice. In 2020 it did reach the line: between 30 August and 1
+September the mean of a day fell so far that the index rose by 87% in one notice, and rises of
+more than 75% were one window in two hundred of that half year (chain). A short opened at the
+minimum just before the worst of those ends at 33% of its notional and is not removed; one already
+at its maintenance line is removed at once on the way, and if nobody removes it, it ends owing its
+side 1%. The lines hold for a market like 2026's. In one like 2020's, close-out does the work and
+the notice does not. The deployment script refuses a close-out margin above half of
 maintenance or below twice the penalty.
 
 **`maxOpenInterest`.** This is what one side can lose to whoever can move the index, and it is
