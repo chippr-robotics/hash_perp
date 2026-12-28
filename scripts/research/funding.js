@@ -8,33 +8,14 @@
 // as 1 / hashrate of the day, because the contract settles at a constant block reward. Positions
 // are fully matched, are not liquidated and pay nothing for their requests.
 "use strict";
-const fs = require("node:fs");
 const { mulberry32 } = require("../../test/etc-difficulty");
+const { load, mean, median, sorted, pct, merged } = require("./history");
 const draft = require("../deploy/params/etc.json");
 
 const ratio = (name) => Number(draft[name]) / 1e18;
 const MARGIN = ratio("initialMarginRatio");
 const SLOPE = ratio("premiumScale") * ratio("fundingK");
 const CAP = ratio("fundingCap");
-const pct = (x, d = 1) => `${(x * 100).toFixed(d)}%`;
-const mean = (a) => a.reduce((s, x) => s + x, 0) / a.length;
-const sorted = (a) => [...a].sort((x, y) => x - y);
-const median = (a) => {
-  const s = sorted(a);
-  const m = s.length >> 1;
-  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
-};
-
-function load(path) {
-  const [head, ...lines] = fs.readFileSync(path, "utf8").trim().split("\n");
-  const names = head.split(",");
-  const [t, p, h] = ["time", "PriceUSD", "HashRate"].map((n) => names.indexOf(n));
-  return lines
-    .map((l) => l.split(","))
-    .filter((c) => c[p] && c[h])
-    .map((c) => ({ day: c[t].slice(0, 10), price: Number(c[p]), hash: Number(c[h]) }));
-}
-
 /** Funding rate a day when shorts are `r` times longs, and the ratio at which it is `f`. */
 const rateAt = (r) => Math.min((SLOPE * (r - 1)) / (r + 1), CAP);
 const ratioAt = (f) => (f <= 0 ? 1 : f > CAP ? Infinity : (1 + f / SLOPE) / (1 - f / SLOPE));
@@ -63,10 +44,6 @@ function hedge() {
     console.log(`   ${name.padEnd(28)}${Math.sqrt(mean(a.map((x) => (x - m) ** 2))).toFixed(2)}`);
   }
 }
-
-const MERGE = ["2022-07-01", "2023-01-01"];
-/** Whether the span from day `a` to day `b` touches the half year of Ethereum's Merge. */
-const merged = (a, b) => a < MERGE[1] && b >= MERGE[0];
 
 // 2. Does hashrate follow price?
 function follow(rows) {
@@ -177,13 +154,7 @@ function funding(rows) {
   console.log(`   break-even by year, more shorts than longs: ${years.join(", ")}`);
 }
 
-const file = process.argv[2];
-if (!file) {
-  console.error("usage: node scripts/research/funding.js etc.csv");
-  process.exit(1);
-}
-const rows = load(file);
-console.log(`${rows.length} days, ${rows[0].day} to ${rows[rows.length - 1].day}\n`);
+const rows = load(process.argv[2]);
 hedge();
 follow(rows);
 funding(rows);

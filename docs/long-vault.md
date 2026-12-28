@@ -215,10 +215,11 @@ nothing holds a premium down.
 - **A vault on the short side.** It needs margin when the index jumps and competes with miners for
   the same longs.
 - **Shares priced at the block that asks.** Section 4.
-- **Dated pairs.** Lock coin, mint a long and a short token, and split the coin at expiry by the
-  average index within a range. No margin calls, no funding and no notice for whole pairs. It suits
-  a small miner better than locking 78.75 coin, needs its own counterparty, and adds no depth to the
-  perp. A separate product.
+- **Dated pairs.** Lock coin, issue two tokens, and split the coin at the end of a month by its mean
+  hashprice. No margin calls and no funding. It suits a small miner better than locking 78.75 coin,
+  needs its own counterparty, and adds no depth to the perp. Proposed in
+  [dated-pairs.md](dated-pairs.md), and to be tried before this vault: it asks less of a miner, and
+  whether miners will pay for cover is the question both depend on.
 
 ## 7. Next
 
