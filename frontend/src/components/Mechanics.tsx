@@ -242,8 +242,14 @@ this block = difficulty ${difficulty !== undefined ? `${difficulty.toLocaleStrin
             difficulty settles for the same hashrate: on a model of the rule, 7% to 13% of the index with 30% of the blocks, and
             the producer mines more blocks while it does. A position requested a notice before the change is paid by the side
             facing it: 6% to 8% of its notional in a replay. This is a property of ETC's difficulty rule. The contract does not
-            prevent it, and what a side can lose to it is bounded only by the open interest limit. Whether any producer on ETC
-            stamps this way has been asked of the chain's headers; the answer is not in.
+            prevent it, and what a side can lose to it is bounded only by the open interest limit. ETC's
+            largest producer already stamps by a rule, the other way: none of its blocks from July to December 2026 is a multiple of
+            9 seconds after its parent. That holds difficulty 2% to 3% up, and the index would rise by as much if it stopped.
+          </li>
+          <li data-testid="majority-limit">
+            <span className="text-fg">A producer with most of the blocks can keep transactions out.</span> The same producer mined
+            more than 60% of ETC's blocks in each month from July to October 2026, and 44% in December. While a majority lasts it
+            can stop readings, liquidations and executions. No contract on the chain can prevent that.
           </li>
           <li>
             <span className="text-fg">The index trails.</span> A change in hashrate is in the index in full only when every reading
@@ -668,8 +674,10 @@ ratio    = equity / notional`}</pre>
           <li>
             <span className="text-fg">Predictable moves.</span> The window and the notice are what stop a trade on a move that is
             already under way, or on the time of day. A move that lasts longer than the notice is still partly visible when a
-            request is made. The figures above come from replays on one month of ETC headers and on a model of the difficulty rule;
-            one month is one sample.
+            request is made. The figures above come from replays on one month of ETC headers and on a model of the difficulty rule.
+            Half a year of blocks from 2026 and half a year from 2020 showed nothing that predicts the index after the notice. In
+            2020 the index moved about four times as much as in 2026, enough to take a position from its maintenance line past
+            its close-out line within one notice.
           </li>
           <li>
             <span className="text-fg">Late execution.</span> A request is executed when somebody sends a transaction after it is

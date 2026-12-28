@@ -52,11 +52,14 @@ This suits a miner who plans by the month. It does not suit someone who wants to
 ## Margin
 
 A position locks margin of 150 percent of its notional value at the time of the request. The
-figure is above 100 percent because a short has no ceiling on its loss. The index can double.
+figure is above 100 percent because a short has no ceiling on its loss. The index can double. In
+the second half of 2026 it never rose more than 14 percent in two days. At the end of August 2020 it would
+have risen 87 percent in two days.
 
 A position whose equity falls below 85 percent of its notional can be given notice by anyone. It
 then pays a penalty of 5 percent and closes two days later like any other position. It is removed
-at once only below 25 percent. A position owner who is watching can add margin at any time.
+at once only below 25 percent. In a move like that of August 2020 a short that was already near 85
+percent would have been removed at once. A position owner who is watching can add margin at any time.
 
 ## Who is on the other side
 
@@ -90,6 +93,11 @@ model puts the effect at 7 to 13 percent of the index for a producer with 30 per
 miner who is hedged is made whole by its own machines. A trader without hashrate behind the
 position is not. The contract limits the open interest on each side, and that limit is the most a
 side can lose this way.
+
+The largest block producer on Ethereum Classic already stamps its blocks by a rule. If it stopped,
+the index would rise by 2 to 3 percent, and only that producer would know when. It also mined more
+than half of all blocks for several months of 2026. A producer with that share can delay any
+transaction on the chain, including yours.
 
 A side shares its own losses. If a position on your side is liquidated late and ends below zero,
 the shortfall is spread across the positions that remain on that side.

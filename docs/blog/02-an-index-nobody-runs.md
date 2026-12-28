@@ -1,7 +1,7 @@
 # An index nobody runs: how Hash Perp works underneath
 
 _Draft for review. For keepers, protocol developers and readers who care about mechanism design.
-Chain figures come from one month of Ethereum Classic headers and are provisional._
+Chain figures come from Ethereum Classic blocks of the second half of 2026 unless a year is given._
 
 Hash Perp is a perpetual contract on hashprice with no owner, no oracle and no upgrade path. Every
 parameter is fixed at deployment. This post explains the three decisions that make that possible
@@ -15,8 +15,7 @@ inputs directly. The reward follows from the block height. The difficulty is an 
 
 The first versions used the difficulty of a single block. A month of headers showed why that
 fails. Difficulty on Ethereum Classic follows the hour of the day. It runs about 2 percent above
-its mean near 01:00 UTC and about 3 percent below near 18:00 UTC, and the dip is twice as deep on
-weekdays. A position opened and closed at the right hours was paid 5.6 percent for knowing the
+its mean near 01:00 UTC and about 3 percent below near 18:00 UTC. A position opened and closed at the right hours was paid 5.6 percent for knowing the
 clock.
 
 The index is now the mean of a day of readings. Blocks are cut into buckets of 200. The first
@@ -78,8 +77,9 @@ market has that reason.
 
 The bounty has a limit. It is a fixed amount of coin and the call costs gas. On the draft
 parameters the bounty covers the call up to a gas price of about 2.3 gwei. Above that price
-a keeper reads at a loss or waits. The size of the bounty is the parameter I expect to change
-before a deployment with real funds.
+a keeper reads at a loss or waits. In the last months of 2026 blocks took transactions at about 1
+gwei. The size of the bounty is the parameter I expect to change before a deployment with real
+funds.
 
 ## What a keeper does
 
@@ -108,8 +108,16 @@ move costs it nothing.
 
 A position requested two days before the producer changes its stamps is paid for the move. No
 contract can see this, because the blocks really do arrive faster and a hash really does earn
-more. The limit on open interest is the most a side can lose to it. We have asked the chain's
-headers whether any producer stamps this way.
+more. The limit on open interest is the most a side can lose to it.
+
+We looked at a million blocks to see whether any producer stamps by a rule. The largest one does,
+in the opposite direction. None of its blocks lands on a multiple of 9 seconds after its parent.
+This holds difficulty 2 to 3 percent higher than it would be. It began before this contract
+existed. That producer can stop on any day, and nobody else will know the day in advance.
+
+The same producer mined more than 60 percent of blocks in each month from July to October. It
+mined 44 percent in December. A producer with a lasting majority can keep any transaction off the
+chain. No contract can defend against that.
 
 A pause is the other way to move the index, and it has a price. It pays only above a notional of
 about 6,400 block rewards multiplied by the gap between the miner's margin and its share of the

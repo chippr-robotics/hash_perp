@@ -172,6 +172,7 @@ replay the two findings of the review of v0.4.0 that are open.
 
 The same statistics were taken from 200,001 consecutive headers of each chain, about 31 days,
 ending 23 December 2026 (ETC blocks 25,783,750 to 25,983,750; Mordor 17,452,265 to 17,652,265).
+[Longer samples](#half-a-year-of-2026-and-of-2020) follow, and correct two readings of this one.
 
 **ETC: the rule is modelled correctly, and hashrate moves more than the model's noise.** The
 equilibrium block time is 13.5 s (model 13.45 s). Difficulty never moved by less than −44/2048
@@ -218,13 +219,9 @@ of hashrate. Hashrate implied by block times, by UTC hour, is flat near its mean
 day, drops to about 0.92 of it for three hours, 16:00 to 18:00, is back above the mean at 19:00
 and runs 4% to 6% above it from 20:00 to 01:00. That is about 8% of the network switching off
 for three hours and on again, at the same hours in both halves of the month, and about twice as
-deep on weekdays as at weekends (−4.1% against −1.8% in difficulty at 18:00; the weekend figure
-is from eight days and is loose). A fitted sinusoid is largest at a period of 24 to 24.5 hours
-(amplitude 1.8% of difficulty), with 1.1% at 12 hours and 0.34% at a week. A block of hours
-switched off on working days is the shape of a peak tariff or a demand-response contract more
-than of solar generation, which would give a smooth hump in daylight and would be weakest in
-December; one month cannot tell them apart, and the same statistics over a million headers have
-been asked for to see whether the hours move with the season and with daylight saving.
+deep on weekdays as at weekends in that month, which the longer sample below does not bear out. A
+fitted sinusoid is largest at a period of 24 to 24.5 hours (amplitude 1.8% of difficulty), with
+1.1% at 12 hours and 0.34% at a week.
 
 **What answers it.** The index of v0.4.0 is the mean of `1 / difficulty` over a day of readings.
 `scripts/research/assumptions.js`, section 6, gives hashrate a daily cycle sized to the chain's
@@ -255,6 +252,41 @@ Every line a position has can be crossed there in minutes by whoever controls su
 market on Mordor tests that the contract works. It says nothing about prices or about anyone's
 safety.
 
+### Half a year of 2026 and of 2020
+
+The month above was one sample. The same questions were put to two longer ones, read from public
+BigQuery copies of the chain with the queries in `scripts/research/bigquery`: the 1.2 million
+blocks ending at 26,015,910 on 28 December 2026, and the 1.2 million ending at 11,661,234 on 22
+November 2020. Producers and gas prices are from the last million of each. Every one of the
+999,999 difficulties checked in each sample is what ETC's rule gives from the parent block, with
+no gap and no duplicate, and all 4,999 buckets of 200 blocks also held from a node's headers
+match the 2026 copy.
+
+|                                             | July to December 2026 | June to November 2020 |
+| ------------------------------------------- | --------------------- | --------------------- |
+| Block time                                  | 13.53 s               | 13.03 s               |
+| Largest rise of the index over a notice     | +14%                  | +87%                  |
+| Largest fall of the index over a notice     | −14%                  | −34%                  |
+| Standard deviation of its log over a notice | 3.8%                  | 14.0%                 |
+| Weekly swing left in the mean of a day      | 0.15%                 | 2.5%                  |
+| Largest producer, share of blocks by month  | 44% to 65%            | 21% to 40%            |
+| Its blocks at a multiple of 9 seconds       | none                  | 7.9%                  |
+
+- **The margin lines were sized on a calm half year.** 2020's moves were about four times as
+  large. What that does to a position is in [mechanism.md](mechanism.md) section 8.
+- **Nothing known when a request is made predicts the index after its notice,** in either sample.
+- **The hours of the daily cycle move.** The dip at 16:00 to 18:00 UTC belongs to November and
+  December. From August to October hashrate was low from about 04:00 to 18:00 and jumped at 19:00
+  to 20:00; July had almost no dip. In 2020 the low was at 13:00 to 16:00 from September on. A
+  mean over the whole day does not need to know the hours.
+- **Weekdays and weekends were alike in 2026.** The month's finding that the dip was twice as deep
+  on weekdays does not hold over the half year. In 2020 hashrate was about 5% higher at weekends.
+- **The cause is not settled.** No weekday pattern speaks against a working-day tariff, and there
+  is no clean one-hour shift when clocks change. But the largest producers changed places in the
+  same weeks, so season, clock and producer cannot be told apart.
+- **One producer stamps by a rule and had a majority of blocks from July to October 2026.** See the
+  trust assumptions below.
+
 ## Trust assumptions
 
 - **The difficulty opcode reports proof-of-work difficulty.** True on ETC and Mordor. The
@@ -268,12 +300,12 @@ safety.
     active for the move. In the replay it takes 6.4% of its notional starting and 7.8% stopping,
     from the side it faces (review of v0.4.0, H-1). Hedgers who mine are made whole by their own
     blocks; whoever holds a position without hashrate behind it is not. It shows in the headers
-    as timestamp differences that are multiples of 9 too often, by producer. On ETC the headers
-    show the reverse already in use: in a month's sample the largest producer, with 45.6% of
-    blocks, never has a difference that is a multiple of 9 (0 of 91,177) and has 16.9% one
-    second under, against about 9% for everyone else. That holds difficulty about 2% above
-    where it would settle, and it is that producer's to stop: an index move of about 2% that
-    one party can time ([mechanism.md](mechanism.md), section 4; provisional, one sample).
+    as timestamp differences that are multiples of 9 too often, by producer. ETC's largest
+    producer does the reverse: from July to December 2026 none of its 563,275 blocks (within a
+    minute of their parent) was at a multiple of 9, and 16.7% were one second under, against
+    about 9% for others. That holds difficulty 2% to 3% above where it would settle, and it is
+    that producer's to stop. If it stamped multiples of 9 instead, the index would rise 14% at
+    its share in December (model; [mechanism.md](mechanism.md), section 4).
   - _A pause._ 30% of the network stopped for 300 blocks lifts the mean 2.0% (one block's
     difficulty, which v0.3.0 used, 8.2%). It costs the margin on the revenue not mined, less the
     miner's share of the blocks made up afterwards: it pays above about
@@ -285,6 +317,12 @@ safety.
     A block producer also orders the transactions in its block, and its stamp on a block that is
     read moves that reading by at most 2/2048, 0.003% of the index. With thin network hashrate
     (Mordor) all of this is cheap; do not read anything into testnet prices.
+- **No producer uses a majority of blocks against the contract.** One producer had 61% to 65% of
+  ETC's blocks in each month from July to October 2026, 50% in November and 44% in December, by
+  the address its blocks pay. A lasting majority can keep any transaction off the chain and undo
+  recent blocks, so it could stop readings, liquidations and executions while it lasted. That is a
+  risk of holding anything on the chain. It is listed here because the notice and the paid
+  readings both assume that somebody else's transaction gets in.
 - **Someone answers to a bounty.** The index is the mean of the readings that were taken, and
   the first call in a bucket is paid `readingBounty` for taking one, out of a pot that requests
   keep topped up. While any request is waiting out its notice every reading is paid in full, so
@@ -387,8 +425,8 @@ safety.
 - **Views do not execute the queue.** While `dueRequests()` is not zero, `getMarket`,
   `getFundingRate` and `previewPosition` describe the market before those requests are executed.
 - **Cycles longer than a day are not averaged out.** The window removes the hour of the day. A
-  weekly pattern passes through it: in the month of headers the weekly component of difficulty
-  was a fifth of the daily one, and no trade on it was found after the notice. One month.
+  weekly pattern passes through it: 0.15% of the index in the second half of 2026 and 2.5% in the
+  second half of 2020. No trade on it was found after the notice in either.
 - **Events public more than a notice ahead** are not in the index until they happen. Positions
   requested before such an event are paid by whoever is still on the other side.
 - **A quiet market settles late.** Profit, loss and funding move when the contract is touched.
@@ -459,14 +497,14 @@ are not evidence that the mechanism is safe to put money behind, and they do not
 someone who did not write it. Before a deployment that holds funds of value:
 
 1. **An independent audit.** Everything here was written and checked by the same author.
-2. **A longer sample of the chain.** A month of headers confirms the model of the rule and shows
-   the daily cycle that the index now averages out. It is one month: whether the hours of the
-   cycle move with the season, how large the weekly pattern is, and whether anything predicts the
-   index after a notice of two days all need the longer series that has been asked for.
+2. **Margins set for the chain at its worst.** Two half years have been measured, and 2020's moves
+   were about four times 2026's. The margin lines hold in the calmer one. The rest of the chain's
+   history should be measured before they are fixed, because a deployment cannot change them.
 3. **A capped launch.** The contract has no owner and no pause. `maxOpenInterest` bounds each
    side's open interest for the life of a deployment, and is the whole of what a side can lose to
    a producer that moves difficulty (trust assumptions). The draft value for ETC is a placeholder
-   to be set against that, and against how producers on ETC are found to stamp their blocks. Raising it is a new
+   to be set against that: ETC's largest producer already stamps by a rule and has had more than
+   the 30% of blocks the finding was sized on. Raising it is a new
    deployment at a new address.
 4. **A keeper, and more than one.** Someone must call in every bucket of the index's window,
    early in it, so that the index has its readings and nobody chooses them or stops them: 32
