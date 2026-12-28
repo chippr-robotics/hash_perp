@@ -16,5 +16,5 @@
   "minNotional": "500000000000000000",
   "maxOpenInterest": "10000000000000000000000",
   "executionBounty": "2000000000000000",
-  "readingBounty": "300000000000000"
+  "readingBounty": "400000000000000"
 }

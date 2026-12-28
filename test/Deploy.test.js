@@ -44,9 +44,9 @@ describe("CREATE2 deployment", function () {
       expect(await perp.EXECUTION_BOUNTY()).to.equal(name === "mordor" ? 10n ** 15n : 2n * 10n ** 15n);
       // A reading is paid for, and a request pays for those of its notice and of one window:
       // 98 buckets on ETC, 45 on Mordor.
-      expect(await perp.READING_BOUNTY()).to.equal(name === "mordor" ? 2n * 10n ** 13n : 3n * 10n ** 14n);
+      expect(await perp.READING_BOUNTY()).to.equal(name === "mordor" ? 2n * 10n ** 13n : 4n * 10n ** 14n);
       expect(await perp.REQUEST_PRICE()).to.equal(
-        name === "mordor" ? 10n ** 15n + 45n * 2n * 10n ** 13n : 2n * 10n ** 15n + 98n * 3n * 10n ** 14n,
+        name === "mordor" ? 10n ** 15n + 45n * 2n * 10n ** 13n : 2n * 10n ** 15n + 98n * 4n * 10n ** 14n,
       );
       expect(await perp.REQUEST_PRICE()).to.equal(requestPrice(params));
     });

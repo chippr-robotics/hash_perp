@@ -66,16 +66,14 @@ This suits a miner who plans by the month. It does not suit someone who wants to
 
 A position locks margin of 150 percent of its notional value at the time of the request. The
 figure is above 100 percent because a short has no ceiling on its loss. The index can double. In
-the second half of 2026 it never rose more than 14 percent in two days. At the end of August 2020 it would
-have risen 87 percent in two days.
+the second half of 2026 it never rose more than 14 percent in two days. That was a calm period.
 
 The margin follows the notional, so it grows with the days covered. The short in the example above
 locks 78.75 coin, which is more than 22 days of what the whole farm earns.
 
 A position whose equity falls below 85 percent of its notional can be given notice by anyone. It
 then pays a penalty of 5 percent and closes two days later like any other position. It is removed
-at once only below 25 percent. In a move like that of August 2020 a short that was already near 85
-percent would have been removed at once. A position owner who is watching can add margin at any time.
+at once only below 25 percent. A position owner who is watching can add margin at any time.
 
 ## Who is on the other side
 
@@ -91,7 +89,7 @@ at 1 percent a day. Funding is how the contract pays a scarce counterparty to ar
 
 ## What it costs
 
-The contract charges no trading fee and keeps nothing. A request costs between 0.002 and 0.0314
+The contract charges no trading fee and keeps nothing. A request costs between 0.002 and 0.0412
 coin on the draft parameters. The 0.002 pays whoever executes the request when it falls due. The
 rest tops up a pot that pays whoever takes the index's readings. A request made soon after
 another finds the pot full and pays 0.002. The first request after three quiet days pays the
