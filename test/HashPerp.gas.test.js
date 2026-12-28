@@ -272,7 +272,7 @@ describe("HashPerp gas", function () {
 
   describe("readings", function () {
     const latest = async () => BigInt(await ethers.provider.getBlockNumber());
-    const READING = 3n * 10n ** 14n;
+    const READING = 4n * 10n ** 14n;
     /** A poke in the first block of the bucket `ahead` buckets after the current one. */
     async function pokeAhead(perp, blocks, ahead, caller) {
       const target = ((await latest()) / blocks + BigInt(ahead)) * blocks;

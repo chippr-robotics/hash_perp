@@ -923,7 +923,7 @@ describe("HashPerp: readings are paid for", function () {
     it("pays no more into the pot than readers are paid, however many ask: ten requests in four days", async function () {
       this.timeout(300_000);
       const eb = 2n * 10n ** 15n;
-      const rb = 3n * 10n ** 14n;
+      const rb = 4n * 10n ** 14n;
       const { perp, alice, reader, p } = await market({ ...ETC, executionBounty: eb, readingBounty: rb });
       const full = requestPrice(p) - eb;
       expect(full).to.equal(98n * rb);

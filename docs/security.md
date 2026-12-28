@@ -74,26 +74,27 @@ fuzzing handler, each from the rule as written and not from the model).
 
 ### Fuzzing
 
-`contracts/fuzz/HashPerpFuzz.sol` gives Medusa fifteen handlers (deposit, withdraw, fund the readings pot, request,
-request a close, execute the oldest request, add and remove margin, liquidate a position picked at
-random with the queue emptied first and behind it, liquidate the first position a keeper would be
-paid for, move difficulty by a large step and by a small one, poke) across four accounts, with
-assertions on what each call must do, including that nothing is executed or liquidated while
-there is no index and that the first call in a bucket, whatever it is, is paid for the reading,
-and nine properties checked after every call: the solvency identity, the readings pot holding a
-bounty for every unread bucket up to the one the newest request falls due in,
-conservation across accrual, the sum of balances, pots covering their positions and waiting
-positions worth exactly their margin, the queue in order with one opening request for each waiting
-position, `poke` never reverting with the whole queue executed, the bounds on funding and mark,
-and the window's count and sum equal to what its stored readings add up to. After a liquidation
-that gave notice the handler requires the position to be where it was, exposed as it was, worth
-what it was less the bounty and the price of its request, and due to close a notice later. A run
-with a counter on each path confirmed that the campaign reaches activation, a request to close, a
-liquidation that gives notice, one whose bounty is less than the penalty, a removal below
-close-out, the removal of a position that was already closing, a bounty topped up from the pot
-and more than two requests due at once. The first such run of this version showed that it did not
-reach a notice at all: difficulty moved only in large steps and positions jumped over the band
-between maintenance and close-out. The small step and the keeper's handler were added for that.
+`contracts/fuzz/HashPerpFuzz.sol` gives Medusa fifteen handlers (deposit, withdraw, fund the
+readings pot, request, request a close, execute the oldest request, add and remove margin,
+liquidate a position picked at random with the queue emptied first and behind it, liquidate the
+first position a keeper would be paid for, move difficulty by a large step and by a small one,
+poke) across four accounts, with assertions on what each call must do, including that nothing is
+executed or liquidated while there is no index and that the first call in a bucket, whatever it
+is, is paid for the reading, and nine properties checked after every call: the solvency
+identity, the readings pot holding a bounty for every unread bucket up to the one the newest
+request falls due in, conservation across accrual, the sum of balances, pots covering their
+positions and waiting positions worth exactly their margin, the queue in order with one opening
+request for each waiting position, `poke` never reverting with the whole queue executed, the
+bounds on funding and mark, and the window's count and sum equal to what its stored readings add
+up to. After a liquidation that gave notice the handler requires the position to be where it
+was, exposed as it was, worth what it was less the bounty and the price of its request, and due
+to close a notice later. A run with a counter on each path confirmed that the campaign reaches
+activation, a request to close, a liquidation that gives notice, one whose bounty is less than
+the penalty, a removal below close-out, the removal of a position that was already closing, a
+bounty topped up from the pot and more than two requests due at once. The first such run of this
+version showed that it did not reach a notice at all: difficulty moved only in large steps and
+positions jumped over the band between maintenance and close-out. The small step and the
+keeper's handler were added for that.
 
 ### Mutation testing
 
@@ -273,7 +274,9 @@ match the 2026 copy.
 | Its blocks at a multiple of 9 seconds       | none                  | 7.9%                  |
 
 - **The margin lines were sized on a calm half year.** 2020's moves were about four times as
-  large. What that does to a position is in [mechanism.md](mechanism.md) section 8.
+  large. That was a smaller chain with other miners, before the Merge of September 2022 brought
+  it Ethereum's, so it shows what the rule allows and is a poor guide to what to expect. What
+  that does to a position is in [mechanism.md](mechanism.md) section 8.
 - **Nothing known when a request is made predicts the index after its notice,** in either sample.
 - **The hours of the daily cycle move.** The dip at 16:00 to 18:00 UTC belongs to November and
   December. From August to October hashrate was low from about 04:00 to 18:00 and jumped at 19:00
@@ -326,13 +329,12 @@ match the 2026 copy.
 - **Someone answers to a bounty.** The index is the mean of the readings that were taken, and
   the first call in a bucket is paid `readingBounty` for taking one, out of a pot that requests
   keep topped up. While any request is waiting out its notice every reading is paid in full, so
-  the assumption is that at least one account that does not gain from a gap will make a call
-  for the bounty, at a gas price that leaves the bounty worth it: about 2.3 gwei at the
-  draft's 0.0003 coin. With nobody calling for more than a quarter of the window the market
-  stands still for most of a day; with one party calling alone, that party chooses which block
-  of each bucket is read and which buckets are left out, worth about half a percent of the
-  index, and whether the market stands still, which is worth far more to it when hashrate has
-  just moved (below).
+  the assumption is that at least one account that does not gain from a gap will make a call for
+  the bounty, at a gas price that leaves the bounty worth it: about 3 gwei at the draft's 0.0004
+  coin. With nobody calling for more than a quarter of the window the market stands still for
+  most of a day; with one party calling alone, that party chooses which block of each bucket is
+  read and which buckets are left out, worth about half a percent of the index, and whether the
+  market stands still, which is worth far more to it when hashrate has just moved (below).
 - **A quiet market looks after itself or lapses.** With no request for longer than a notice and
   a window, and on ETC fewer than one every three days over time, the pot runs out and readings
   are a favour. The index can then lapse, and comes back when somebody who wants it, to open a
@@ -369,8 +371,9 @@ match the 2026 copy.
   doubled from the level at which that leg held only its initial margin. If hashrate falls by
   more than about a third within hours, that happens while difficulty is still catching up, and
   the pair is a long for the rest: up to 26% of a leg's notional when hashrate halves and 51%
-  when it falls by 60%, taken from what the longs who were there would have gained and not from anyone's margin
-  (mechanism.md, section 5). Holding the pair costs four bounties and the use of its margin.
+  when it falls by 60%, taken from what the longs who were there would have gained and not from
+  anyone's margin (mechanism.md, section 5). Holding the pair costs four bounties and the use of
+  its margin.
 - **A position left under water is charged to whoever is on its side when it goes,** by size,
   including positions that became active after the loss was made and whose requests were binding
   before it. Once a side's pot is empty nobody is paid to remove its positions, and they stay
@@ -497,9 +500,10 @@ are not evidence that the mechanism is safe to put money behind, and they do not
 someone who did not write it. Before a deployment that holds funds of value:
 
 1. **An independent audit.** Everything here was written and checked by the same author.
-2. **Margins set for the chain at its worst.** Two half years have been measured, and 2020's moves
-   were about four times 2026's. The margin lines hold in the calmer one. The rest of the chain's
-   history should be measured before they are fixed, because a deployment cannot change them.
+2. **Margins checked against every block since the Merge.** The margin lines hold in the second
+   half of 2026. The four years since Ethereum's miners arrived, the arrival included, should be
+   measured before the lines are fixed, because a deployment cannot change them. That is under
+   way. Moves in 2020 were about four times 2026's, on a smaller chain.
 3. **A capped launch.** The contract has no owner and no pause. `maxOpenInterest` bounds each
    side's open interest for the life of a deployment, and is the whole of what a side can lose to
    a producer that moves difficulty (trust assumptions). The draft value for ETC is a placeholder
@@ -518,10 +522,10 @@ someone who did not write it. Before a deployment that holds funds of value:
 
 ## Reviews
 
-Adversarial reviews have been run of every version: one of v0.1.0, three of v0.2.0 as it changed,
-those of v0.3.0 and those of v0.4.0 below, each by a reviewer that had no part in writing the code and each with a
-runnable proof of concept for every finding. All were commissioned by the author with the author's
-tooling. None replaces a third-party audit.
+Adversarial reviews have been run of every version: one of v0.1.0, three of v0.2.0 as it
+changed, those of v0.3.0 and those of v0.4.0 below, each by a reviewer that had no part in
+writing the code and each with a runnable proof of concept for every finding. All were
+commissioned by the author with the author's tooling. None replaces a third-party audit.
 
 None found a defect in arithmetic, accounting, access control or re-entrancy: no way to make the
 contract insolvent, to strand funds or to take principal. Each found weaknesses in the mechanism,
@@ -713,14 +717,14 @@ guarantee held at its tightest shape (a window of one reading, a notice that is 
 of the bucket, a request in a bucket's last block); the liquidation rule was exact one wei
 either side of each line; the pot could not be drained or starved.
 
-| #   | Finding                                                                                                                                                                                                                                                                                                                                                                                                                | Outcome                                                                                                                                                                                                                                                                                                                                  |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| M-1 | The payment works only if someone collects it, and 0.0003 coin is thin: a paid reading costs about 110,000 gas, not the 12,000 the documents gave (which was the increment). With nobody collecting, the sole-reader replay ends as before, +21.24% of notional against +0.98%. One collector ends it. Suspected, by arithmetic: outbidding collectors that bid up to the bounty for nine buckets costs about 40 coin. | Open, and a parameter: the documents now give the whole-call gas and the gas price the draft bounty is worth collecting at, and say what a larger bounty costs ([mechanism.md](mechanism.md) section 8). Letting unread bounties roll over to the next reader was proposed and left out: it pays a lone keeper to stay away (section 7). |
-| M-2 | The change was not carried through: 26 replay tests still sent the execution bounty alone and failed, and the README, dapp and ABI described the old price.                                                                                                                                                                                                                                                            | Fixed. The reviewer worked on a snapshot taken before the tests and the dapp were finished; the suite it found red is the one this pipeline runs.                                                                                                                                                                                        |
-| L-1 | Every request added 98 bounties to the pot whatever it held, and the pot pays 32 a day: ten requests left thirty days of readings in it, and an active market's pot grew without limit.                                                                                                                                                                                                                                | Fixed: a request tops the pot up to 98 bounties and pays the difference, so requests pay between them what readers were paid.                                                                                                                                                                                                            |
-| L-2 | With the price of a request in the close-out rule, a position at the 0.5-coin floor that is not closing is removed at once at 27.5% of notional, not 25.2%; a notice at the floor costs 11.3% of notional.                                                                                                                                                                                                             | Documented in section 5. It is a property of small positions: the request a notice queues has to be paid for by the position.                                                                                                                                                                                                            |
-| L-3 | With the index lapsed, the account that wants it back cannot pay for its readings: `requestOpen` reverts without an index, and it made 24 unpaid calls over 17 hours.                                                                                                                                                                                                                                                  | Fixed: `fundReadings()` lets anyone add to the pot.                                                                                                                                                                                                                                                                                      |
-| I   | The liquidation rule's use of the full price, and who is credited for a reading, were pinned only by the model and the fuzz harness; part payment of a reading was unreachable; one imported test depended on the order tests ran in.                                                                                                                                                                                  | Fixed: unit tests pin both, `fundReadings` makes part payment reachable and it is tested, and the test no longer depends on the block height it starts at.                                                                                                                                                                               |
+| #   | Finding                                                                                                                                                                                                                                                                                                                                                                                                                | Outcome                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| M-1 | The payment works only if someone collects it, and 0.0003 coin is thin: a paid reading costs about 110,000 gas, not the 12,000 the documents gave (which was the increment). With nobody collecting, the sole-reader replay ends as before, +21.24% of notional against +0.98%. One collector ends it. Suspected, by arithmetic: outbidding collectors that bid up to the bounty for nine buckets costs about 40 coin. | Open, and a parameter: the documents now give the whole-call gas and the gas price the draft bounty is worth collecting at, and say what a larger bounty costs ([mechanism.md](mechanism.md) section 8). The draft is 0.0004 coin since gas prices on ETC were measured. Letting unread bounties roll over to the next reader was proposed and left out: it pays a lone keeper to stay away (section 7). |
+| M-2 | The change was not carried through: 26 replay tests still sent the execution bounty alone and failed, and the README, dapp and ABI described the old price.                                                                                                                                                                                                                                                            | Fixed. The reviewer worked on a snapshot taken before the tests and the dapp were finished; the suite it found red is the one this pipeline runs.                                                                                                                                                                                                                                                        |
+| L-1 | Every request added 98 bounties to the pot whatever it held, and the pot pays 32 a day: ten requests left thirty days of readings in it, and an active market's pot grew without limit.                                                                                                                                                                                                                                | Fixed: a request tops the pot up to 98 bounties and pays the difference, so requests pay between them what readers were paid.                                                                                                                                                                                                                                                                            |
+| L-2 | With the price of a request in the close-out rule, a position at the 0.5-coin floor that is not closing is removed at once at 27.5% of notional, not 25.2%; a notice at the floor costs 11.3% of notional.                                                                                                                                                                                                             | Documented in section 5. It is a property of small positions: the request a notice queues has to be paid for by the position.                                                                                                                                                                                                                                                                            |
+| L-3 | With the index lapsed, the account that wants it back cannot pay for its readings: `requestOpen` reverts without an index, and it made 24 unpaid calls over 17 hours.                                                                                                                                                                                                                                                  | Fixed: `fundReadings()` lets anyone add to the pot.                                                                                                                                                                                                                                                                                                                                                      |
+| I   | The liquidation rule's use of the full price, and who is credited for a reading, were pinned only by the model and the fuzz harness; part payment of a reading was unreachable; one imported test depended on the order tests ran in.                                                                                                                                                                                  | Fixed: unit tests pin both, `fundReadings` makes part payment reachable and it is tested, and the test no longer depends on the block height it starts at.                                                                                                                                                                                                                                               |
 
 ## Reporting
 

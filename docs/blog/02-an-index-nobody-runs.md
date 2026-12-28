@@ -15,8 +15,8 @@ inputs directly. The reward follows from the block height. The difficulty is an 
 
 The first versions used the difficulty of a single block. A month of headers showed why that
 fails. Difficulty on Ethereum Classic follows the hour of the day. It runs about 2 percent above
-its mean near 01:00 UTC and about 3 percent below near 18:00 UTC. A position opened and closed at the right hours was paid 5.6 percent for knowing the
-clock.
+its mean near 01:00 UTC and about 3 percent below near 18:00 UTC. A position opened and closed
+at the right hours was paid 5.6 percent for knowing the clock.
 
 The index is now the mean of a day of readings. Blocks are cut into buckets of 200. The first
 call in a bucket stores that block's difficulty. The index is the mean over the last 32 buckets,
@@ -76,7 +76,7 @@ coin to the pot with `fundReadings`. A holder of a long dated position or a venu
 market has that reason.
 
 The bounty has a limit. It is a fixed amount of coin and the call costs gas. On the draft
-parameters the bounty covers the call up to a gas price of about 2.3 gwei. Above that price
+parameters the bounty covers the call up to a gas price of about 3 gwei. Above that price
 a keeper reads at a loss or waits. In the last months of 2026 blocks took transactions at about 1
 gwei. The size of the bounty is the parameter I expect to change before a deployment with real
 funds.

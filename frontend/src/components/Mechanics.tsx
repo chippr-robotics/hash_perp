@@ -675,9 +675,8 @@ ratio    = equity / notional`}</pre>
             <span className="text-fg">Predictable moves.</span> The window and the notice are what stop a trade on a move that is
             already under way, or on the time of day. A move that lasts longer than the notice is still partly visible when a
             request is made. The figures above come from replays on one month of ETC headers and on a model of the difficulty rule.
-            Half a year of blocks from 2026 and half a year from 2020 showed nothing that predicts the index after the notice. In
-            2020 the index moved about four times as much as in 2026, enough to take a position from its maintenance line past
-            its close-out line within one notice.
+            Half a year of blocks from 2026 showed nothing that predicts the index after the notice. The most the index rose over a
+            notice in that time was 14%. That was a calm period, and the margin lines are not proof against a much larger move.
           </li>
           <li>
             <span className="text-fg">Late execution.</span> A request is executed when somebody sends a transaction after it is
