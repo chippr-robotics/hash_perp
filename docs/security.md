@@ -277,18 +277,48 @@ match the 2026 copy.
   large. That was a smaller chain with other miners, before the Merge of September 2022 brought
   it Ethereum's, so it shows what the rule allows and is a poor guide to what to expect. What
   that does to a position is in [mechanism.md](mechanism.md) section 8.
-- **Nothing known when a request is made predicts the index after its notice,** in either sample.
+- **Neither half year shows anything that predicts the index after its notice.** Four years do:
+  see below.
 - **The hours of the daily cycle move.** The dip at 16:00 to 18:00 UTC belongs to November and
   December. From August to October hashrate was low from about 04:00 to 18:00 and jumped at 19:00
   to 20:00; July had almost no dip. In 2020 the low was at 13:00 to 16:00 from September on. A
   mean over the whole day does not need to know the hours.
-- **Weekdays and weekends were alike in 2026.** The month's finding that the dip was twice as deep
-  on weekdays does not hold over the half year. In 2020 hashrate was about 5% higher at weekends.
+- **Weekdays and weekends looked alike in this half of 2026.** The month's finding that the dip
+  was twice as deep on weekdays does not hold over the half year. In 2020 hashrate was about 5%
+  higher at weekends, and over four years there is a weekly pattern that half a year was too
+  short to show (below).
 - **The cause is not settled.** No weekday pattern speaks against a working-day tariff, and there
   is no clean one-hour shift when clocks change. But the largest producers changed places in the
   same weeks, so season, clock and producer cannot be told apart.
 - **One producer stamps by a rule and had a majority of blocks from July to October 2026.** See the
   trust assumptions below.
+
+### Every block since the Merge
+
+Ethereum's miners moved to ETC in the middle of September 2022, and mining before that is a poor
+guide to mining now. The same bucket and timestamp queries were run from 1 September 2022 to 28
+December 2026, 10.2 million blocks. "Settled" starts on 1 November 2022, after the arrival.
+
+- **The margin lines hold.** The largest rise of the index over a notice was 24% (September 2025) and over two notices 30% (September 2022). It takes 35% to bring a short from the
+  minimum to maintenance and 44% to bring one that has been given notice, and has paid the
+  penalty, to close-out. No window of either length got there. In the worst one a short already
+  under notice keeps 45% of its notional. This is one history, and it has no example of a large
+  producer leaving ([mechanism.md](mechanism.md), section 8).
+- **It has not calmed.** The standard deviation of the index's log over a notice was 2.3% to 3.2% by
+  quarter in 2023 and 2024, 6.8% in the third quarter of 2025 and 4.0% in the last quarter of 2026.
+- **The day of the week pays, and nothing in v0.4.0 stops it.** The mean of difficulty is high
+  around Monday and low in midweek in every full year. Trades chosen on earlier years only and
+  then scored on 2025 and 2026 took 1.4% to 3.0% of notional a week, each between 2.9 and 4.4
+  standard errors from zero. The candidates were 224 combinations of day, length and side; the
+  later years were not used to choose. The figures assume the position is matched and leave out
+  the price of requests. **Open: the finding is W-1 in the trust assumptions below.**
+- **Recent blocks are worth little.** The distance of difficulty from its mean has a slope that
+  can now be told from zero, and explains under 1% of the move after a notice. Traded, it earned
+  nothing that can be told from zero in any year, averaged over its starting blocks.
+- **One stamping habit, three addresses.** Three addresses in turn never stamped a multiple of 9,
+  each from about when the last one stopped, with 18% of blocks in September 2022, 73% in April
+  2025 and 44% in December 2026. That they are one operator is an inference. At least one smaller
+  address had the habit from June to September 2025.
 
 ## Trust assumptions
 
@@ -320,12 +350,17 @@ match the 2026 copy.
     A block producer also orders the transactions in its block, and its stamp on a block that is
     read moves that reading by at most 2/2048, 0.003% of the index. With thin network hashrate
     (Mordor) all of this is cheap; do not read anything into testnet prices.
-- **No producer uses a majority of blocks against the contract.** One producer had 61% to 65% of
-  ETC's blocks in each month from July to October 2026, 50% in November and 44% in December, by
-  the address its blocks pay. A lasting majority can keep any transaction off the chain and undo
-  recent blocks, so it could stop readings, liquidations and executions while it lasted. That is a
-  risk of holding anything on the chain. It is listed here because the notice and the paid
-  readings both assume that somebody else's transaction gets in.
+- **W-1, open: nobody times positions to the day of the week.** They can, and are paid 2% to 3%
+  of notional a week by the side that holds through it, on 2025's and 2026's blocks. The notice
+  does not help, because the calendar is known further ahead than any notice, and funding is far
+  too small. This has to be answered in the contract before a deployment that holds funds of
+  value ([mechanism.md](mechanism.md), section 4).
+- **No producer uses a majority of blocks against the contract.** One producer had more than
+  half of ETC's blocks in each month from March to November 2025 and from May to November 2026,
+  and 44% in December, by the address its blocks pay. A lasting majority can keep any
+  transaction off the chain and undo recent blocks, so it could stop readings, liquidations and
+  executions while it lasted. That is a risk of holding anything on the chain. It is listed here
+  because the notice and the paid readings both assume that somebody else's transaction gets in.
 - **Someone answers to a bounty.** The index is the mean of the readings that were taken, and
   the first call in a bucket is paid `readingBounty` for taking one, out of a pot that requests
   keep topped up. While any request is waiting out its notice every reading is paid in full, so
@@ -428,8 +463,8 @@ match the 2026 copy.
 - **Views do not execute the queue.** While `dueRequests()` is not zero, `getMarket`,
   `getFundingRate` and `previewPosition` describe the market before those requests are executed.
 - **Cycles longer than a day are not averaged out.** The window removes the hour of the day. A
-  weekly pattern passes through it: 0.15% of the index in the second half of 2026 and 2.5% in the
-  second half of 2020. No trade on it was found after the notice in either.
+  weekly pattern passes through it, 1.2% to 3.3% from high to low in the full years since the
+  Merge, and a position timed to it is paid (W-1).
 - **Events public more than a notice ahead** are not in the index until they happen. Positions
   requested before such an event are paid by whoever is still on the other side.
 - **A quiet market settles late.** Profit, loss and funding move when the contract is touched.
@@ -500,10 +535,8 @@ are not evidence that the mechanism is safe to put money behind, and they do not
 someone who did not write it. Before a deployment that holds funds of value:
 
 1. **An independent audit.** Everything here was written and checked by the same author.
-2. **Margins checked against every block since the Merge.** The margin lines hold in the second
-   half of 2026. The four years since Ethereum's miners arrived, the arrival included, should be
-   measured before the lines are fixed, because a deployment cannot change them. That is under
-   way. Moves in 2020 were about four times 2026's, on a smaller chain.
+2. **An answer to the day of the week (W-1).** v0.4.0 should not hold funds of value without
+   one. The margin lines were checked against every block since the Merge and hold.
 3. **A capped launch.** The contract has no owner and no pause. `maxOpenInterest` bounds each
    side's open interest for the life of a deployment, and is the whole of what a side can lose to
    a producer that moves difficulty (trust assumptions). The draft value for ETC is a placeholder

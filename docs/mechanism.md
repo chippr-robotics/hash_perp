@@ -8,9 +8,9 @@ Figures marked "model" come from `scripts/research/assumptions.js`, which simula
 difficulty rule with random block times. They are not measurements of the chain. Figures marked
 "headers" come from 200,001 ETC block headers, blocks 25,783,750 to 25,983,750, 31 days. Figures
 marked "chain" come from two longer samples, 1.2 million blocks to 28 December 2026 and 1.2
-million to 22 November 2020, before Ethereum's miners moved to ETC at the Merge of September
-2022 ([security.md](security.md#against-the-chain)). Figures marked "replay" come from
-`test/HashPerp.review.test.js`, which runs the contract itself at ETC's parameters.
+million to 22 November 2020, before Ethereum's miners moved to ETC at the Merge of September 2022. Figures marked "since the Merge" come from the 10.2 million blocks from 1 September 2022
+to 28 December 2026 ([security.md](security.md#against-the-chain)). Figures marked "replay" come
+from `test/HashPerp.review.test.js`, which runs the contract itself at ETC's parameters.
 
 ## 1. Index
 
@@ -220,19 +220,18 @@ on average, as a share of notional:
 | Trader with the chain's own data | 0.862% | 0.837% | 0.682% | 0.165% | 0.100% | −0.000% |
 
 The second row is a trader who uses only what the chain records: the move of difficulty over the
-last 1,640 blocks, with the direction to trade fitted on the first half of the simulated path and
-scored on the second. With look-backs of 270 and 6,600 blocks the figures at a notice of 6,600
-blocks are +0.008% and −0.089%. A day's notice removes the edge on one block's difficulty, and a
-notice of minutes removes almost none of it. The headers agree at short range and not at long:
-over windows of up to 32 blocks difficulty moved as the model says, and over 1,000 blocks and
-more about twice as far, because real hashrate is not constant. On the mean of a day, after a
-notice of 13,200 blocks, they show nothing to trade on: what could be known when asking, tested
-against the move of the mean after the notice, gave slopes and correlations on both sides of zero
-(headers). Half a year of blocks from 2026 and half a year from 2020 say the same: the last day's
-move, the distance of difficulty from its mean, the hour and the weekend all have slopes whose
-95% intervals include zero, and what is fitted on the first half predicts the second worse than
-its mean does in three cases of four (chain). Each half year holds about 43 independent
-stretches, so a weak signal could still be there.
+last 1,640 blocks, with the direction to trade fitted on the first half of the simulated path
+and scored on the second. With look-backs of 270 and 6,600 blocks the figures at a notice of
+6,600 blocks are +0.008% and −0.089%. A day's notice removes the edge on one block's difficulty,
+and a notice of minutes removes almost none of it. The headers agree at short range and not at
+long: over windows of up to 32 blocks difficulty moved as the model says, and over 1,000 blocks
+and more about twice as far, because real hashrate is not constant. On the mean of a day, after
+a notice of 13,200 blocks, what recent blocks say is worth little: over the four years since the
+Merge, the last day's move and the distance of difficulty from its mean explain less than 1% of
+the move that follows, and a trade on that distance earned nothing that can be told from zero in
+any year when averaged over its possible starting blocks. The calendar is another matter. It is
+known further ahead than any notice, and a position timed to the day of the week is paid for it:
+see "The day of the week" below.
 
 **Requests.** `requestOpen(isLong, size, margin)` checks the margin against the index of its own
 block (section 5), takes the margin and the price of the request from the caller's balance and
@@ -374,28 +373,32 @@ ends 1.8% ahead. In the second the account beside the two leavers is paid nothin
   December 2026 not one of its 563,275 blocks (of those within a minute of their parent) had a
   timestamp difference that is a multiple of 9, in any month. It has 16.7% at one second under a
   multiple where other producers have about 9%: it stamps a second early whenever the clock
-  would give a multiple. No other producer does it, and none did from June to November 2020
-  (chain). A block stamped that way is heavier than a rival at the same height, which wins ties;
-  it is the practice described for Ethereum's proof of work as "Uncle Maker" (Yaish, Stern and
-  Zohar), and it was there before this contract and without regard to it.
+  would give a multiple. No other producer did it in those months, and none did from June to
+  November 2020 (chain). A block stamped that way is heavier than a rival at the same height,
+  which wins ties; it is the practice described for Ethereum's proof of work as "Uncle Maker"
+  (Yaish, Stern and Zohar), and it was there before this contract and without regard to it.
 
   Its effect is real and is in the index. The model of the rule, given that habit and the
-  producer's share, has difficulty settle 2.2% higher at 43% of blocks and 3.3% higher at 65%, and
-  blocks come every 13.4 to 13.5 seconds where honest stamps give 13.1
-  (`scripts/research/timestamps.js`, section 3). The chain ran at 13.03 seconds in 2020 and runs at
-  13.53 now. What matters here is that one party can end it, and it alone knows when: the index
-  would rise 2% to 3% over the following days. If it turned to stamping multiples of 9 instead,
-  the rise at 43% of blocks would be 14% without stamping ahead of the clock (model). That is the
-  finding above with a real producer in it, and one with a larger share than the 30% it was
-  written for.
+  producer's share, has difficulty settle 2.2% higher at 43% of blocks and 3.3% higher at 65%,
+  and blocks come every 13.4 to 13.5 seconds where honest stamps give 13.1
+  (`scripts/research/timestamps.js`, section 3). The chain ran at 13.03 seconds in 2020 and runs
+  at 13.53 now. The habit is older than that producer's address. Since the Merge three addresses
+  have had it, each starting as the one before stopped, which looks like one operator changing
+  the address it is paid at; that is an inference. Together they mined 18% of blocks in
+  September 2022, 73% in April 2025 and 44% in December 2026. What matters here is that one
+  party can end it, and it alone knows when: the index would rise 2% to 3% over the following
+  days. If it turned to stamping multiples of 9 instead, the rise at 43% of blocks would be 14%
+  without stamping ahead of the clock (model). That is the finding above with a real producer in
+  it, and one with a larger share than the 30% it was written for.
 
-- **A producer with more than half of all blocks.** The same producer mined between 61% and 65% of
-  ETC's blocks in each month from July to October 2026, 50% in November and 44% in December, as
-  counted by the address its blocks pay (chain). A producer with a lasting majority can leave any
-  transaction out of the chain, other producers' blocks included. It could then keep readings,
-  liquidations and executions out for as long as it held the majority, and undo recent blocks. No
-  contract on the chain is safe from that, and paid readings do not help against it. Nothing in
-  the data suggests it was done.
+- **A producer with more than half of all blocks.** The same producer mined more than half of
+  ETC's blocks in each month from March to November 2025 (73% in April) and from May to November
+  2026, and 44% in December. Another address did in July, August and December 2024 and January 2025. No address did in the 22 months before that. Shares are by the address a block pays
+  (since the Merge). A producer with a lasting majority can leave any transaction out of the
+  chain, other producers' blocks included. It could then keep readings, liquidations and
+  executions out for as long as it held the majority, and undo recent blocks. No contract on the
+  chain is safe from that, and paid readings do not help against it. Nothing in the data
+  suggests it was done.
 - **A close is paid at most what its side holds.** A close is binding and carries no minimum. If a
   position on the same side is under water when the close is executed, the pot may be short and the
   close is paid what is there (section 6). Anyone can liquidate the position that is under water
@@ -410,12 +413,24 @@ ends 1.8% ahead. In the second the account beside the two leavers is paid nothin
   are paid by whoever is still on the other side. Those positions had the same news and the same
   notice to leave in. The skew such an event produces moves the mark and the funding rate, and
   funding is capped far below a move of that kind.
-- **Cycles longer than the window.** The mean removes the hour because the window is a day. It
-  does not remove a pattern over a week: a mean of a day passes most of one through. How large
-  it is depends on the year. The mean itself carried a weekly swing of 0.15% in the second half
-  of 2026, and 2.5% in the second half of 2020, when hashrate ran about 5% higher at weekends
-  (chain, fitted amplitudes; they depend on how the trend is taken out). Nothing was found to
-  trade on after the notice in either (above). A window off a day by 5% brings back 0.3% of the
+- **The day of the week. This is open, and v0.4.0 has no answer to it.** The mean removes the
+  hour because the window is a day; it passes a pattern over a week through. ETC has had one in
+  every full year since the Merge: more hashrate at weekends, so the mean of difficulty is high
+  from Sunday to Monday and low from Tuesday to Friday. From high to low it was 1.2% in 2023,
+  1.4% in 2024, 3.3% in 2025 and 2.0% in 2026, where chance alone would give 1.1% to 2.1% one
+  time in twenty. The profiles of 2025 and 2026 are nearly the same (correlation 0.98). It is
+  known as far ahead as the calendar is, so a notice does nothing against it. A long asked for
+  early on Saturday becomes active near the low of the index and, held for two days, leaves near
+  the high. Chosen on 2022 to 2024 alone, that trade then took 3.0% of its notional a week in
+  2025 (standard error 0.7%) and 2.3% in 2026 (0.7%), before the price of its requests and while
+  it was matched. Funding of 0.1% a day takes back about 0.2%. It is paid by whoever holds the
+  other side through the week, and that is a miner's hedge. A window of a week would remove it
+  and, with the notice as it is, leave two thirds of a public fall in hashrate to a late
+  request; a week's window with a notice of more than a week removes both and makes every exit
+  take eight days; settling every request on one day of the week removes both, because every
+  position is then held for whole weeks (model, `scripts/research/weekly.js`). No version does
+  any of these yet.
+- **The length of the day.** A window off a day by 5% brings back 0.3% of the
   daily trade (model), so the window has to be set from the chain's real block time:
   `scripts/deploy/create2-deploy.js` prints it in hours before sending anything.
 - **Spam in the queue.** Requests ahead of yours have to be executed before yours can be. Each one
@@ -770,17 +785,22 @@ refuses that. The constructor refuses a bounty above one coin.
 **`closeoutMarginRatio`.** The line below which a position leaves without notice has to be out
 of reach of a trend that is already public. From its maintenance line to 25% of notional a short
 needs the index to rise by 44%, inside the one notice a liquidator has started. On the rule's
-expected path that takes hashrate falling by about half. From July to December 2026 the index
-never rose by more than 14% over a notice. In 2020, on the smaller chain ETC was before the
-Merge, it did reach the line: between 30 August and 1 September the mean of a day fell so far
-that the index rose by 87% in one notice, and rises of more than 75% were one window in two
-hundred of that half year (chain). A short opened at the minimum just before the worst of those
-ends at 33% of its notional and is not removed; one already at its maintenance line is removed
-at once on the way, and if nobody removes it, it ends owing its side 1%. The lines hold for a
-market like 2026's. In one like 2020's, close-out does the work and the notice does not. Which
-of the two a deployment should be sized on is for the chain's blocks since the Merge to say, and
-those are being measured. The deployment script refuses a close-out margin above half of
-maintenance or below twice the penalty.
+expected path that takes hashrate falling by about half. Since the Merge, the arrival of
+Ethereum's miners included, the index never rose by more than 24% over one notice or 30% over
+two, against the 35% that takes a short from the minimum to maintenance. No position at its
+maintenance line would have reached close-out. The largest single move was the other way: the
+index fell by three quarters in the notice after the Merge, which leaves a long at its minimum
+margin well above every line. In 2020, on the smaller chain ETC was before the Merge, it did
+reach the line: between 30 August and 1 September the mean of a day fell so far that the index
+rose by 87% in one notice, and rises of more than 75% were one window in two hundred of that
+half year (chain). A short opened at the minimum just before the worst of those ends at 33% of
+its notional and is not removed; one already at its maintenance line is removed at once on the
+way, and if nobody removes it, it ends owing its side 1%. The lines hold for every block since
+the Merge. What that history does not hold is a producer of today's size leaving. If the largest
+one, at 44% of blocks, stopped for good, the index would settle 79% higher: a short at the
+minimum would be left with about 40% of its notional, before a penalty, and one at maintenance
+would be removed on the way (arithmetic). The deployment script refuses a close-out margin above
+half of maintenance or below twice the penalty.
 
 **`maxOpenInterest`.** This is what one side can lose to whoever can move the index, and it is
 the only bound on that. Two ways of moving it are known.

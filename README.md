@@ -13,9 +13,10 @@ computed from two things the EVM already knows: the block height and the block d
 > difficulty readings, where v0.3.0 used one block's, because a month of ETC headers showed that
 > difficulty follows the hour of the day and that a position timed to the hour was paid for it.
 > Readings are paid for out of what requests pay, so that the index does not depend on any one
-> account. One finding of the review of v0.4.0 is open and is not a defect in the code: a block
-> producer can move ETC's difficulty with its timestamps at no cost, and a position timed to that
-> is paid for it here. The reviews of every version and the chain data are in
+> account. Two findings about the mechanism are open. A position timed to the day of the week is
+> paid 2% to 3% of its notional a week by the side that holds through it, measured on four years of
+> ETC blocks. And a block producer can move ETC's difficulty with its timestamps at no cost, and a
+> position timed to that is paid for it here. The reviews of every version and the chain data are in
 > [docs/security.md](docs/security.md).
 
 - Dapp: <https://chippr-robotics.github.io/hash_perp/>

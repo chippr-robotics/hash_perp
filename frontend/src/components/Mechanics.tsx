@@ -248,7 +248,7 @@ this block = difficulty ${difficulty !== undefined ? `${difficulty.toLocaleStrin
           </li>
           <li data-testid="majority-limit">
             <span className="text-fg">A producer with most of the blocks can keep transactions out.</span> The same producer mined
-            more than 60% of ETC's blocks in each month from July to October 2026, and 44% in December. While a majority lasts it
+            more than half of ETC's blocks in each month from May to November 2026, and 44% in December. While a majority lasts it
             can stop readings, liquidations and executions. No contract on the chain can prevent that.
           </li>
           <li>
@@ -675,8 +675,13 @@ ratio    = equity / notional`}</pre>
             <span className="text-fg">Predictable moves.</span> The window and the notice are what stop a trade on a move that is
             already under way, or on the time of day. A move that lasts longer than the notice is still partly visible when a
             request is made. The figures above come from replays on one month of ETC headers and on a model of the difficulty rule.
-            Half a year of blocks from 2026 showed nothing that predicts the index after the notice. The most the index rose over a
-            notice in that time was 14%. That was a calm period, and the margin lines are not proof against a much larger move.
+            Since September 2022 the most the index rose over a notice was 24%. The margin lines are not proof against a much larger move.
+          </li>
+          <li data-testid="weekly-limit">
+            <span className="text-fg">The day of the week is not covered.</span> This is open. ETC has more hashrate at weekends, so the
+            index is low around Monday and high in midweek. The calendar is known further ahead than any notice, and a position
+            timed to it was paid 2% to 3% of its notional a week on the blocks of 2025 and 2026, by the side that held through the
+            week. This version does not prevent it.
           </li>
           <li>
             <span className="text-fg">Late execution.</span> A request is executed when somebody sends a transaction after it is

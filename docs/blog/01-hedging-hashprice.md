@@ -65,8 +65,8 @@ This suits a miner who plans by the month. It does not suit someone who wants to
 ## Margin
 
 A position locks margin of 150 percent of its notional value at the time of the request. The
-figure is above 100 percent because a short has no ceiling on its loss. The index can double. In
-the second half of 2026 it never rose more than 14 percent in two days. That was a calm period.
+figure is above 100 percent because a short has no ceiling on its loss. The index can double. Since
+September 2022 it has never risen more than 24 percent in two days.
 
 The margin follows the notional, so it grows with the days covered. The short in the example above
 locks 78.75 coin, which is more than 22 days of what the whole farm earns.
@@ -110,8 +110,13 @@ side can lose this way.
 
 The largest block producer on Ethereum Classic already stamps its blocks by a rule. If it stopped,
 the index would rise by 2 to 3 percent, and only that producer would know when. It also mined more
-than half of all blocks for several months of 2026. A producer with that share can delay any
+than half of all blocks for much of 2025 and 2026. A producer with that share can delay any
 transaction on the chain, including yours.
+
+Hashrate on Ethereum Classic is higher at weekends. The index is low around Monday and high in
+midweek. A trader who opens and closes on the right days was paid 2 to 3 percent of notional a week
+by the positions held through the week, on the blocks of 2025 and 2026. A hedge is such a position.
+This version does not prevent it, and it should not hold real funds until a later one does.
 
 A side shares its own losses. If a position on your side is liquidated late and ends below zero,
 the shortfall is spread across the positions that remain on that side.

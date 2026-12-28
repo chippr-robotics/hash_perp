@@ -100,6 +100,13 @@ to do.
 
 ## What remains open
 
+The day of the week is open. The mean of a day removes the hour and keeps the week. Hashrate on
+Ethereum Classic has been higher at weekends in every full year since Ethereum's Merge, so the
+index is low around Monday and high in midweek. A notice of two days does not help, because the
+calendar is known years ahead. We chose a trade on the blocks of 2022 to 2024 and scored it on later
+ones. It took 3.0 percent of notional a week in 2025 and 2.3 percent in 2026. The positions that hold
+through the week pay for it. A deployment with real funds has to wait for an answer.
+
 Ethereum Classic's difficulty rule divides the seconds between two blocks by 9 and drops the
 remainder. A producer that stamps its own blocks so that nothing is dropped moves the level
 difficulty settles at. Our model gives 7 percent with 30 percent of blocks, and 13 percent using
@@ -115,7 +122,7 @@ in the opposite direction. None of its blocks lands on a multiple of 9 seconds a
 This holds difficulty 2 to 3 percent higher than it would be. It began before this contract
 existed. That producer can stop on any day, and nobody else will know the day in advance.
 
-The same producer mined more than 60 percent of blocks in each month from July to October. It
+The same producer mined more than half of all blocks in each month from May to November 2026. It
 mined 44 percent in December. A producer with a lasting majority can keep any transaction off the
 chain. No contract can defend against that.
 
