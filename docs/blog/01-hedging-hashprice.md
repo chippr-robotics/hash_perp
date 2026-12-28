@@ -24,9 +24,22 @@ A long position receives the index. It gains when hashprice rises, which is when
 A short position pays the index. It gains when hashprice falls, which is when difficulty rises.
 
 A miner already owns the long side. The machines earn the index every day. A miner who wants a
-steadier income therefore takes a short position of the same size as the hashrate to be hedged.
-If difficulty rises, the machines earn less and the short earns the difference. If difficulty
-falls, the machines earn more and the short pays the difference.
+steadier income therefore takes a short position.
+
+A position pays when the index changes, and it pays once. If hashprice falls by a tenth and stays
+there, the machines earn a tenth less every day, and the short is paid a tenth of its notional one
+time. So the size of the short is the hashrate to be hedged times the number of days it should
+cover. A short the same size as the hashrate covers one day.
+
+Take 50 gigahashes that earn 3.5 coin a day, and a miner who wants to cover half of that for 30
+days. The short is 25 units times 30 days, or 750 units, with a notional of 52.5 coin. If hashrate
+on the network rises by a fifth, the machines earn 17.5 coin less over the next 30 days, and the
+short is paid 8.75 coin, half of it. If hashrate falls by a fifth, the machines earn 26.3 coin more
+over the 30 days, and the short pays 13.1 coin at once.
+
+A miner who keeps that size is paid for 30 days of every change. A miner who wants to fix the
+income of one particular month opens 30 short positions and closes one a day, because each day that
+passes leaves one day less to cover.
 
 The long side suits someone who wants what a miner earns without owning machines. It also suits
 someone who has agreed to buy hashrate later and wants today's hashprice.
@@ -55,6 +68,9 @@ A position locks margin of 150 percent of its notional value at the time of the 
 figure is above 100 percent because a short has no ceiling on its loss. The index can double. In
 the second half of 2026 it never rose more than 14 percent in two days. At the end of August 2020 it would
 have risen 87 percent in two days.
+
+The margin follows the notional, so it grows with the days covered. The short in the example above
+locks 78.75 coin, which is more than 22 days of what the whole farm earns.
 
 A position whose equity falls below 85 percent of its notional can be given notice by anyone. It
 then pays a penalty of 5 percent and closes two days later like any other position. It is removed
